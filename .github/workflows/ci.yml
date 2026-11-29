@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Formatting (clang-format) and static analysis (clang-tidy)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install LLVM 18 clang, clang-format, and clang-tidy
+        run: sudo apt-get update && sudo apt-get install -y clang-18 clang-format-18 clang-tidy-18
+
+      - name: Check C and C++ formatting (Google style, .clang-format)
+        run: |
+          clang-format-18 --version
+          git ls-files 'src/*.h' 'src/*.hpp' 'src/*.c' 'src/*.cpp' 'tests/*.h' 'tests/*.hpp' 'tests/*.c' 'tests/*.cpp' \
+            | xargs clang-format-18 --dry-run -Werror
+
+      - name: Configure host build with compilation database
+        run: |
+          cmake -S . -B build-tidy -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18 \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+
+      - name: Run clang-tidy (.clang-tidy)
+        run: run-clang-tidy-18 -p build-tidy -quiet -j 4 "$PWD/(src/mucore|tests)/"
+
+  host-tests:
+    name: Host unit tests and CLI end-to-end tests (ASan + UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Arm GNU toolchain
+        run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib
+
+      - name: Configure
+        run: cmake -S . -B build/host -DCMAKE_BUILD_TYPE=Debug -DMUCORE_RUN_QEMU_TESTS=OFF
+
+      - name: Build
+        run: cmake --build build/host -j4
+
+      - name: Test
+        run: ctest --test-dir build/host --output-on-failure
+
+  qemu-cortex-m4:
+    name: Bare-metal Cortex-M4F verification under QEMU
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Arm GNU toolchain and QEMU
+        run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib qemu-system-arm
+
+      - name: Build, verify ELF/descriptor, and run Cortex-M4F tests under QEMU
+        run: python3 tests/qemu/run_qemu.py

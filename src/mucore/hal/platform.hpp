@@ -1,4 +1,5 @@
-// Platform primitives implemented by the chip layer (and a host stand-in for unit tests).
+// Platform primitives implemented by the chip layer (and a host stand-in for
+// unit tests).
 #pragma once
 
 #include <cstddef>
@@ -8,9 +9,8 @@ namespace mucore::platform {
 
 uint64_t time_us();
 void delay_us(uint32_t us);
-inline void delay_ms(uint32_t ms)
-{
-    while (ms-- > 0) delay_us(1000);
+inline void delay_ms(uint32_t ms) {
+  while (ms-- > 0) delay_us(1000);
 }
 
 // Writes up to max bytes of the MCU's unique identifier; returns bytes written.
@@ -19,7 +19,8 @@ void watchdog_start(uint32_t timeout_ms);
 void watchdog_kick();
 [[noreturn]] void reset();
 const char* reset_cause();
-// True if the last reset was watchdog, software, low-power, or fault (i.e. possible in-flight reboot).
+// True if the last reset was watchdog, software, low-power, or fault (i.e.
+// possible in-flight reboot).
 bool reset_was_abnormal();
 
 }  // namespace mucore::platform

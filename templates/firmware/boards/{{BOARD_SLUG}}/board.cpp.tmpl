@@ -1,6 +1,8 @@
-// Board support package for {{BOARD_SLUG}} ({{BOARD_NAME}}).
-// TODO: Verify every pin, oscillator, and peripheral against the board schematic before bring-up.
+// Board support package for {{BOARD_SLUG}} (com.thiemar.{{BOARD_SLUG}}).
+// TODO: Verify every pin, oscillator, and peripheral against the board
+// schematic before bring-up.
 #include "board/board.hpp"
+
 #include "mucore/chip/stm32f3/peripherals.hpp"
 
 namespace {{PROJECT_IDENT}}::board {
@@ -9,7 +11,8 @@ namespace {
 
 using namespace mucore::stm32f3;
 
-// Default: 8 MHz active oscillator (HSE bypass) / 1 * 9 = 72 MHz SYSCLK, 36 MHz PCLK1.
+// Default: 8 MHz active oscillator (HSE bypass) / 1 * 9 = 72 MHz SYSCLK, 36 MHz
+// PCLK1.
 constexpr ClockConfig clock_cfg = {
     8000000U,  // hse_hz
     true,      // hse_bypass
@@ -32,27 +35,17 @@ const Description board_desc = {
 
 }  // namespace
 
-void init()
-{
-    clock::init(clock_cfg);
-    timebase::init();
+void init() {
+  clock::init(clock_cfg);
+  timebase::init();
 }
 
-void start_tick()
-{
-    timebase::start_tick();
-}
+void start_tick() { timebase::start_tick(); }
 
 const Description& describe() { return board_desc; }
 
-void set_can_rx_wakeup(void (*fn)())
-{
-    can_bus.set_rx_wakeup(fn);
-}
+void set_can_rx_wakeup(void (*fn)()) { can_bus.set_rx_wakeup(fn); }
 
-bool hse_active()
-{
-    return clock::hse_active();
-}
+bool hse_active() { return clock::hse_active(); }
 
 }  // namespace {{PROJECT_IDENT}}::board

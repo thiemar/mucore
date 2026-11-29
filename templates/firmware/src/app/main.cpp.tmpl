@@ -15,36 +15,38 @@ void tick_task() {}
 
 }  // namespace
 
-int main()
-{
-    using namespace {{PROJECT_IDENT}};
+int main() {
+  using namespace {{PROJECT_IDENT}};
 
-    const mucore::mubl::HandoffInfo handoff = mucore::mubl::read_handoff();
+  const mucore::mubl::HandoffInfo handoff = mucore::mubl::read_handoff();
 
-    board::init();
-    const uint64_t boot_us = mucore::platform::time_us();
+  board::init();
+  const uint64_t boot_us = mucore::platform::time_us();
 
-    const auto& desc = board::describe();
-    if (desc.config_flash != nullptr) {
-        (void)config_load(*desc.config_flash, g_config);
-    } else {
-        g_config = Config::defaults();
-    }
+  const auto& desc = board::describe();
+  if (desc.config_flash != nullptr) {
+    (void)config_load(*desc.config_flash, g_config);
+  } else {
+    g_config = Config::defaults();
+  }
 
-    app::can_init(g_config, handoff, boot_us);
-    app::status_init(boot_us);
+  app::can_init(g_config, handoff, boot_us);
+  app::status_init(boot_us);
 
-    auto& s = mucore::sched::scheduler();
-    s.reset();
-    s.add({"tick",   1,   mucore::irq::prio_tick, mucore::sched::Deadline::hard, tick_task});
-    s.add({"can",    5,   app::prio_can_task,     mucore::sched::Deadline::soft, app::can_task});
-    s.add({"status", 100, app::prio_status,       mucore::sched::Deadline::soft, app::status_task});
-    s.start();
+  auto& s = mucore::sched::scheduler();
+  s.reset();
+  s.add({"tick", 1, mucore::irq::prio_tick, mucore::sched::Deadline::hard,
+         tick_task});
+  s.add({"can", 5, app::prio_can_task, mucore::sched::Deadline::soft,
+         app::can_task});
+  s.add({"status", 100, app::prio_status, mucore::sched::Deadline::soft,
+         app::status_task});
+  s.start();
 
-    board::start_tick();
-    mucore::platform::watchdog_start(4000U);
+  board::start_tick();
+  mucore::platform::watchdog_start(4000U);
 
-    for (;;) {
-        __asm volatile("wfi");
-    }
+  for (;;) {
+    __asm volatile("wfi");
+  }
 }

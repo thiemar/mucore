@@ -15,7 +15,8 @@ inline constexpr unsigned group_status = 2;
 inline constexpr uint8_t prio_can_task = 6;
 inline constexpr uint8_t prio_status = 10;
 
-void can_init(Config& cfg, const mucore::mubl::HandoffInfo& handoff, uint64_t now_us);
+void can_init(Config& cfg, const mucore::mubl::HandoffInfo& handoff,
+              uint64_t now_us);
 void can_task();
 
 void status_init(uint64_t now_us);

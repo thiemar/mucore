@@ -51,6 +51,9 @@ class MucoreCliTest(unittest.TestCase):
             self.assertTrue((proj / "CLAUDE.md").exists())
 
             self.assertTrue((proj / "CMakePresets.json").exists())
+            self.assertTrue((proj / ".clang-format").exists())
+            self.assertTrue((proj / ".clang-tidy").exists())
+            self.assertTrue((proj / ".github" / "workflows" / "ci.yml").exists())
 
             # 1. Host build + ctest (ASan + UBSan) via CMake preset
             subprocess.run(["cmake", "--preset", "host"], cwd=str(proj), check=True)

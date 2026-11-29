@@ -1,7 +1,6 @@
 // Stub when BOOTLOADER=none (flashed directly at 0x08000000 over SWD).
-#include "mucore/mubl/mubl.hpp"
-
 #include "mubl/board.h"
+#include "mucore/mubl/mubl.hpp"
 
 namespace mucore::mubl {
 

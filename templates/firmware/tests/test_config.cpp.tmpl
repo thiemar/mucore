@@ -2,29 +2,28 @@
 #include "core/config.hpp"
 #include "mucore/chip/host/platform.hpp"
 
-int main()
-{
-    using namespace {{PROJECT_IDENT}};
+int main() {
+  using namespace {{PROJECT_IDENT}};
 
-    mucore::host::MemoryFlash flash(2048, 2);
-    Config cfg{};
+  mucore::host::MemoryFlash flash(2048, 2);
+  Config cfg{};
 
-    CHECK(!config_load(flash, cfg));
-    CHECK(cfg.valid());
-    CHECK(cfg.get(ParamId::can_node_id) == 0);
-    CHECK(cfg.get(ParamId::can_bitrate) == 0);
+  CHECK(!config_load(flash, cfg));
+  CHECK(cfg.valid());
+  CHECK(cfg.get(ParamId::can_node_id) == 0);
+  CHECK(cfg.get(ParamId::can_bitrate) == 0);
 
-    CHECK(cfg.set(ParamId::can_node_id, 42));
-    CHECK(cfg.set(ParamId::can_bitrate, 1000000));
-    CHECK(!cfg.set(ParamId::can_bitrate, 333333));
-    CHECK(config_save(flash, cfg));
+  CHECK(cfg.set(ParamId::can_node_id, 42));
+  CHECK(cfg.set(ParamId::can_bitrate, 1000000));
+  CHECK(!cfg.set(ParamId::can_bitrate, 333333));
+  CHECK(config_save(flash, cfg));
 
-    Config loaded{};
-    CHECK(config_load(flash, loaded));
-    CHECK(loaded.get(ParamId::can_node_id) == 42);
-    CHECK(loaded.get(ParamId::can_bitrate) == 1000000);
+  Config loaded{};
+  CHECK(config_load(flash, loaded));
+  CHECK(loaded.get(ParamId::can_node_id) == 42);
+  CHECK(loaded.get(ParamId::can_bitrate) == 1000000);
 
-    CHECK(config_erase(flash, loaded));
-    CHECK(loaded.get(ParamId::can_node_id) == 0);
-    return test::result();
+  CHECK(config_erase(flash, loaded));
+  CHECK(loaded.get(ParamId::can_node_id) == 0);
+  return test::result();
 }

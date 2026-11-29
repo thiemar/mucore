@@ -1,94 +1,175 @@
+#include <cstddef>
+#include <cstring>
+
 #include "check.hpp"
 #include "mucore/chip/host/platform.hpp"
 #include "mucore/core/crc.hpp"
 #include "mucore/core/flash_store.hpp"
 
-#include <cstddef>
-#include <cstring>
-
 namespace {
 
 struct TestRecord {
-    uint32_t magic = 0;
-    uint16_t version = 0;
-    uint16_t reserved = 0;
-    uint32_t seq = 0;
-    int32_t value = 0;
-    uint32_t crc32_val = 0;
+  uint32_t magic = 0;
+  uint16_t version = 0;
+  uint16_t reserved = 0;
+  uint32_t seq = 0;
+  int32_t value = 0;
+  uint32_t crc32_val = 0;
 
-    static constexpr uint32_t kMagic = 0x54535431U;
-    static constexpr uint16_t kVersion = 1;
+  static constexpr uint32_t kMagic = 0x54535431U;
+  static constexpr uint16_t kVersion = 1;
 
-    static TestRecord defaults()
-    {
-        TestRecord r{};
-        r.magic = kMagic;
-        r.version = kVersion;
-        r.value = 10;
-        r.update_crc();
-        return r;
-    }
+  static TestRecord defaults() {
+    TestRecord r{};
+    r.magic = kMagic;
+    r.version = kVersion;
+    r.value = 10;
+    r.update_crc();
+    return r;
+  }
 
-    void clamp()
-    {
-        if (value < 0) value = 0;
-        if (value > 100) value = 100;
-    }
+  void clamp() {
+    if (value < 0) value = 0;
+    if (value > 100) value = 100;
+  }
 
-    void update_crc()
-    {
-        magic = kMagic;
-        version = kVersion;
-        reserved = 0;
-        crc32_val = mucore::crc32(reinterpret_cast<const uint8_t*>(this), offsetof(TestRecord, crc32_val));
-    }
+  void update_crc() {
+    magic = kMagic;
+    version = kVersion;
+    reserved = 0;
+    crc32_val = mucore::crc32(reinterpret_cast<const uint8_t*>(this),
+                              offsetof(TestRecord, crc32_val));
+  }
 
-    bool valid() const
-    {
-        if (magic != kMagic || version != kVersion) return false;
-        return crc32_val == mucore::crc32(reinterpret_cast<const uint8_t*>(this), offsetof(TestRecord, crc32_val));
-    }
+  bool valid() const {
+    if (magic != kMagic || version != kVersion) return false;
+    return crc32_val == mucore::crc32(reinterpret_cast<const uint8_t*>(this),
+                                      offsetof(TestRecord, crc32_val));
+  }
 };
+
+void test_crc32_vectors() {
+  using namespace mucore;
+
+  // Empty buffer yields 0x00000000.
+  CHECK(crc32(nullptr, 0) == 0x00000000U);
+
+  // Standard IEEE 802.3 CRC-32 test vector "123456789" == 0xCBF43926.
+  const char* vec = "123456789";
+  CHECK(crc32(reinterpret_cast<const uint8_t*>(vec), 9) == 0xCBF43926U);
+
+  // Single-byte and multi-byte sanity checks.
+  const uint8_t zero = 0x00U;
+  CHECK(crc32(&zero, 1) == 0xD202EF8DU);
+
+  const uint8_t ff4[4] = {0xFFU, 0xFFU, 0xFFU, 0xFFU};
+  CHECK(crc32(ff4, sizeof(ff4)) == 0xFFFFFFFFU);
+}
+
+void test_ping_pong_and_fault_injection() {
+  using namespace mucore;
+
+  host::MemoryFlash flash(2048, 2);
+  TestRecord rec{};
+  CHECK(!flash_store::load(flash, rec));
+  CHECK(rec.value == 10);
+
+  // Ping-pong save across page 0 -> page 1 -> page 0, with clamping on save.
+  rec.value = 999;  // should clamp to 100
+  CHECK(flash_store::save(flash, rec));
+  CHECK(rec.seq == 1);
+  CHECK(rec.value == 100);
+  CHECK(flash.erase_count == 1);
+
+  rec.value = 77;
+  CHECK(flash_store::save(flash, rec));
+  CHECK(rec.seq == 2);
+  CHECK(flash.erase_count == 2);
+
+  TestRecord loaded{};
+  CHECK(flash_store::load(flash, loaded));
+  CHECK(loaded.seq == 2);
+  CHECK(loaded.value == 77);
+
+  // Corrupting the newer page (page 1) falls back cleanly to page 0 (seq 1).
+  flash.raw_page(1)[0] ^= 0xFFU;
+  CHECK(flash_store::load(flash, loaded));
+  CHECK(loaded.seq == 1);
+  CHECK(loaded.value == 100);
+
+  // Erase failure leaves old valid page intact and returns false.
+  flash.fail_erase = true;
+  rec.value = 55;
+  CHECK(!flash_store::save(flash, rec));
+  flash.fail_erase = false;
+  CHECK(flash_store::load(flash, loaded));
+  CHECK(loaded.seq == 1);
+  CHECK(loaded.value == 100);
+
+  // Program failure returns false and leaves page 0 untouched.
+  flash.fail_program = true;
+  rec.value = 66;
+  CHECK(!flash_store::save(flash, rec));
+  flash.fail_program = false;
+  CHECK(flash_store::load(flash, loaded));
+  CHECK(loaded.seq == 1);
+  CHECK(loaded.value == 100);
+
+  // Erase restores defaults and wipes all pages.
+  CHECK(flash_store::erase(flash, loaded));
+  CHECK(loaded.value == 10);
+  CHECK(!flash_store::load(flash, loaded));
+}
+
+void test_seq_wraparound_and_multi_page() {
+  using namespace mucore;
+
+  // Test 32-bit sequence wraparound across 0xFFFFFFFF -> 0 -> 1.
+  host::MemoryFlash flash(2048, 3);
+  TestRecord r = TestRecord::defaults();
+  r.seq = 0xFFFFFFFEU;
+  r.value = 31;
+  r.update_crc();
+  CHECK(flash.erase_page(0));
+  CHECK(flash.program(0, 0, reinterpret_cast<const uint8_t*>(&r), sizeof(r)));
+
+  // Next save lands on page 1 with seq 0xFFFFFFFF.
+  r.value = 32;
+  CHECK(flash_store::save(flash, r));
+  CHECK(r.seq == 0xFFFFFFFFU);
+
+  // Next save lands on page 2 with seq 0 (newer than 0xFFFFFFFF via signed
+  // diff).
+  r.value = 33;
+  CHECK(flash_store::save(flash, r));
+  CHECK(r.seq == 0U);
+
+  TestRecord loaded{};
+  CHECK(flash_store::load(flash, loaded));
+  CHECK(loaded.seq == 0U);
+  CHECK(loaded.value == 33);
+
+  // Next save wraps back to page 0 with seq 1.
+  r.value = 34;
+  CHECK(flash_store::save(flash, r));
+  CHECK(r.seq == 1U);
+  CHECK(flash_store::load(flash, loaded));
+  CHECK(loaded.seq == 1U);
+  CHECK(loaded.value == 34);
+
+  // Reject undersized flash pages or zero-page flash.
+  host::MemoryFlash too_small(8, 2);
+  CHECK(!flash_store::save(too_small, r));
+  host::MemoryFlash zero_pages(2048, 0);
+  CHECK(!flash_store::save(zero_pages, r));
+  CHECK(!flash_store::load(zero_pages, loaded));
+}
 
 }  // namespace
 
-int main()
-{
-    using namespace mucore;
-
-    // Standard IEEE 802.3 CRC-32 test vector "123456789" == 0xCBF43926.
-    const char* vec = "123456789";
-    CHECK(crc32(reinterpret_cast<const uint8_t*>(vec), 9) == 0xCBF43926U);
-
-    host::MemoryFlash flash(2048, 2);
-    TestRecord rec{};
-    CHECK(!flash_store::load(flash, rec));
-    CHECK(rec.value == 10);
-
-    // Ping-pong save across page 0 -> page 1 -> page 0.
-    rec.value = 42;
-    CHECK(flash_store::save(flash, rec));
-    CHECK(rec.seq == 1);
-
-    rec.value = 77;
-    CHECK(flash_store::save(flash, rec));
-    CHECK(rec.seq == 2);
-
-    TestRecord loaded{};
-    CHECK(flash_store::load(flash, loaded));
-    CHECK(loaded.seq == 2);
-    CHECK(loaded.value == 77);
-
-    // Corrupting the newer page (page 1) falls back cleanly to previous valid page (page 0, value 42).
-    flash.raw_page(1)[0] ^= 0xFFU;
-    CHECK(flash_store::load(flash, loaded));
-    CHECK(loaded.seq == 1);
-    CHECK(loaded.value == 42);
-
-    // Erase restores defaults.
-    CHECK(flash_store::erase(flash, loaded));
-    CHECK(loaded.value == 10);
-    CHECK(!flash_store::load(flash, loaded));
-
-    return test::result();
+int main() {
+  test_crc32_vectors();
+  test_ping_pong_and_fault_injection();
+  test_seq_wraparound_and_multi_page();
+  return test::result();
 }

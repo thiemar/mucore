@@ -13,6 +13,7 @@ These rules apply across `thiemar/mucore` (**µcore**) and every firmware reposi
 7. **Keep core logic and drivers portable and host-tested.** Everything under `src/core/` and `src/drivers/` must depend only on `mucore/hal/interfaces.hpp` and `mucore/hal/platform.hpp` and pass host unit tests under ASan + UBSan (`ctest`) before flashing hardware.
 8. **Verify every pin against the schematic and datasheet.** Cite exact pin numbers, alternate functions, pull resistors, and power-rail sequencing in `boards/<board>/board.cpp` and `boards/<board>/mubl/board.h`. Park SPI/UART pins cleanly when a slave power rail is switched off so it is never back-powered through ESD diodes.
 9. **Safe hardware bring-up.** Confirm host tests and ARM post-build checks pass before flashing. Never modify MCU option bytes, readout protection, or OTP fuses without explicit human confirmation.
+10. **C++ formatting and static analysis (matching `sfwa/ukf` and `sfwa/nmpc`).** Every hand-written C/C++ file is formatted with `clang-format-18` (unmodified Google style, `.clang-format`) and checked by `clang-tidy-18` (`.clang-tidy`: `bugprone-*`, `performance-*`, `clang-analyzer-*` as errors). Fix findings rather than silencing them; wrap order-sensitive `#include` blocks in `// clang-format off` / `// clang-format on` with an explanatory comment.
 
 ## Workflow & Skills
 

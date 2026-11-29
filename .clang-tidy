@@ -1,0 +1,24 @@
+---
+# clang-tidy's bug-finding, performance and static-analyser groups, as errors.
+# Matches sfwa/ukf and sfwa/nmpc; CI runs clang-tidy 18 over the host build and
+# headers under src/mucore/ and tests/.
+#
+# Disabled checks:
+#   bugprone-easily-swappable-parameters: HAL/driver functions legitimately take
+#     adjacent integer parameters (e.g. page/offset, id/mask, bitrate/clock).
+#   performance-enum-size: enums used for hardware/protocol values choose their
+#     underlying type explicitly where needed.
+#   clang-analyzer-optin.*: opt-in analyser checks, outside the default set.
+#   clang-analyzer-cplusplus.NewDeleteLeaks: heap is disabled on target; host
+#     tests run under AddressSanitizer.
+Checks: >
+  -*,
+  bugprone-*,
+  performance-*,
+  clang-analyzer-*,
+  -bugprone-easily-swappable-parameters,
+  -performance-enum-size,
+  -clang-analyzer-optin.*,
+  -clang-analyzer-cplusplus.NewDeleteLeaks
+WarningsAsErrors: '*'
+HeaderFilterRegex: '.*/(src/mucore|tests)/.*'

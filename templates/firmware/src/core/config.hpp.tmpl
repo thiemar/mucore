@@ -1,4 +1,5 @@
-// Persistent runtime configuration backed by µcore's CRC-32 ping-pong flash store.
+// Persistent runtime configuration backed by µcore's CRC-32 ping-pong flash
+// store.
 #pragma once
 
 #include <cstddef>
@@ -9,39 +10,39 @@
 namespace {{PROJECT_IDENT}} {
 
 enum class ParamId : uint8_t {
-    can_node_id = 0,
-    can_bitrate,
-    count,
+  can_node_id = 0,
+  can_bitrate,
+  count,
 };
 
 inline constexpr size_t param_count = static_cast<size_t>(ParamId::count);
 
 struct ParamDesc {
-    ParamId id;
-    const char* name;
-    int32_t def_val;
-    int32_t min_val;
-    int32_t max_val;
+  ParamId id;
+  const char* name;
+  int32_t def_val;
+  int32_t min_val;
+  int32_t max_val;
 };
 
 struct Config {
-    uint32_t magic = 0;
-    uint16_t version = 0;
-    uint16_t reserved = 0;
-    uint32_t seq = 0;
-    int32_t values[param_count]{};
-    uint32_t crc32_val = 0;
+  uint32_t magic = 0;
+  uint16_t version = 0;
+  uint16_t reserved = 0;
+  uint32_t seq = 0;
+  int32_t values[param_count]{};
+  uint32_t crc32_val = 0;
 
-    static Config defaults();
-    static const ParamDesc* describe(size_t index);
-    static const ParamDesc* find_by_name(const char* name, size_t len);
-    static bool valid_can_bitrate(int64_t bitrate);
+  static Config defaults();
+  static const ParamDesc* describe(size_t index);
+  static const ParamDesc* find_by_name(const char* name, size_t len);
+  static bool valid_can_bitrate(int64_t bitrate);
 
-    int32_t get(ParamId id) const { return values[static_cast<size_t>(id)]; }
-    bool set(ParamId id, int64_t value);
-    void clamp();
-    void update_crc();
-    bool valid() const;
+  int32_t get(ParamId id) const { return values[static_cast<size_t>(id)]; }
+  bool set(ParamId id, int64_t value);
+  void clamp();
+  void update_crc();
+  bool valid() const;
 };
 
 bool config_load(const mucore::hal::FlashStorage& flash, Config& out);

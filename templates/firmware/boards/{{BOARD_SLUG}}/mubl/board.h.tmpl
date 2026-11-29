@@ -1,11 +1,13 @@
 /*
- * µBL bootloader board configuration for {{BOARD_SLUG}} ({{BOARD_NAME}}).
- * Single source of truth for board identity, flash partitions, clocks, and CAN pins.
+ * µBL bootloader board configuration for {{BOARD_SLUG}}
+ * (com.thiemar.{{BOARD_SLUG}}). Single source of truth for board identity,
+ * flash partitions, clocks, and CAN pins.
  *
- * TODO: Verify every pin, oscillator, and flash partition against the board schematic.
+ * TODO: Verify every pin, oscillator, and flash partition against the board
+ * schematic.
  */
 #define MUBL_FAMILY MUBL_FAMILY_F3
-#define MUBL_BOARD_NAME "{{BOARD_NAME}}"
+#define MUBL_BOARD_NAME "com.thiemar.{{BOARD_SLUG}}"
 #define MUBL_BOARD_ID {{BOARD_ID}}
 #define MUBL_HW_VERSION_MAJOR 1
 #define MUBL_HW_VERSION_MINOR 0

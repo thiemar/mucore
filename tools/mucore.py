@@ -81,7 +81,7 @@ def run_doctor(root: Path | None = None) -> dict[str, Any]:
         return exe, ver
 
     required = ["cmake", "python3", "git", "arm-none-eabi-gcc", "arm-none-eabi-objdump", "arm-none-eabi-nm"]
-    optional = ["ninja", "make", "openocd", "JLinkExe"]
+    optional = ["ninja", "make", "qemu-system-arm", "clang-format", "clang-tidy", "openocd", "JLinkExe"]
 
     tools: dict[str, Any] = {}
     all_ok = True
@@ -156,7 +156,7 @@ def init_firmware_repo(
     board_name: str | None = None,
     board_id: int = 3099,
     mucore_root: Path | None = None,
-    mucore_url: str = "git@github.com:thiemar/mucore.git",
+    mucore_url: str = "https://github.com/thiemar/mucore.git",
     add_submodule: bool = False,
     mucore_path_override: str | None = None,
     init_git: bool = True,
@@ -283,7 +283,7 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--mcu", default="STM32F302x8", help="CMSIS device define (default: STM32F302x8)")
     p_init.add_argument("--board-name", default=None, help="DroneCAN hardware name (default: com.thiemar.<slug>-v1)")
     p_init.add_argument("--board-id", type=int, default=3099, help="Numeric µBL/ArduPilot board ID (default: 3099)")
-    p_init.add_argument("--mucore-url", default="git@github.com:thiemar/mucore.git", help="Git URL for submodule")
+    p_init.add_argument("--mucore-url", default="https://github.com/thiemar/mucore.git", help="Git URL for submodule")
     p_init.add_argument("--submodule", action="store_true", help="Run `git submodule add` for third_party/mucore")
     p_init.add_argument("--mucore-path", default=None, help="Override path passed to add_subdirectory() in CMakeLists.txt")
     p_init.add_argument("--no-git", action="store_true", help="Do not run `git init`")

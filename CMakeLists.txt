@@ -15,7 +15,8 @@ add_library(mucore_core STATIC
 )
 target_include_directories(mucore_core PUBLIC "${MUCORE_ROOT}/src")
 target_compile_features(mucore_core PUBLIC cxx_std_17)
-target_compile_options(mucore_core PRIVATE ${MUCORE_WARNINGS})
+target_compile_options(mucore_core PRIVATE ${MUCORE_WARNINGS}
+                       $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
 add_library(mucore::core ALIAS mucore_core)
 
 # Host test platform stand-in (only compiled on non-cross host builds).
@@ -24,7 +25,8 @@ if(NOT CMAKE_CROSSCOMPILING)
         "${MUCORE_ROOT}/src/mucore/chip/host/platform.cpp"
     )
     target_link_libraries(mucore_host PUBLIC mucore_core)
-    target_compile_options(mucore_host PRIVATE ${MUCORE_WARNINGS} ${MUCORE_HOST_SANITIZERS})
+    target_compile_options(mucore_host PRIVATE ${MUCORE_WARNINGS} ${MUCORE_HOST_SANITIZERS}
+                           $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
     target_compile_options(mucore_core PRIVATE ${MUCORE_HOST_SANITIZERS})
     add_library(mucore::host ALIAS mucore_host)
 endif()
@@ -34,7 +36,8 @@ include("${MUCORE_ROOT}/cmake/firmware.cmake")
 # Helper for host unit test targets (with ASan/UBSan enabled).
 function(mucore_add_host_test name)
     add_executable(${name} ${ARGN})
-    target_compile_options(${name} PRIVATE ${MUCORE_WARNINGS} ${MUCORE_HOST_SANITIZERS})
+    target_compile_options(${name} PRIVATE ${MUCORE_WARNINGS} ${MUCORE_HOST_SANITIZERS}
+                           $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
     target_link_options(${name} PRIVATE ${MUCORE_HOST_SANITIZERS})
     target_link_libraries(${name} PRIVATE mucore::host)
     add_test(NAME ${name} COMMAND ${name})

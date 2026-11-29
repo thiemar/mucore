@@ -6,12 +6,12 @@
 namespace mucore::mubl {
 
 struct HandoffInfo {
-    bool valid = false;
-    uint8_t link = 0;            // MUBL_LINK_*
-    uint8_t boot_attempts = 0;   // unconfirmed boots including this one
-    uint8_t can_node_id = 0;     // 1..127 if µBL allocated one, else 0
-    uint32_t can_bitrate = 0;    // detected CAN bitrate in bit/s, else 0
-    uint32_t uart_baud = 0;      // detected serial baud rate, else 0
+  bool valid = false;
+  uint8_t link = 0;           // MUBL_LINK_*
+  uint8_t boot_attempts = 0;  // unconfirmed boots including this one
+  uint8_t can_node_id = 0;    // 1..127 if µBL allocated one, else 0
+  uint32_t can_bitrate = 0;   // detected CAN bitrate in bit/s, else 0
+  uint32_t uart_baud = 0;     // detected serial baud rate, else 0
 };
 
 bool available();

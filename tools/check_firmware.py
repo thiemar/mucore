@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Verify ARM ELF startup/memory boundaries and µBL stamped application descriptor."""
 
+from __future__ import annotations
+
 import argparse
 import pathlib
 import re

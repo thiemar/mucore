@@ -1,40 +1,117 @@
+#include <cstdint>
+
 #include "check.hpp"
 #include "mucore/core/spsc_ring.hpp"
 
-int main()
-{
-    using namespace mucore;
+namespace {
 
-    SpscRing<uint32_t, 4> r;
+void test_spsc_basic_and_wraparound() {
+  using namespace mucore;
+
+  SpscRing<uint32_t, 4> r;
+  CHECK(r.empty());
+  CHECK(r.capacity() == 3);
+  CHECK(r.free() == 3);
+
+  CHECK(r.push(10));
+  CHECK(r.push(20));
+  CHECK(r.push(30));
+  CHECK(!r.push(40));
+  CHECK(r.size() == 3);
+  CHECK(r.free() == 0);
+
+  uint32_t v = 0;
+  CHECK(r.pop(v) && v == 10);
+  CHECK(r.push(40));
+  CHECK(r.pop(v) && v == 20);
+  CHECK(r.pop(v) && v == 30);
+  CHECK(r.pop(v) && v == 40);
+  CHECK(!r.pop(v));
+  CHECK(r.empty());
+
+  // Stress wraparound across many cycles with varying batch sizes.
+  uint32_t next_in = 0;
+  uint32_t next_out = 0;
+  for (int cycle = 0; cycle < 200; cycle++) {
+    const int burst = (cycle % 3) + 1;
+    for (int i = 0; i < burst; i++) {
+      CHECK(r.push(next_in++));
+    }
+    CHECK(r.size() == static_cast<size_t>(burst));
+    CHECK(r.free() == r.capacity() - static_cast<size_t>(burst));
+    for (int i = 0; i < burst; i++) {
+      CHECK(r.pop(v));
+      CHECK(v == next_out++);
+    }
     CHECK(r.empty());
-    CHECK(r.capacity() == 3);
-    CHECK(r.free() == 3);
+  }
 
-    CHECK(r.push(10));
-    CHECK(r.push(20));
-    CHECK(r.push(30));
-    CHECK(!r.push(40));
-    CHECK(r.size() == 3);
-    CHECK(r.free() == 0);
+  // clear() discards queued items cleanly.
+  CHECK(r.push(1));
+  CHECK(r.push(2));
+  r.clear();
+  CHECK(r.empty());
+  CHECK(r.size() == 0);
+  CHECK(r.free() == 3);
+  CHECK(!r.pop(v));
+}
 
-    uint32_t v = 0;
-    CHECK(r.pop(v) && v == 10);
-    CHECK(r.push(40));
-    CHECK(r.pop(v) && v == 20);
-    CHECK(r.pop(v) && v == 30);
-    CHECK(r.pop(v) && v == 40);
-    CHECK(!r.pop(v));
-    CHECK(r.empty());
+void test_byte_ring_wraparound_and_edges() {
+  using namespace mucore;
 
-    ByteRing<8> b;
-    const uint8_t in[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
-    CHECK(b.write(in, sizeof(in)) == 7);
-    uint8_t out[8]{};
-    CHECK(b.read(out, 4) == 4);
-    CHECK(out[0] == 1 && out[3] == 4);
-    CHECK(b.size() == 3);
-    b.clear();
-    CHECK(b.empty());
+  ByteRing<8> b;
+  CHECK(b.empty());
+  CHECK(b.capacity() == 7);
+  CHECK(b.free() == 7);
 
-    return test::result();
+  // Zero-length read/write are safe no-ops.
+  uint8_t dummy = 0;
+  CHECK(b.write(nullptr, 0) == 0);
+  CHECK(b.read(&dummy, 0) == 0);
+
+  const uint8_t in[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  CHECK(b.write(in, sizeof(in)) == 7);
+  CHECK(b.size() == 7);
+  CHECK(b.free() == 0);
+  CHECK(!b.push(99));
+
+  uint8_t out[8]{};
+  CHECK(b.read(out, 4) == 4);
+  CHECK(out[0] == 1 && out[1] == 2 && out[2] == 3 && out[3] == 4);
+  CHECK(b.size() == 3);
+  CHECK(b.free() == 4);
+
+  // Write wrapping around the end of the internal 8-byte buffer.
+  const uint8_t more[5] = {11, 12, 13, 14, 15};
+  CHECK(b.write(more, sizeof(more)) == 4);
+  CHECK(b.size() == 7);
+
+  CHECK(b.read(out, sizeof(out)) == 7);
+  CHECK(out[0] == 5 && out[1] == 6 && out[2] == 7);
+  CHECK(out[3] == 11 && out[4] == 12 && out[5] == 13 && out[6] == 14);
+  CHECK(b.empty());
+  CHECK(b.read(out, sizeof(out)) == 0);
+
+  // Single-element capacity ring (Capacity = 2 -> usable capacity = 1).
+  ByteRing<2> tiny;
+  CHECK(tiny.capacity() == 1);
+  for (uint8_t k = 0; k < 20; k++) {
+    CHECK(tiny.push(k));
+    CHECK(!tiny.push(static_cast<uint8_t>(k + 1)));
+    uint8_t got = 0;
+    CHECK(tiny.pop(got) && got == k);
+    CHECK(tiny.empty());
+  }
+
+  CHECK(b.push(42));
+  b.clear();
+  CHECK(b.empty());
+}
+
+}  // namespace
+
+int main() {
+  test_spsc_basic_and_wraparound();
+  test_byte_ring_wraparound_and_edges();
+  return test::result();
 }

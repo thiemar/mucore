@@ -1,6 +1,5 @@
 // 200 Hz (+ RX-woken) CAN rate group starter for {{PROJECT_NAME}}.
 #include "app/app.hpp"
-
 #include "board/board.hpp"
 #include "mucore/core/scheduler.hpp"
 #include "mucore/hal/platform.hpp"
@@ -13,45 +12,41 @@ mucore::hal::CanBus* g_can = nullptr;
 mucore::hal::CanErrorTracker g_can_errors;
 bool g_can_err_active = false;
 
-void on_can_rx_wakeup()
-{
-    mucore::sched::scheduler().wake(group_can);
-}
+void on_can_rx_wakeup() { mucore::sched::scheduler().wake(group_can); }
 
 }  // namespace
 
-void can_init(Config& cfg, const mucore::mubl::HandoffInfo& handoff, uint64_t now_us)
-{
-    (void)now_us;
-    const auto& desc = board::describe();
-    g_can = desc.can_bus;
-    if (g_can == nullptr) return;
+void can_init(Config& cfg, const mucore::mubl::HandoffInfo& handoff,
+              uint64_t now_us) {
+  (void)now_us;
+  const auto& desc = board::describe();
+  g_can = desc.can_bus;
+  if (g_can == nullptr) return;
 
-    uint32_t bitrate = static_cast<uint32_t>(cfg.get(ParamId::can_bitrate));
-    if (bitrate == 0U && handoff.valid && handoff.can_bitrate != 0U) {
-        bitrate = handoff.can_bitrate;
-    }
-    if (bitrate == 0U) {
-        bitrate = 1000000U;
-    }
+  uint32_t bitrate = static_cast<uint32_t>(cfg.get(ParamId::can_bitrate));
+  if (bitrate == 0U && handoff.valid && handoff.can_bitrate != 0U) {
+    bitrate = handoff.can_bitrate;
+  }
+  if (bitrate == 0U) {
+    bitrate = 1000000U;
+  }
 
-    (void)g_can->init(bitrate, false);
-    g_can_errors.reset(g_can->rx_dropped());
-    board::set_can_rx_wakeup(on_can_rx_wakeup);
+  (void)g_can->init(bitrate, false);
+  g_can_errors.reset(g_can->rx_dropped());
+  board::set_can_rx_wakeup(on_can_rx_wakeup);
 }
 
-void can_task()
-{
-    if (g_can == nullptr) return;
-    const uint64_t now_us = mucore::platform::time_us();
+void can_task() {
+  if (g_can == nullptr) return;
+  const uint64_t now_us = mucore::platform::time_us();
 
-    mucore::hal::CanFrame frame{};
-    while (g_can->receive(frame)) {
-        // TODO: feed frame into your DroneCAN node (`sfwa/dronecan`).
-    }
+  mucore::hal::CanFrame frame{};
+  while (g_can->receive(frame)) {
+    // TODO: feed frame into your DroneCAN node (`sfwa/dronecan`).
+  }
 
-    g_can_err_active = g_can_errors.poll(*g_can, now_us);
-    (void)g_can_err_active;
+  g_can_err_active = g_can_errors.poll(*g_can, now_us);
+  (void)g_can_err_active;
 }
 
 }  // namespace {{PROJECT_IDENT}}::app
