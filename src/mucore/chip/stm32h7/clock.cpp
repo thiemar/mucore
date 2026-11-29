@@ -34,20 +34,25 @@ void init(const ClockConfig& c) {
 #else
                                      PWR_CR3_LDOEN;
 #endif
-  if (!wait(PWR->CSR1, PWR_CSR1_ACTVOSRDY, PWR_CSR1_ACTVOSRDY)) fail();
+  if (!wait(PWR->CSR1, PWR_CSR1_ACTVOSRDY, PWR_CSR1_ACTVOSRDY)) {
+    fail();
+  }
 
-  // VOS0. H74x/H75x reach it from VOS1 with SYSCFG overdrive; H72x/H73x select
-  // it directly.
+  // VOS0: H74x/H75x step via VOS1 + SYSCFG overdrive; H72x/H73x select it.
 #if defined(SYSCFG_PWRCR_ODEN)
   PWR->D3CR = (PWR->D3CR & ~PWR_D3CR_VOS) | PWR_D3CR_VOS;  // VOS1
-  if (!wait(PWR->D3CR, PWR_D3CR_VOSRDY, PWR_D3CR_VOSRDY)) fail();
+  if (!wait(PWR->D3CR, PWR_D3CR_VOSRDY, PWR_D3CR_VOSRDY)) {
+    fail();
+  }
   RCC->APB4ENR |= RCC_APB4ENR_SYSCFGEN;
   (void)RCC->APB4ENR;
   SYSCFG->PWRCR |= SYSCFG_PWRCR_ODEN;
 #else
   PWR->D3CR = PWR->D3CR & ~PWR_D3CR_VOS;  // VOS0
 #endif
-  if (!wait(PWR->D3CR, PWR_D3CR_VOSRDY, PWR_D3CR_VOSRDY)) fail();
+  if (!wait(PWR->D3CR, PWR_D3CR_VOSRDY, PWR_D3CR_VOSRDY)) {
+    fail();
+  }
 
   if (c.hse_bypass) RCC->CR |= RCC_CR_HSEBYP;
   RCC->CR |= RCC_CR_HSEON;
