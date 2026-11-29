@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""µcore CLI — initialize firmware projects, sync agent rules/skills, and check toolchains."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+
+def repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def _slugify(name: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", name.strip().lower()).strip("-")
+    return slug or "firmware"
+
+
+def _ident(name: str) -> str:
+    ident = re.sub(r"[^a-zA-Z0-9]+", "_", name.strip().lower()).strip("_")
+    if not ident or ident[0].isdigit():
+        ident = "fw_" + ident
+    return ident
+
+
+def _posix_relpath(target_path: Path, start_dir: Path, fallback: str) -> str:
+    try:
+        rel = os.path.relpath(target_path.resolve(), start_dir.resolve())
+    except ValueError:
+        return fallback
+    return rel.replace("\\", "/")
+
+
+def _copy_tree_clean(src: Path, dst: Path) -> None:
+    if dst.exists():
+        shutil.rmtree(dst)
+    if src.exists():
+        shutil.copytree(src, dst)
+
+
+def locate_arm_toolchain(root: Path | None = None) -> Path | None:
+    base = (root or repo_root()).resolve()
+    search_roots = [base, *list(base.parents)[:4]]
+    for sr in search_roots:
+        candidates = sorted(sr.glob("toolchains/arm-gnu-toolchain-*-arm-none-eabi/bin"), reverse=True)
+        for c in candidates:
+            if (c / "arm-none-eabi-gcc").exists():
+                return c
+        alt = sr / ".toolchains" / "arm-none-eabi" / "bin"
+        if (alt / "arm-none-eabi-gcc").exists():
+            return alt
+    which = shutil.which("arm-none-eabi-gcc")
+    return Path(which).parent if which else None
+
+
+def _tool_version(cmd: list[str]) -> str | None:
+    try:
+        out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True, timeout=5)
+        first = next((line.strip() for line in out.splitlines() if line.strip()), "")
+        return first or "ok"
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def run_doctor(root: Path | None = None) -> dict[str, Any]:
+    mc_root = (root or repo_root()).resolve()
+    arm_bin = locate_arm_toolchain(mc_root)
+
+    def _find_tool(name: str, arm: bool = False) -> tuple[str | None, str | None]:
+        exe = str(arm_bin / name) if (arm and arm_bin) else shutil.which(name)
+        if not exe or not Path(exe).exists():
+            return None, None
+        ver = _tool_version([exe, "--version"])
+        return exe, ver
+
+    required = ["cmake", "python3", "git", "arm-none-eabi-gcc", "arm-none-eabi-objdump", "arm-none-eabi-nm"]
+    optional = ["ninja", "make", "openocd", "JLinkExe"]
+
+    tools: dict[str, Any] = {}
+    all_ok = True
+    for name in required:
+        exe, ver = _find_tool(name, arm=name.startswith("arm-none-eabi-"))
+        ok = exe is not None and ver is not None
+        if not ok:
+            all_ok = False
+        tools[name] = {"ok": ok, "required": True, "path": exe, "version": ver}
+    for name in optional:
+        exe, ver = _find_tool(name, arm=False)
+        tools[name] = {"ok": exe is not None, "required": False, "path": exe, "version": ver}
+
+    submodules = {
+        "CMSIS_6": (mc_root / "third_party" / "CMSIS_6" / "CMSIS" / "Core" / "Include" / "cmsis_compiler.h").exists(),
+        "cmsis-device-f3": (mc_root / "third_party" / "cmsis-device-f3" / "Include" / "stm32f3xx.h").exists(),
+        "mubl": (mc_root / "third_party" / "mubl" / "app" / "mubl_app.h").exists(),
+    }
+    if not all(submodules.values()):
+        all_ok = False
+
+    return {
+        "ok": all_ok,
+        "mucore_root": str(mc_root),
+        "arm_toolchain_dir": str(arm_bin) if arm_bin else None,
+        "tools": tools,
+        "submodules": submodules,
+    }
+
+
+def sync_agents(target_dir: Path | None = None, mucore_root: Path | None = None) -> dict[str, Any]:
+    """Mirror canonical agents/ rules and skills into .agents/ (Antigravity) and .claude/ (Claude Code)."""
+    root = (mucore_root or repo_root()).resolve()
+    target = (target_dir or root).resolve()
+    canonical = root / "agents"
+
+    ag_dir = target / ".agents"
+    ag_dir.mkdir(parents=True, exist_ok=True)
+    _copy_tree_clean(canonical / "rules", ag_dir / "rules")
+    _copy_tree_clean(canonical / "skills", ag_dir / "skills")
+
+    cl_dir = target / ".claude"
+    cl_dir.mkdir(parents=True, exist_ok=True)
+    _copy_tree_clean(canonical / "rules", cl_dir / "rules")
+    _copy_tree_clean(canonical / "skills", cl_dir / "skills")
+
+    agents_md = target / "AGENTS.md"
+    if not agents_md.exists() and (root / "AGENTS.md").exists():
+        shutil.copy2(root / "AGENTS.md", agents_md)
+    if agents_md.exists():
+        header = "<!-- Auto-synced from AGENTS.md via `mucore.py sync-agents`. Edit AGENTS.md instead. -->\n\n"
+        (target / "CLAUDE.md").write_text(header + agents_md.read_text(encoding="utf-8"), encoding="utf-8")
+
+    skills = sorted(p.name for p in (ag_dir / "skills").iterdir() if p.is_dir())
+    rules = sorted(p.name for p in (ag_dir / "rules").iterdir() if p.is_file())
+    return {
+        "target": str(target),
+        "mucore_root": str(root),
+        "rules_synced": rules,
+        "skills_synced": skills,
+        "antigravity_dir": str(ag_dir),
+        "claude_dir": str(cl_dir),
+    }
+
+
+def init_firmware_repo(
+    target_dir: Path,
+    project_name: str,
+    board_slug: str,
+    chip: str = "stm32f3",
+    mcu_define: str = "STM32F302x8",
+    board_name: str | None = None,
+    board_id: int = 3099,
+    mucore_root: Path | None = None,
+    mucore_url: str = "git@github.com:thiemar/mucore.git",
+    add_submodule: bool = False,
+    mucore_path_override: str | None = None,
+    init_git: bool = True,
+) -> dict[str, Any]:
+    """Scaffold a new µcore firmware repository wired for host tests and µBL/STM32 builds."""
+    root = (mucore_root or repo_root()).resolve()
+    target = target_dir.expanduser().resolve()
+    proj_slug = _slugify(project_name)
+    proj_ident = _ident(project_name)
+    proj_upper = proj_ident.upper()
+    b_slug = _slugify(board_slug)
+    dc_board_name = board_name or f"com.thiemar.{proj_slug}-v1"
+    magic_chars = (proj_upper + "XXXX")[:4]
+    config_magic_hex = "0x" + "".join(f"{ord(c):02X}" for c in magic_chars) + "U"
+
+    if mucore_path_override:
+        mucore_cmake_dir = mucore_path_override
+        if Path(mucore_path_override).is_absolute():
+            mucore_toolchain_file = f"{mucore_path_override.rstrip('/')}/cmake/arm-none-eabi.cmake"
+        else:
+            mucore_toolchain_file = f"${{sourceDir}}/{mucore_path_override.rstrip('/')}/cmake/arm-none-eabi.cmake"
+    else:
+        mucore_cmake_dir = "third_party/mucore"
+        mucore_toolchain_file = "${sourceDir}/third_party/mucore/cmake/arm-none-eabi.cmake"
+
+    mucore_rel = _posix_relpath(root, target, fallback="../mucore")
+
+    mubl_family_lower = chip.removeprefix("stm32") if chip.startswith("stm32") else chip
+
+    replacements = {
+        "{{PROJECT_NAME}}": project_name,
+        "{{PROJECT_SLUG}}": proj_slug,
+        "{{PROJECT_IDENT}}": proj_ident,
+        "{{PROJECT_UPPER}}": proj_upper,
+        "{{BOARD_SLUG}}": b_slug,
+        "{{CHIP}}": chip,
+        "{{MUBL_FAMILY_LOWER}}": mubl_family_lower,
+        "{{MCU_DEFINE}}": mcu_define,
+        "{{BOARD_NAME}}": dc_board_name,
+        "{{BOARD_ID}}": str(board_id),
+        "{{CONFIG_MAGIC_HEX}}": config_magic_hex,
+        "{{CONFIG_MAGIC_ASCII}}": magic_chars,
+        "{{MUCORE_CMAKE_DIR}}": mucore_cmake_dir,
+        "{{MUCORE_TOOLCHAIN_FILE}}": mucore_toolchain_file,
+        "{{MUCORE_REL}}": mucore_rel,
+        "{{MUCORE_URL}}": mucore_url,
+    }
+
+    template_dir = root / "templates" / "firmware"
+    target.mkdir(parents=True, exist_ok=True)
+    created_files: list[str] = []
+
+    for src in sorted(template_dir.rglob("*")):
+        rel_str = str(src.relative_to(template_dir))
+        for k, v in replacements.items():
+            rel_str = rel_str.replace(k, v)
+        if rel_str.endswith(".tmpl"):
+            rel_str = rel_str[:-5]
+        dst = target / rel_str
+        if src.is_dir():
+            dst.mkdir(parents=True, exist_ok=True)
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            text = src.read_text(encoding="utf-8")
+            for k, v in replacements.items():
+                text = text.replace(k, v)
+            dst.write_text(text, encoding="utf-8")
+            if src.suffix == ".sh" or dst.suffix == ".sh":
+                dst.chmod(dst.stat().st_mode | 0o111)
+        except UnicodeDecodeError:
+            shutil.copy2(src, dst)
+        created_files.append(rel_str)
+
+    sync_res = sync_agents(target_dir=target, mucore_root=root)
+
+    git_initialized = False
+    if init_git and not (target / ".git").exists():
+        subprocess.run(["git", "-C", str(target), "init", "-b", "main"], check=True, capture_output=True)
+        git_initialized = True
+
+    submodule_added = False
+    if add_submodule and (target / ".git").exists():
+        sub_dst = target / "third_party" / "mucore"
+        if not sub_dst.exists():
+            subprocess.run(
+                ["git", "-C", str(target), "submodule", "add", mucore_url, "third_party/mucore"],
+                check=True,
+                capture_output=True,
+            )
+            submodule_added = True
+
+    return {
+        "project_name": project_name,
+        "project_ident": proj_ident,
+        "board_slug": b_slug,
+        "board_name": dc_board_name,
+        "board_id": board_id,
+        "chip": chip,
+        "mcu_define": mcu_define,
+        "target_dir": str(target),
+        "created_files": sorted(created_files),
+        "agents_sync": sync_res,
+        "git_initialized": git_initialized,
+        "submodule_added": submodule_added,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="mucore", description="µcore embedded firmware platform CLI")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_doc = sub.add_parser("doctor", help="Verify native toolchains and µcore submodules")
+    p_doc.add_argument("--json-out", action="store_true", help="Emit raw JSON report")
+
+    p_sync = sub.add_parser("sync-agents", help="Sync canonical agents/ rules & skills to .agents/ and .claude/")
+    p_sync.add_argument("--target", type=Path, default=None, help="Target repository directory (default: µcore root)")
+
+    p_init = sub.add_parser("init", help="Initialize a new firmware project wired to µcore")
+    p_init.add_argument("target_dir", type=Path, help="Destination repository path")
+    p_init.add_argument("--name", required=True, help="Firmware project name (e.g. 'barometer' or 'Power Monitor')")
+    p_init.add_argument("--board", required=True, help="Initial board directory slug (e.g. 'baro001-r1')")
+    p_init.add_argument("--chip", default="stm32f3", choices=["stm32f3"], help="MCU family (default: stm32f3)")
+    p_init.add_argument("--mcu", default="STM32F302x8", help="CMSIS device define (default: STM32F302x8)")
+    p_init.add_argument("--board-name", default=None, help="DroneCAN hardware name (default: com.thiemar.<slug>-v1)")
+    p_init.add_argument("--board-id", type=int, default=3099, help="Numeric µBL/ArduPilot board ID (default: 3099)")
+    p_init.add_argument("--mucore-url", default="git@github.com:thiemar/mucore.git", help="Git URL for submodule")
+    p_init.add_argument("--submodule", action="store_true", help="Run `git submodule add` for third_party/mucore")
+    p_init.add_argument("--mucore-path", default=None, help="Override path passed to add_subdirectory() in CMakeLists.txt")
+    p_init.add_argument("--no-git", action="store_true", help="Do not run `git init`")
+
+    args = ap.parse_args(argv)
+
+    if args.cmd == "doctor":
+        rep = run_doctor()
+        if args.json_out:
+            print(json.dumps(rep, indent=2))
+        else:
+            print(f"µcore root: {rep['mucore_root']}")
+            print(f"ARM toolchain: {rep['arm_toolchain_dir'] or 'not found'}")
+            print("\nTools:")
+            for name, info in rep["tools"].items():
+                mark = "OK  " if info["ok"] else ("MISS" if info["required"] else "OPT ")
+                print(f"  [{mark}] {name:<22} {info['version'] or 'not found'}")
+            print("\nSubmodules:")
+            for name, ok in rep["submodules"].items():
+                print(f"  [{'OK  ' if ok else 'MISS'}] {name}")
+        return 0 if rep["ok"] else 1
+
+    if args.cmd == "sync-agents":
+        res = sync_agents(target_dir=args.target)
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.cmd == "init":
+        res = init_firmware_repo(
+            target_dir=args.target_dir,
+            project_name=args.name,
+            board_slug=args.board,
+            chip=args.chip,
+            mcu_define=args.mcu,
+            board_name=args.board_name,
+            board_id=args.board_id,
+            mucore_url=args.mucore_url,
+            add_submodule=args.submodule,
+            mucore_path_override=args.mucore_path,
+            init_git=not args.no_git,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

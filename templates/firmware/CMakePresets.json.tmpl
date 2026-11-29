@@ -1,0 +1,43 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "host",
+      "displayName": "Host unit tests (ASan + UBSan)",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/host",
+      "cacheVariables": {
+        "{{PROJECT_UPPER}}_BOARD": "host",
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "{{BOARD_SLUG}}",
+      "displayName": "{{PROJECT_NAME}} ({{BOARD_SLUG}}, {{MCU_DEFINE}}, µBL)",
+      "generator": "Unix Makefiles",
+      "toolchainFile": "{{MUCORE_TOOLCHAIN_FILE}}",
+      "binaryDir": "${sourceDir}/build/{{BOARD_SLUG}}",
+      "cacheVariables": {
+        "{{PROJECT_UPPER}}_BOARD": "{{BOARD_SLUG}}",
+        "CMAKE_BUILD_TYPE": "MinSizeRel"
+      }
+    },
+    {
+      "name": "{{BOARD_SLUG}}-swd",
+      "displayName": "{{PROJECT_NAME}} ({{BOARD_SLUG}}, SWD, no bootloader)",
+      "inherits": "{{BOARD_SLUG}}",
+      "binaryDir": "${sourceDir}/build/{{BOARD_SLUG}}-swd",
+      "cacheVariables": {
+        "{{PROJECT_UPPER}}_BOOTLOADER": "none"
+      }
+    }
+  ],
+  "buildPresets": [
+    {"name": "host", "configurePreset": "host"},
+    {"name": "{{BOARD_SLUG}}", "configurePreset": "{{BOARD_SLUG}}"},
+    {"name": "{{BOARD_SLUG}}-swd", "configurePreset": "{{BOARD_SLUG}}-swd"}
+  ],
+  "testPresets": [
+    {"name": "host", "configurePreset": "host", "output": {"outputOnFailure": true}}
+  ]
+}

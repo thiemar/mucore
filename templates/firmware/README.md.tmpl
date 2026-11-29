@@ -1,0 +1,29 @@
+# {{PROJECT_NAME}}
+
+Bare-metal Cortex-M firmware built on [µcore (`thiemar/mucore`)]({{MUCORE_URL}}).
+
+- Initial board: `{{BOARD_SLUG}}` (`{{BOARD_NAME}}`, board ID `{{BOARD_ID}}`, MCU `{{MCU_DEFINE}}`)
+
+## Build & Test
+
+### Host unit tests (ASan + UBSan)
+
+```bash
+cmake --preset host
+cmake --build --preset host
+ctest --preset host
+```
+
+### Target firmware + µBL bootloader
+
+```bash
+cmake --preset {{BOARD_SLUG}}
+cmake --build --preset {{BOARD_SLUG}}
+```
+
+### Standalone SWD build (no bootloader, linked at `0x08000000`)
+
+```bash
+cmake --preset {{BOARD_SLUG}}-swd
+cmake --build --preset {{BOARD_SLUG}}-swd
+```

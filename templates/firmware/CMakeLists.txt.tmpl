@@ -1,0 +1,73 @@
+cmake_minimum_required(VERSION 3.22)
+project({{PROJECT_IDENT}} VERSION 1.0.0 LANGUAGES C CXX ASM)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
+set({{PROJECT_UPPER}}_BOARD host CACHE STRING "Target board: host, or a directory under boards/")
+set({{PROJECT_UPPER}}_BOOTLOADER mubl CACHE STRING "Bootloader layout: mubl (default) or none (SWD at 0x08000000)")
+set_property(CACHE {{PROJECT_UPPER}}_BOOTLOADER PROPERTY STRINGS mubl none)
+set({{PROJECT_UPPER}}_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
+
+set({{PROJECT_UPPER}}_BOARD_DIR "${{{PROJECT_UPPER}}_ROOT}/boards/${{{PROJECT_UPPER}}_BOARD}")
+if(NOT EXISTS "${{{PROJECT_UPPER}}_BOARD_DIR}/board.cmake")
+    message(FATAL_ERROR "Unknown {{PROJECT_UPPER}}_BOARD '${{{PROJECT_UPPER}}_BOARD}': no ${{{PROJECT_UPPER}}_BOARD_DIR}/board.cmake")
+endif()
+include("${{{PROJECT_UPPER}}_BOARD_DIR}/board.cmake")
+
+add_subdirectory("{{MUCORE_CMAKE_DIR}}" "${CMAKE_BINARY_DIR}/mucore")
+
+execute_process(COMMAND git rev-parse --short=8 HEAD
+                WORKING_DIRECTORY "${{{PROJECT_UPPER}}_ROOT}"
+                OUTPUT_VARIABLE {{PROJECT_UPPER}}_GIT_SHORT
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                ERROR_QUIET)
+if(NOT {{PROJECT_UPPER}}_GIT_SHORT MATCHES "^[0-9a-fA-F]+$")
+    set({{PROJECT_UPPER}}_GIT_SHORT 00000000)
+endif()
+
+# Portable core logic (built identically for host tests and every MCU target).
+add_library({{PROJECT_IDENT}}_core STATIC
+    src/core/config.cpp
+)
+target_include_directories({{PROJECT_IDENT}}_core PUBLIC src)
+target_link_libraries({{PROJECT_IDENT}}_core PUBLIC mucore::core)
+target_compile_options({{PROJECT_IDENT}}_core PRIVATE ${MUCORE_WARNINGS})
+
+if({{PROJECT_UPPER}}_CHIP STREQUAL "host")
+    target_compile_options({{PROJECT_IDENT}}_core PRIVATE ${MUCORE_HOST_SANITIZERS})
+    enable_testing()
+    add_subdirectory(tests)
+else()
+    mucore_add_firmware(
+        TARGET {{PROJECT_IDENT}}
+        OUTPUT_NAME "{{PROJECT_IDENT}}"
+        BOARD "${{{PROJECT_UPPER}}_BOARD}"
+        BOARD_DIR "${{{PROJECT_UPPER}}_BOARD_DIR}"
+        BOOTLOADER "${{{PROJECT_UPPER}}_BOOTLOADER}"
+        CHIP "${{{PROJECT_UPPER}}_CHIP}"
+        DEVICE "${{{PROJECT_UPPER}}_DEVICE}"
+        VERSION_MAJOR ${PROJECT_VERSION_MAJOR}
+        VERSION_MINOR ${PROJECT_VERSION_MINOR}
+        GIT_SHORT "${{{PROJECT_UPPER}}_GIT_SHORT}"
+        BOOTLOADER_NAME "mubl"
+        BOOTLOADER_MAX_SIZE ${{{PROJECT_UPPER}}_BOOTLOADER_MAX_SIZE}
+        FLASH_SIZE_NO_BL "${{{PROJECT_UPPER}}_FLASH_SIZE_NO_BL}"
+        CONFIG_ORIGIN "${{{PROJECT_UPPER}}_CONFIG_ORIGIN}"
+        CONFIG_SIZE "${{{PROJECT_UPPER}}_CONFIG_SIZE}"
+        RAM_SIZE "${{{PROJECT_UPPER}}_RAM_SIZE}"
+        INCLUDE_DIRS "${{{PROJECT_UPPER}}_ROOT}/src"
+        LIBRARIES {{PROJECT_IDENT}}_core
+        SOURCES
+            "${{{PROJECT_UPPER}}_BOARD_DIR}/board.cpp"
+            src/app/can_task.cpp
+            src/app/main.cpp
+            src/app/status_task.cpp
+        COMBINED_IMAGE
+        DRONECAN_IMAGE
+    )
+endif()

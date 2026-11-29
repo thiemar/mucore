@@ -1,0 +1,26 @@
+/*
+ * µBL bootloader board configuration for {{BOARD_SLUG}} ({{BOARD_NAME}}).
+ * Single source of truth for board identity, flash partitions, clocks, and CAN pins.
+ *
+ * TODO: Verify every pin, oscillator, and flash partition against the board schematic.
+ */
+#define MUBL_FAMILY MUBL_FAMILY_F3
+#define MUBL_BOARD_NAME "{{BOARD_NAME}}"
+#define MUBL_BOARD_ID {{BOARD_ID}}
+#define MUBL_HW_VERSION_MAJOR 1
+#define MUBL_HW_VERSION_MINOR 0
+
+#define MUBL_BL_SIZE (10 * 1024)
+#define MUBL_APP_SIZE (64 * 1024 - MUBL_BL_SIZE - 4 * 1024)
+#define MUBL_RAM_BASE 0x20000000
+#define MUBL_RAM_SIZE (16 * 1024)
+#define MUBL_HSE_HZ 8000000
+#define MUBL_HSE_BYPASS 1
+
+#define MUBL_DRONECAN 1
+#define MUBL_LINK_PRIORITY MUBL_LINK_DRONECAN
+#define MUBL_DC_WAIT_ALLOC 1
+#define MUBL_MAX_BOOT_ATTEMPTS 3
+
+#define MUBL_CAN_RX_PIN MUBL_PIN('A', 11, 9)
+#define MUBL_CAN_TX_PIN MUBL_PIN('A', 12, 9)

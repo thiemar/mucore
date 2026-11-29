@@ -1,0 +1,77 @@
+"""End-to-end tests for tools/mucore.py (doctor, sync-agents, init + host & ARM builds)."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+MUCORE_ROOT = Path(__file__).resolve().parent.parent
+MUCORE_CLI = MUCORE_ROOT / "tools" / "mucore.py"
+
+
+class MucoreCliTest(unittest.TestCase):
+    def test_doctor_and_sync_agents(self) -> None:
+        out = subprocess.check_output(
+            [sys.executable, str(MUCORE_CLI), "doctor", "--json-out"],
+            text=True,
+        )
+        rep = json.loads(out)
+        self.assertTrue(rep["ok"], msg=f"doctor failed: {out}")
+        self.assertTrue(all(rep["submodules"].values()))
+
+    def test_init_builds_host_and_arm(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mucore-init-test-") as tmp:
+            proj = Path(tmp) / "demo-sensor"
+            res_out = subprocess.check_output(
+                [
+                    sys.executable,
+                    str(MUCORE_CLI),
+                    "init",
+                    str(proj),
+                    "--name",
+                    "demo-sensor",
+                    "--board",
+                    "demo001-r1",
+                    "--board-id",
+                    "3098",
+                    "--mucore-path",
+                    str(MUCORE_ROOT),
+                    "--no-git",
+                ],
+                text=True,
+            )
+            res = json.loads(res_out)
+            self.assertEqual(res["project_ident"], "demo_sensor")
+            self.assertTrue((proj / ".agents" / "skills" / "new-firmware-project" / "SKILL.md").exists())
+            self.assertTrue((proj / ".claude" / "rules" / "firmware-invariants.md").exists())
+            self.assertTrue((proj / "CLAUDE.md").exists())
+
+            self.assertTrue((proj / "CMakePresets.json").exists())
+
+            # 1. Host build + ctest (ASan + UBSan) via CMake preset
+            subprocess.run(["cmake", "--preset", "host"], cwd=str(proj), check=True)
+            subprocess.run(["cmake", "--build", "--preset", "host"], cwd=str(proj), check=True)
+            subprocess.run(["ctest", "--preset", "host"], cwd=str(proj), check=True)
+
+            # 2. Target STM32F3 firmware + µBL bootloader + static checks via preset
+            subprocess.run(["cmake", "--preset", "demo001-r1"], cwd=str(proj), check=True)
+            subprocess.run(["cmake", "--build", "--preset", "demo001-r1"], cwd=str(proj), check=True)
+            arm_build = proj / "build" / "demo001-r1"
+            self.assertTrue((arm_build / "demo_sensor.elf").exists())
+            self.assertTrue((arm_build / "demo_sensor.bin").exists())
+            self.assertTrue((arm_build / "demo_sensor.apj").exists())
+            self.assertTrue((arm_build / "mubl.bin").exists())
+            self.assertTrue((arm_build / "demo_sensor-combined.bin").exists())
+
+            # 3. SWD (no bootloader) preset
+            subprocess.run(["cmake", "--preset", "demo001-r1-swd"], cwd=str(proj), check=True)
+            subprocess.run(["cmake", "--build", "--preset", "demo001-r1-swd"], cwd=str(proj), check=True)
+            self.assertTrue((proj / "build" / "demo001-r1-swd" / "demo_sensor.elf").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

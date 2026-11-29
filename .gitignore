@@ -1,0 +1,10 @@
+build/
+.DS_Store
+__pycache__/
+*.pyc
+.pytest_cache/
+*.elf
+*.bin
+*.hex
+*.apj
+*.map

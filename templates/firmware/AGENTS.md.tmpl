@@ -1,0 +1,10 @@
+# {{PROJECT_NAME}} — Firmware Engineering Rules
+
+This firmware repository is built on `thiemar/mucore` (**µcore**) at `{{MUCORE_CMAKE_DIR}}`.
+
+- Follow the synced rules under `.agents/rules/` (or `.claude/rules/`) and skills under `.agents/skills/` (or `.claude/skills/`).
+- Keep all portable logic under `src/core/` and `src/drivers/` depending only on `mucore/hal/*`, and pass host tests (`ctest --test-dir build/host`) under ASan + UBSan before flashing hardware.
+- Keep board identity (`MUBL_BOARD_NAME`, `MUBL_BOARD_ID`, `MUBL_HW_VERSION_*`) and flash/RAM layout defined once in `boards/{{BOARD_SLUG}}/mubl/board.h`.
+- Use `mucore::mubl` (never a non-`volatile` `AppDescriptor`) and `mucore::hal::CanErrorTracker` + hardware `CanFilter` rules for DroneCAN nodes.
+- Keep all firmware arithmetic single-precision `float` only and zero heap allocation.
+- Re-sync agent rules/skills after updating `third_party/mucore` via `python3 {{MUCORE_CMAKE_DIR}}/tools/mucore.py sync-agents --target .`.

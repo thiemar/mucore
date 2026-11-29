@@ -1,0 +1,7 @@
+function({{PROJECT_IDENT}}_test name)
+    mucore_add_host_test(${name} ${ARGN})
+    target_include_directories(${name} PRIVATE "${{{PROJECT_UPPER}}_ROOT}/src" "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(${name} PRIVATE {{PROJECT_IDENT}}_core)
+endfunction()
+
+{{PROJECT_IDENT}}_test(test_config test_config.cpp)
