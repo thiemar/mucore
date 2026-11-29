@@ -118,10 +118,14 @@ bool reset_was_abnormal() {
 }
 
 void watchdog_start(uint32_t timeout_ms) {
+  // Freeze IWDG when a debugger halts the core.
+  DBGMCU->APB1FZ |= DBGMCU_APB1_FZ_DBG_IWDG_STOP;
   // LSI ~32 kHz, prescaler /64 -> ~500 Hz tick (2 ms/count, up to 8.19 s).
   uint32_t reload = (timeout_ms + 1U) / 2U;
   if (reload == 0U) reload = 1U;
   if (reload > 4095U) reload = 4095U;
+  // Start IWDG first so LSI is running before syncing PR/RLR.
+  IWDG->KR = 0xCCCCU;
   IWDG->KR = 0x5555U;
   IWDG->PR = 4U;  // /64
   IWDG->RLR = reload;
@@ -129,7 +133,6 @@ void watchdog_start(uint32_t timeout_ms) {
   while (IWDG->SR != 0U && wait-- > 0U) {
   }
   IWDG->KR = 0xAAAAU;
-  IWDG->KR = 0xCCCCU;
 }
 
 void watchdog_kick() { IWDG->KR = 0xAAAAU; }

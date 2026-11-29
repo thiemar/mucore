@@ -59,6 +59,7 @@ void enable_port(GPIO_TypeDef* port);
 void output(Pin p, bool initial_high, bool open_drain = false,
             Pull pull = Pull::none, Speed speed = Speed::low);
 void input(Pin p, Pull pull = Pull::none);
+void analog(Pin p);
 void alternate(Pin p, Pull pull = Pull::none, Speed speed = Speed::high,
                bool open_drain = false);
 void write(Pin p, bool high);

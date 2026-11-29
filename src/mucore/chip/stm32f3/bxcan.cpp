@@ -47,12 +47,13 @@ stm32_common::BxCanHw f3_can_hw() {
 }  // namespace
 
 BxCan::BxCan(Pin rx, Pin tx, Pin silent_pin, bool silent_active_high,
-             uint8_t irq_priority)
-    : stm32_common::BxCanCore<16>(f3_can_hw(), irq_priority),
+             uint8_t irq_priority, bool tx_open_drain)
+    : stm32_common::BxCanCore<32>(f3_can_hw(), irq_priority),
       rx_pin_(rx),
       tx_pin_(tx),
       silent_pin_(silent_pin),
-      silent_active_high_(silent_active_high) {}
+      silent_active_high_(silent_active_high),
+      tx_open_drain_(tx_open_drain) {}
 
 bool BxCan::open(uint32_t bitrate, hal::CanMode mode) {
   g_can = this;
@@ -61,9 +62,9 @@ bool BxCan::open(uint32_t bitrate, hal::CanMode mode) {
                  gpio::Speed::low);
   }
   gpio::alternate(rx_pin_, gpio::Pull::up, gpio::Speed::high);
-  gpio::alternate(tx_pin_, gpio::Pull::none, gpio::Speed::high);
+  gpio::alternate(tx_pin_, gpio::Pull::none, gpio::Speed::high, tx_open_drain_);
 
-  if (!stm32_common::BxCanCore<16>::open(bitrate, mode)) {
+  if (!stm32_common::BxCanCore<32>::open(bitrate, mode)) {
     return false;
   }
   if (mode != hal::CanMode::listen_only && silent_pin_.valid()) {
@@ -73,7 +74,7 @@ bool BxCan::open(uint32_t bitrate, hal::CanMode mode) {
 }
 
 void BxCan::close() {
-  stm32_common::BxCanCore<16>::close();
+  stm32_common::BxCanCore<32>::close();
   if (silent_pin_.valid()) {
     gpio::write(silent_pin_, silent_active_high_);
   }

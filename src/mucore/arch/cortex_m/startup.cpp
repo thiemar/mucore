@@ -97,7 +97,11 @@ extern "C" [[noreturn]] void Reset_Handler() {
   NVIC_SystemReset();
 }
 
-extern "C" void Default_Handler() { NVIC_SystemReset(); }
+extern "C" void Default_Handler() {
+  __disable_irq();
+  mucore::fault::mucore_on_fault();
+  NVIC_SystemReset();
+}
 
 extern "C" void NMI_Handler() __attribute__((weak, alias("Default_Handler")));
 extern "C" void SVC_Handler() __attribute__((weak, alias("Default_Handler")));

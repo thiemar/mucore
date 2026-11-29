@@ -96,12 +96,12 @@ class SpiMaster : public hal::SpiDevice {
 
 // STM32F3 bxCAN interrupt-driven driver built on
 // mucore::stm32_common::BxCanCore.
-class BxCan final : public stm32_common::BxCanCore<16> {
+class BxCan final : public stm32_common::BxCanCore<32> {
  public:
   static constexpr size_t max_filter_banks = 14;
 
   BxCan(Pin rx, Pin tx, Pin silent_pin = Pin{}, bool silent_active_high = true,
-        uint8_t irq_priority = irq::prio_device);
+        uint8_t irq_priority = irq::prio_device, bool tx_open_drain = false);
 
   bool open(uint32_t bitrate,
             hal::CanMode mode = hal::CanMode::normal) override;
@@ -115,6 +115,7 @@ class BxCan final : public stm32_common::BxCanCore<16> {
   Pin tx_pin_;
   Pin silent_pin_;
   bool silent_active_high_;
+  bool tx_open_drain_;
 };
 
 class InternalFlash : public hal::FlashStorage {

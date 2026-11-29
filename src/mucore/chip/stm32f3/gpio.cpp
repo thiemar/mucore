@@ -48,6 +48,13 @@ void input(Pin p, Pull pull) {
   p.port->MODER = (p.port->MODER & ~(3U << shift2));
 }
 
+void analog(Pin p) {
+  enable_port(p.port);
+  const uint32_t shift2 = static_cast<uint32_t>(p.num) * 2U;
+  p.port->PUPDR &= ~(3U << shift2);
+  p.port->MODER |= (3U << shift2);
+}
+
 void alternate(Pin p, Pull pull, Speed speed, bool open_drain) {
   enable_port(p.port);
   const uint32_t shift2 = static_cast<uint32_t>(p.num) * 2U;

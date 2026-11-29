@@ -26,8 +26,10 @@ void* _sbrk(int);
 namespace {
 
 constexpr uint32_t kStagePostFault = 0x51454D55U;  // "QEMU"
+constexpr uint32_t kFaultHookMagic = 0x53414645U;  // "SAFE"
 
 __attribute__((section(".noinit"))) uint32_t g_boot_stage;
+__attribute__((section(".noinit"))) uint32_t g_fault_hook_ran;
 
 // Startup invariants: .data copy, .bss zeroing, global C++ constructor
 // execution.
@@ -310,9 +312,10 @@ void run_boot_1() {
   // Write firmware-update handoff block to verify retention across reset.
   mubl::request_firmware_update(42U, 1000000U, 1U, "qemu-app.bin");
 
-  // Trigger real divide-by-zero UsageFault -> fault_record() ->
-  // NVIC_SystemReset.
+  // Trigger real divide-by-zero UsageFault -> mucore_on_fault() ->
+  // fault_record() -> NVIC_SystemReset.
   sh_puts("[boot1] triggering divide-by-zero UsageFault\n");
+  g_fault_hook_ran = 0U;
   g_boot_stage = kStagePostFault;
   __DSB();
   trigger_div_by_zero_fault();
@@ -326,6 +329,8 @@ void run_boot_2() {
   __DSB();
 
   sh_puts("[boot2] verifying retained fault record across NVIC_SystemReset\n");
+  QCHECK(g_fault_hook_ran == kFaultHookMagic,
+         "mucore_on_fault() hook did not run before fault reset");
   const fault::Record* rec = fault::last();
   QCHECK(rec != nullptr, "fault::last() is null after fault reset");
   QCHECK(rec->type == 6U, "expected UsageFault (type 6)");
@@ -350,6 +355,8 @@ void run_boot_2() {
 }
 
 }  // namespace
+
+extern "C" void mucore_on_fault() { g_fault_hook_ran = kFaultHookMagic; }
 
 extern "C" void SysTick_Handler() { mucore::sched::scheduler().on_tick(); }
 

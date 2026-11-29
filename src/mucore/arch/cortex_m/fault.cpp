@@ -13,12 +13,18 @@ bool have_previous = false;
 
 }  // namespace
 
+extern "C" __attribute__((weak)) void mucore_on_fault() {}
+
 extern "C" [[noreturn]] __attribute__((used)) void fault_record(
     const uint32_t* frame, uint32_t type) {
+  mucore_on_fault();
   const uint32_t count =
       retained.magic == magic_value ? retained.count + 1U : 1U;
-  retained = Record{magic_value, type,      frame[6],
-                    frame[5],    frame[7],  reinterpret_cast<uint32_t>(frame),
+  const uint32_t pc = frame != nullptr ? frame[6] : 0U;
+  const uint32_t lr = frame != nullptr ? frame[5] : 0U;
+  const uint32_t psr = frame != nullptr ? frame[7] : 0U;
+  retained = Record{magic_value, type,      pc,
+                    lr,          psr,       reinterpret_cast<uint32_t>(frame),
                     SCB->CFSR,   SCB->HFSR, SCB->MMFAR,
                     SCB->BFAR,   count};
   __DSB();
@@ -28,13 +34,30 @@ extern "C" [[noreturn]] __attribute__((used)) void fault_record(
   NVIC_SystemReset();
 }
 
-#define MUCORE_FAULT_ENTRY(name, type)                                   \
-  extern "C" __attribute__((naked)) void name() {                        \
-    __asm volatile(                                                      \
-        "tst lr, #4\n ite eq\n mrseq r0, msp\n mrsne r0, psp\n mov r1, " \
-        "#" #type                                                        \
-        "\n"                                                             \
-        " b fault_record\n");                                            \
+#define MUCORE_FAULT_ENTRY(name, type)            \
+  extern "C" __attribute__((naked)) void name() { \
+    __asm volatile(                               \
+        "cpsid i\n"                               \
+        "tst lr, #4\n"                            \
+        "ite eq\n"                                \
+        "mrseq r0, msp\n"                         \
+        "mrsne r0, psp\n"                         \
+        "mov r1, #" #type                         \
+        "\n"                                      \
+        "ldr r2, =_ebss\n"                        \
+        "cmp r0, r2\n"                            \
+        "blo 1f\n"                                \
+        "ldr r2, =_estack\n"                      \
+        "sub r2, r2, #32\n"                       \
+        "cmp r0, r2\n"                            \
+        "bls 2f\n"                                \
+        "1:\n"                                    \
+        "ldr r2, =_estack\n"                      \
+        "mov sp, r2\n"                            \
+        "movs r0, #0\n"                           \
+        "2:\n"                                    \
+        "b fault_record\n"                        \
+        ".ltorg\n");                              \
   }
 
 MUCORE_FAULT_ENTRY(hard_fault_entry, 3)

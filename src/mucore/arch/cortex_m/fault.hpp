@@ -23,6 +23,12 @@ void check_previous();
 const Record* last();
 
 extern "C" {
+// Optional application hook invoked at the start of every Cortex-M fault or
+// unhandled core exception (interrupts masked, valid stack guaranteed) before
+// recording the fault and resetting. Override in safety-critical firmware (e.g.
+// motor controllers) to immediately place power outputs in a safe state.
+void mucore_on_fault();
+
 void hard_fault_entry();
 void mem_manage_entry();
 void bus_fault_entry();
