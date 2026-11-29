@@ -7,3 +7,12 @@
 [submodule "third_party/mubl"]
 	path = third_party/mubl
 	url = https://github.com/thiemar/mubl
+[submodule "third_party/cmsis-device-f4"]
+	path = third_party/cmsis-device-f4
+	url = https://github.com/STMicroelectronics/cmsis-device-f4.git
+[submodule "third_party/cmsis-device-g4"]
+	path = third_party/cmsis-device-g4
+	url = https://github.com/STMicroelectronics/cmsis-device-g4.git
+[submodule "third_party/cmsis-device-h7"]
+	path = third_party/cmsis-device-h7
+	url = https://github.com/STMicroelectronics/cmsis-device-h7.git

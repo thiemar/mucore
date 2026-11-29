@@ -98,6 +98,9 @@ def run_doctor(root: Path | None = None) -> dict[str, Any]:
     submodules = {
         "CMSIS_6": (mc_root / "third_party" / "CMSIS_6" / "CMSIS" / "Core" / "Include" / "cmsis_compiler.h").exists(),
         "cmsis-device-f3": (mc_root / "third_party" / "cmsis-device-f3" / "Include" / "stm32f3xx.h").exists(),
+        "cmsis-device-f4": (mc_root / "third_party" / "cmsis-device-f4" / "Include" / "stm32f4xx.h").exists(),
+        "cmsis-device-g4": (mc_root / "third_party" / "cmsis-device-g4" / "Include" / "stm32g4xx.h").exists(),
+        "cmsis-device-h7": (mc_root / "third_party" / "cmsis-device-h7" / "Include" / "stm32h7xx.h").exists(),
         "mubl": (mc_root / "third_party" / "mubl" / "app" / "mubl_app.h").exists(),
     }
     if not all(submodules.values()):
@@ -279,8 +282,17 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("target_dir", type=Path, help="Destination repository path")
     p_init.add_argument("--name", required=True, help="Firmware project name (e.g. 'barometer' or 'Power Monitor')")
     p_init.add_argument("--board", required=True, help="Initial board directory slug (e.g. 'baro001-r1')")
-    p_init.add_argument("--chip", default="stm32f3", choices=["stm32f3"], help="MCU family (default: stm32f3)")
-    p_init.add_argument("--mcu", default="STM32F302x8", help="CMSIS device define (default: STM32F302x8)")
+    p_init.add_argument(
+        "--chip",
+        default="stm32f3",
+        choices=["stm32f3", "stm32f4", "stm32g4", "stm32h7"],
+        help="MCU family (default: stm32f3)",
+    )
+    p_init.add_argument(
+        "--mcu",
+        default=None,
+        help="CMSIS device define (default derived from --chip)",
+    )
     p_init.add_argument("--board-name", default=None, help="DroneCAN hardware name (default: com.thiemar.<slug>-v1)")
     p_init.add_argument("--board-id", type=int, default=3099, help="Numeric µBL/ArduPilot board ID (default: 3099)")
     p_init.add_argument("--mucore-url", default="https://github.com/thiemar/mucore.git", help="Git URL for submodule")
@@ -312,12 +324,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "init":
+        default_mcus = {
+            "stm32f3": "STM32F302x8",
+            "stm32f4": "STM32F446xx",
+            "stm32g4": "STM32G431xx",
+            "stm32h7": "STM32H743xx",
+        }
+        mcu_define = args.mcu or default_mcus[args.chip]
         res = init_firmware_repo(
             target_dir=args.target_dir,
             project_name=args.name,
             board_slug=args.board,
             chip=args.chip,
-            mcu_define=args.mcu,
+            mcu_define=mcu_define,
             board_name=args.board_name,
             board_id=args.board_id,
             mucore_url=args.mucore_url,

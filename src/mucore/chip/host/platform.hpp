@@ -15,7 +15,9 @@ void advance_us(uint64_t dt);
 void set_abnormal_reset(bool abnormal);
 void set_group_busy(unsigned g, bool busy);
 void set_auto_run_groups(bool enable);
-void drain_pending_groups();
+// Run pending groups with priority < below, most urgent (smallest number)
+// first.
+void drain_pending_groups(uint8_t below = 255);
 
 // In-memory NOR-flash emulator (0xFF erased, 1->0 programming, optional fault
 // injection).

@@ -1,0 +1,87 @@
+/* STM32G4 linker script template (µcore).
+ * FLASH holds the application image (after µBL when BOOTLOADER=mubl, or at 0x08000000 for SWD).
+ * CONFIG_FLASH reserves the top persistent parameter pages (never overlapped by app code).
+ * RAM maps SRAM1 + SRAM2 + aliased CCM SRAM after µBL's handoff block.
+ */
+@MUCORE_MEMORY_INCLUDE@
+
+ENTRY(Reset_Handler)
+
+_estack = ORIGIN(RAM) + LENGTH(RAM);
+_Min_Stack_Size = @MUCORE_MIN_STACK@;
+
+SECTIONS {
+    .isr_vector : {
+        . = ALIGN(4);
+        KEEP(*(.isr_vector))
+        . = ALIGN(4);
+    } > FLASH
+
+    /* µBL scans from offset 8 for the ArduPilot/µBL descriptor signature. */
+    .app_descriptor : {
+        . = ALIGN(4);
+        KEEP(*(.app_descriptor))
+        . = ALIGN(4);
+    } > FLASH
+
+    .text : {
+        . = ALIGN(4);
+        *(.text .text.*)
+        *(.rodata .rodata.*)
+        *(.glue_7) *(.glue_7t)
+        KEEP(*(.init))
+        KEEP(*(.fini))
+        . = ALIGN(4);
+    } > FLASH
+
+    .preinit_array : {
+        PROVIDE_HIDDEN(__preinit_array_start = .);
+        KEEP(*(.preinit_array*))
+        PROVIDE_HIDDEN(__preinit_array_end = .);
+    } > FLASH
+
+    .init_array : {
+        PROVIDE_HIDDEN(__init_array_start = .);
+        KEEP(*(SORT(.init_array.*)))
+        KEEP(*(.init_array*))
+        PROVIDE_HIDDEN(__init_array_end = .);
+    } > FLASH
+
+    .ARM.extab : { *(.ARM.extab* .gnu.linkonce.armextab.*) } > FLASH
+    .ARM.exidx : { *(.ARM.exidx* .gnu.linkonce.armexidx.*) } > FLASH
+
+    _sidata = LOADADDR(.data);
+    .data : {
+        . = ALIGN(4);
+        _sdata = .;
+        *(.data .data.*)
+        . = ALIGN(4);
+        _edata = .;
+    } > RAM AT > FLASH
+
+    .bss (NOLOAD) : {
+        . = ALIGN(4);
+        _sbss = .;
+        *(.bss .bss.*)
+        *(COMMON)
+        . = ALIGN(4);
+        _ebss = .;
+    } > RAM
+
+    .noinit (NOLOAD) : {
+        . = ALIGN(4);
+        *(.noinit .noinit.*)
+        . = ALIGN(4);
+    } > RAM
+
+    ._stack_reserve (NOLOAD) : {
+        . = ALIGN(8);
+        . = . + _Min_Stack_Size;
+        . = ALIGN(8);
+    } > RAM
+
+    /DISCARD/ : {
+        *(.ARM.attributes)
+        *(.comment)
+    }
+}

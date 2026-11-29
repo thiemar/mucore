@@ -1,5 +1,6 @@
-// Cortex-M startup and vector table. µBL starts the application as if from
-// reset (VTOR at image base, clocks on HSI, all NVIC interrupts disabled).
+// Cortex-M startup and vector table (Cortex-M4F and Cortex-M7). µBL starts the
+// application as if from reset (VTOR at image base, clocks on HSI, all NVIC
+// interrupts disabled).
 #include <cstdint>
 
 #include "cmsis_device.h"
@@ -9,6 +10,11 @@
 extern "C" {
 extern uint32_t _estack;
 extern uint32_t _sidata, _sdata, _edata, _sbss, _ebss;
+#if (__CORTEX_M == 7)
+extern uint32_t _sbss_axi, _ebss_axi;
+extern uint32_t _sitcm, _stext_itcm, _etext_itcm;
+extern uint32_t _sdma, _edma;
+#endif
 extern void (*__preinit_array_start[])();
 extern void (*__preinit_array_end[])();
 extern void (*__init_array_start[])();
@@ -28,6 +34,28 @@ void zero(uint32_t* dst, const uint32_t* end) {
   while (dst < end) *dst++ = 0U;
 }
 
+#if (__CORTEX_M == 7)
+// Mark the .dma section as Normal, Non-cacheable, Shareable so DMA/IDMA
+// buffers require no explicit cache maintenance.
+void mpu_dma_region() {
+  const auto base = reinterpret_cast<uint32_t>(&_sdma);
+  const auto size = reinterpret_cast<uint32_t>(&_edma) - base;
+  if (size == 0U) return;
+  uint32_t log2 = 5U;
+  while ((1U << log2) < size) log2++;
+  MPU->CTRL = 0U;
+  MPU->RNR = 0U;
+  MPU->RBAR = base;
+  MPU->RASR = (0U << MPU_RASR_XN_Pos) | (3U << MPU_RASR_AP_Pos) |
+              (1U << MPU_RASR_TEX_Pos) | (1U << MPU_RASR_S_Pos) |
+              (0U << MPU_RASR_C_Pos) | (0U << MPU_RASR_B_Pos) |
+              ((log2 - 1U) << MPU_RASR_SIZE_Pos) | MPU_RASR_ENABLE_Msk;
+  MPU->CTRL = MPU_CTRL_PRIVDEFENA_Msk | MPU_CTRL_ENABLE_Msk;
+  __DSB();
+  __ISB();
+}
+#endif
+
 }  // namespace
 
 extern "C" [[noreturn]] void Reset_Handler() {
@@ -38,13 +66,26 @@ extern "C" [[noreturn]] void Reset_Handler() {
 #endif
   copy(&_sdata, &_edata, &_sidata);
   zero(&_sbss, &_ebss);
+#if (__CORTEX_M == 7)
+  zero(&_sbss_axi, &_ebss_axi);
+  copy(&_stext_itcm, &_etext_itcm, &_sitcm);
+#endif
 
   mucore::fault::check_previous();
   mucore::irq::init();
 
   CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+#if (__CORTEX_M == 7)
+  DWT->LAR = 0xC5ACCE55U;
+#endif
   DWT->CYCCNT = 0U;
   DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+
+#if (__CORTEX_M == 7)
+  mpu_dma_region();
+  SCB_EnableICache();
+  SCB_EnableDCache();
+#endif
 
   SCB->SHCSR |= SCB_SHCSR_MEMFAULTENA_Msk | SCB_SHCSR_BUSFAULTENA_Msk |
                 SCB_SHCSR_USGFAULTENA_Msk;

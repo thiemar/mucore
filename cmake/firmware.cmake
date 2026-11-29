@@ -1,15 +1,16 @@
-# Reusable firmware image builder for µcore projects:
-#   - Generates memory.ld from boards/<board>/mubl/board.h (BOOTLOADER=mubl) or SWD vars (none)
-#   - Compiles µcore Cortex-M startup/fault/irq/chip drivers + application sources
-#   - Verifies single-precision float only, fault vectors, and ELF/descriptor boundaries
-#   - Builds µBL bootloader via third_party/mubl Makefile, stamps .bin, builds .apj,
-#     optional DroneCAN-named .bin, and optional combined SWD factory image.
+# Reusable firmware image builder for µcore projects (STM32F3, F4, G4, H7):
+#   - Supports boards with local boards/<board>/mubl/board.h (generating memory.ld and optionally
+#     building µBL + combined factory image) AND boards with external µBL metadata in board.cmake.
+#   - Compiles µcore Cortex-M startup/fault/irq/chip drivers, optional TinyUSB device stack,
+#     and application sources.
+#   - Verifies single-precision float only, fault vectors, and ELF/descriptor boundaries.
+#   - Stamps .bin for µBL, packages .apj, optional DroneCAN-named .bin, and optional combined image.
 
 function(mucore_add_firmware)
     cmake_parse_arguments(FW
-        "COMBINED_IMAGE;DRONECAN_IMAGE"
-        "TARGET;OUTPUT_NAME;BOARD;BOARD_DIR;BOOTLOADER;CHIP;DEVICE;VERSION_MAJOR;VERSION_MINOR;GIT_SHORT;BOOTLOADER_NAME;BOOTLOADER_MAX_SIZE;FLASH_SIZE_NO_BL;CONFIG_ORIGIN;CONFIG_SIZE;RAM_SIZE;MIN_STACK"
-        "SOURCES;LIBRARIES;INCLUDE_DIRS;DEFINES"
+        "COMBINED_IMAGE;DRONECAN_IMAGE;HAS_USB;NO_MUBL_BUILD"
+        "TARGET;OUTPUT_NAME;BOARD;BOARD_DIR;BOOTLOADER;CHIP;DEVICE;VERSION_MAJOR;VERSION_MINOR;GIT_SHORT;BOOTLOADER_NAME;BOOTLOADER_MAX_SIZE;COMBINED_APP_OFFSET;BOARD_ID;BOARD_NAME;HW_VERSION_MAJOR;HW_VERSION_MINOR;MUBL_HANDOFF_ADDR;FLASH_ORIGIN;FLASH_SIZE;FLASH_SIZE_NO_BL;CONFIG_ORIGIN;CONFIG_SIZE;RAM_SIZE;RAM_RESERVED;AXI_SIZE;DMA_SIZE;MIN_STACK;TINYUSB_DIR;TINYUSB_CONFIG_DIR"
+        "SOURCES;LIBRARIES;INCLUDE_DIRS;DEFINES;EXTRA_FLOAT_CHECK_OBJECTS;EXTRA_DEPENDENCIES"
         ${ARGN}
     )
 
@@ -34,9 +35,6 @@ function(mucore_add_firmware)
     if(NOT FW_CONFIG_SIZE)
         set(FW_CONFIG_SIZE "4K")
     endif()
-    if(NOT FW_MIN_STACK)
-        set(FW_MIN_STACK "2K")
-    endif()
     if(NOT FW_BOOTLOADER_NAME)
         set(FW_BOOTLOADER_NAME "mubl")
     endif()
@@ -48,9 +46,9 @@ function(mucore_add_firmware)
 
     set(_mubl_dir "${MUCORE_THIRD_PARTY}/mubl")
     set(_mubl_board_dir "${FW_BOARD_DIR}/mubl")
-
-    # Parse identity metadata from boards/<board>/mubl/board.h (single source of truth).
+    set(_has_mubl_board_h FALSE)
     if(EXISTS "${_mubl_board_dir}/board.h")
+        set(_has_mubl_board_h TRUE)
         file(STRINGS "${_mubl_board_dir}/board.h" _mubl_lines
              REGEX "^#define MUBL_(BOARD_NAME|BOARD_ID|HW_VERSION_MAJOR|HW_VERSION_MINOR) ")
         foreach(_line IN LISTS _mubl_lines)
@@ -60,43 +58,98 @@ function(mucore_add_firmware)
         endforeach()
     endif()
 
-    set(_memory_ld "${CMAKE_BINARY_DIR}/memory.ld")
-    if(FW_BOOTLOADER STREQUAL "mubl")
-        if(NOT EXISTS "${_mubl_dir}/Makefile")
-            message(FATAL_ERROR "mucore third_party/mubl is missing: run git submodule update --init --recursive")
-        endif()
-        foreach(_req MUBL_BOARD_NAME MUBL_BOARD_ID MUBL_HW_VERSION_MAJOR MUBL_HW_VERSION_MINOR)
-            if(NOT DEFINED _fw_${_req})
-                message(FATAL_ERROR "${_mubl_board_dir}/board.h does not define ${_req}")
-            endif()
-        endforeach()
-        add_custom_command(OUTPUT "${_memory_ld}"
-            COMMAND ${CMAKE_C_COMPILER} -E -P -x c
-                    -DMUCORE_CONFIG_FLASH_SIZE=${FW_CONFIG_SIZE}
-                    -I "${_mubl_board_dir}"
-                    -I "${_mubl_dir}/src"
-                    "${MUCORE_ROOT}/cmake/memory.ld.S"
-                    -o "${_memory_ld}"
-            DEPENDS "${MUCORE_ROOT}/cmake/memory.ld.S"
-                    "${_mubl_board_dir}/board.h"
-                    "${_mubl_dir}/src/mubl_config.h"
-                    "${_mubl_dir}/src/mubl_defs.h"
-            COMMENT "Generating memory.ld from ${FW_BOARD}/mubl/board.h"
-            VERBATIM
-        )
-        add_custom_target(${FW_TARGET}_memory_ld DEPENDS "${_memory_ld}")
-    else()
-        file(WRITE "${_memory_ld}"
-            "MEMORY\n{\n"
-            "    FLASH        (rx) : ORIGIN = 0x08000000, LENGTH = ${FW_FLASH_SIZE_NO_BL}\n"
-            "    CONFIG_FLASH (r)  : ORIGIN = ${FW_CONFIG_ORIGIN}, LENGTH = ${FW_CONFIG_SIZE}\n"
-            "    RAM          (rw) : ORIGIN = 0x20000000, LENGTH = ${FW_RAM_SIZE}\n"
-            "}\n")
+    # Allow explicit board metadata args when mubl/board.h is absent (or to override).
+    if(DEFINED FW_BOARD_ID)
+        set(_fw_MUBL_BOARD_ID "${FW_BOARD_ID}")
+    endif()
+    if(DEFINED FW_BOARD_NAME)
+        set(_fw_MUBL_BOARD_NAME "${FW_BOARD_NAME}")
+    elseif(NOT DEFINED _fw_MUBL_BOARD_NAME)
+        set(_fw_MUBL_BOARD_NAME "${FW_BOARD}")
+    endif()
+    if(DEFINED FW_HW_VERSION_MAJOR)
+        set(_fw_MUBL_HW_VERSION_MAJOR "${FW_HW_VERSION_MAJOR}")
+    elseif(NOT DEFINED _fw_MUBL_HW_VERSION_MAJOR)
+        set(_fw_MUBL_HW_VERSION_MAJOR 0)
+    endif()
+    if(DEFINED FW_HW_VERSION_MINOR)
+        set(_fw_MUBL_HW_VERSION_MINOR "${FW_HW_VERSION_MINOR}")
+    elseif(NOT DEFINED _fw_MUBL_HW_VERSION_MINOR)
+        set(_fw_MUBL_HW_VERSION_MINOR 0)
     endif()
 
-    set(MUCORE_MEMORY_INCLUDE "INCLUDE \"${_memory_ld}\"")
-    set(MUCORE_MIN_STACK "${FW_MIN_STACK}")
+    if(FW_BOOTLOADER STREQUAL "mubl")
+        if(NOT EXISTS "${_mubl_dir}/app/mubl_app.h")
+            message(FATAL_ERROR "mucore third_party/mubl is missing: run git submodule update --init --recursive")
+        endif()
+        if(NOT DEFINED _fw_MUBL_BOARD_ID)
+            message(FATAL_ERROR "mucore_add_firmware: BOARD_ID or boards/${FW_BOARD}/mubl/board.h with MUBL_BOARD_ID is required")
+        endif()
+    endif()
+
+    # Resolve chip-specific linker variables before including chip.cmake.
     set(MUCORE_DEVICE "${FW_DEVICE}")
+    set(MUCORE_MIN_STACK "${FW_MIN_STACK}")
+    set(MUCORE_RAM_SIZE "${FW_RAM_SIZE}")
+    set(MUCORE_AXI_SIZE "${FW_AXI_SIZE}")
+    set(MUCORE_DMA_SIZE "${FW_DMA_SIZE}")
+    if(FW_TINYUSB_DIR)
+        set(FW_HAS_USB TRUE)
+    endif()
+    set(MUCORE_HAS_USB ${FW_HAS_USB})
+
+    if(FW_BOOTLOADER STREQUAL "none")
+        set(MUCORE_FLASH_ORIGIN "0x08000000")
+        if(FW_FLASH_SIZE_NO_BL)
+            set(MUCORE_FLASH_SIZE "${FW_FLASH_SIZE_NO_BL}")
+        else()
+            set(MUCORE_FLASH_SIZE "${FW_FLASH_SIZE}")
+        endif()
+        set(MUCORE_RAM_RESERVED 0)
+    else()
+        set(MUCORE_FLASH_ORIGIN "${FW_FLASH_ORIGIN}")
+        set(MUCORE_FLASH_SIZE "${FW_FLASH_SIZE}")
+        if(DEFINED FW_RAM_RESERVED)
+            set(MUCORE_RAM_RESERVED "${FW_RAM_RESERVED}")
+        else()
+            set(MUCORE_RAM_RESERVED 256)
+        endif()
+    endif()
+
+    # Generate memory.ld for chips whose linker script includes it (STM32F3, STM32G4).
+    set(_memory_ld "${CMAKE_BINARY_DIR}/memory.ld")
+    set(_use_memory_ld FALSE)
+    set(_need_memory_ld_dep FALSE)
+    if(FW_CHIP STREQUAL "stm32f3" OR FW_CHIP STREQUAL "stm32g4")
+        set(_use_memory_ld TRUE)
+        if(FW_BOOTLOADER STREQUAL "mubl" AND _has_mubl_board_h AND NOT FW_FLASH_ORIGIN)
+            add_custom_command(OUTPUT "${_memory_ld}"
+                COMMAND ${CMAKE_C_COMPILER} -E -P -x c
+                        -DMUCORE_CONFIG_FLASH_SIZE=${FW_CONFIG_SIZE}
+                        -I "${_mubl_board_dir}"
+                        -I "${_mubl_dir}/src"
+                        "${MUCORE_ROOT}/cmake/memory.ld.S"
+                        -o "${_memory_ld}"
+                DEPENDS "${MUCORE_ROOT}/cmake/memory.ld.S"
+                        "${_mubl_board_dir}/board.h"
+                        "${_mubl_dir}/src/mubl_config.h"
+                        "${_mubl_dir}/src/mubl_defs.h"
+                COMMENT "Generating memory.ld from ${FW_BOARD}/mubl/board.h"
+                VERBATIM
+            )
+            add_custom_target(${FW_TARGET}_memory_ld DEPENDS "${_memory_ld}")
+            set(_need_memory_ld_dep TRUE)
+        else()
+            file(WRITE "${_memory_ld}"
+                "MEMORY\n{\n"
+                "    FLASH        (rx) : ORIGIN = ${MUCORE_FLASH_ORIGIN}, LENGTH = ${MUCORE_FLASH_SIZE}\n"
+                "    CONFIG_FLASH (r)  : ORIGIN = ${FW_CONFIG_ORIGIN}, LENGTH = ${FW_CONFIG_SIZE}\n"
+                "    RAM          (rw) : ORIGIN = 0x20000000 + ${MUCORE_RAM_RESERVED}, LENGTH = ${MUCORE_RAM_SIZE} - ${MUCORE_RAM_RESERVED}\n"
+                "}\n")
+        endif()
+        set(MUCORE_MEMORY_INCLUDE "INCLUDE \"${_memory_ld}\"")
+    endif()
+
     include("${MUCORE_ROOT}/src/mucore/chip/${FW_CHIP}/chip.cmake")
 
     set(_fw_opt_flags "")
@@ -109,7 +162,7 @@ function(mucore_add_firmware)
     # Apply Cortex-M flags to mucore_core and any caller-supplied static libraries.
     target_compile_options(mucore_core PRIVATE ${_fw_common_flags}
                            $<$<COMPILE_LANGUAGE:CXX>:${_fw_cxx_flags}>)
-    foreach(_lib IN LISTS FW_LIBRARIES)
+    foreach(_lib IN LISTS FW_LIBRARIES FW_EXTRA_DEPENDENCIES)
         if(TARGET ${_lib})
             get_target_property(_lib_type ${_lib} TYPE)
             if(NOT _lib_type STREQUAL "INTERFACE_LIBRARY")
@@ -119,15 +172,39 @@ function(mucore_add_firmware)
         endif()
     endforeach()
 
+    # Optional TinyUSB device stack compiled with chip-appropriate DCD sources.
+    set(_tusb_lib "")
+    if(FW_TINYUSB_DIR)
+        set(_tusb_src "${FW_TINYUSB_DIR}/src")
+        set(_tusb_lib "${FW_TARGET}_tinyusb")
+        add_library(${_tusb_lib} STATIC
+            "${_tusb_src}/tusb.c"
+            "${_tusb_src}/common/tusb_fifo.c"
+            "${_tusb_src}/device/usbd.c"
+            "${_tusb_src}/class/cdc/cdc_device.c"
+        )
+        foreach(_src IN LISTS MUCORE_TUSB_SOURCES)
+            target_sources(${_tusb_lib} PRIVATE "${_tusb_src}/${_src}")
+        endforeach()
+        target_include_directories(${_tusb_lib} SYSTEM PUBLIC "${_tusb_src}")
+        target_include_directories(${_tusb_lib} PUBLIC "${FW_TINYUSB_CONFIG_DIR}" ${MUCORE_CHIP_INCLUDES})
+        target_compile_definitions(${_tusb_lib} PUBLIC CFG_TUSB_MCU=${MUCORE_TUSB_MCU} ${MUCORE_CHIP_DEFINES})
+        target_compile_options(${_tusb_lib} PRIVATE ${_fw_common_flags})
+    endif()
+
     add_executable(${FW_TARGET}
         ${MUCORE_CHIP_SOURCES}
         "${MUCORE_ROOT}/src/mucore/mubl/${FW_BOOTLOADER}.cpp"
         ${FW_SOURCES}
     )
+    set(_link_deps "${MUCORE_LINKER_SCRIPT}")
+    if(_use_memory_ld)
+        list(APPEND _link_deps "${_memory_ld}")
+    endif()
     set_target_properties(${FW_TARGET} PROPERTIES
         OUTPUT_NAME "${FW_OUTPUT_NAME}"
         SUFFIX .elf
-        LINK_DEPENDS "${MUCORE_LINKER_SCRIPT};${_memory_ld}"
+        LINK_DEPENDS "${_link_deps}"
     )
 
     target_include_directories(${FW_TARGET} PRIVATE
@@ -135,21 +212,45 @@ function(mucore_add_firmware)
         ${FW_INCLUDE_DIRS}
         ${MUCORE_CHIP_INCLUDES}
     )
-    if(FW_BOOTLOADER STREQUAL "mubl")
+    if(_need_memory_ld_dep)
         add_dependencies(${FW_TARGET} ${FW_TARGET}_memory_ld)
+    endif()
+    if(FW_EXTRA_DEPENDENCIES)
+        add_dependencies(${FW_TARGET} ${FW_EXTRA_DEPENDENCIES})
+    endif()
+    if(FW_BOOTLOADER STREQUAL "mubl")
         target_include_directories(${FW_TARGET} PRIVATE
             "${_mubl_dir}/app"
             "${_mubl_dir}/src"
         )
     endif()
 
+    set(_mubl_defs "")
+    if(_has_mubl_board_h)
+        list(APPEND _mubl_defs MUCORE_HAS_MUBL_BOARD_H=1)
+    else()
+        if(DEFINED FW_MUBL_HANDOFF_ADDR)
+            list(APPEND _mubl_defs MUBL_HANDOFF_ADDR=${FW_MUBL_HANDOFF_ADDR})
+        endif()
+        if(DEFINED _fw_MUBL_BOARD_ID)
+            list(APPEND _mubl_defs MUBL_BOARD_ID=${_fw_MUBL_BOARD_ID})
+        endif()
+        list(APPEND _mubl_defs
+            "MUBL_BOARD_NAME=\"${_fw_MUBL_BOARD_NAME}\""
+            MUBL_HW_VERSION_MAJOR=${_fw_MUBL_HW_VERSION_MAJOR}
+            MUBL_HW_VERSION_MINOR=${_fw_MUBL_HW_VERSION_MINOR}
+        )
+    endif()
+
     math(EXPR _git_hash_val "0x${FW_GIT_SHORT}" OUTPUT_FORMAT HEXADECIMAL)
     target_compile_definitions(${FW_TARGET} PRIVATE
         ${MUCORE_CHIP_DEFINES}
+        ${_mubl_defs}
         ${FW_DEFINES}
         MUCORE_APP_VERSION_MAJOR=${FW_VERSION_MAJOR}
         MUCORE_APP_VERSION_MINOR=${FW_VERSION_MINOR}
         MUCORE_APP_GIT_HASH=${_git_hash_val}U
+        $<$<STREQUAL:${FW_BOOTLOADER},none>:MUCORE_NO_BOOTLOADER=1>
     )
     target_compile_options(${FW_TARGET} PRIVATE
         ${_fw_common_flags}
@@ -168,14 +269,18 @@ function(mucore_add_firmware)
         -Wl,-Map=${CMAKE_BINARY_DIR}/${FW_OUTPUT_NAME}.map
         -Wl,--print-memory-usage
     )
-    target_link_libraries(${FW_TARGET} PRIVATE mucore_core ${FW_LIBRARIES} m)
+    target_link_libraries(${FW_TARGET} PRIVATE mucore_core ${FW_LIBRARIES} ${_tusb_lib} m)
 
     set(_app_bin "${CMAKE_BINARY_DIR}/${FW_OUTPUT_NAME}.bin")
+    set(_mem_check_ld "${MUCORE_LINKER_SCRIPT}")
+    if(_use_memory_ld)
+        set(_mem_check_ld "${_memory_ld}")
+    endif()
 
     # Post-build static ELF checks (float-only and fault vectors).
     add_custom_command(TARGET ${FW_TARGET} POST_BUILD
         COMMAND ${Python3_EXECUTABLE} "${MUCORE_ROOT}/tools/check_float_only.py"
-                --objdump "${CMAKE_OBJDUMP}" $<TARGET_FILE:${FW_TARGET}>
+                --objdump "${CMAKE_OBJDUMP}" $<TARGET_FILE:${FW_TARGET}> ${FW_EXTRA_FLOAT_CHECK_OBJECTS}
         COMMAND ${Python3_EXECUTABLE} "${MUCORE_ROOT}/tools/check_fault_vectors.py"
                 --objdump "${CMAKE_OBJDUMP}" --nm "${CMAKE_NM}" $<TARGET_FILE:${FW_TARGET}>
         COMMENT "Checking ${FW_OUTPUT_NAME}.elf for double precision and fault vectors"
@@ -187,7 +292,7 @@ function(mucore_add_firmware)
             COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:${FW_TARGET}> "${_app_bin}"
             COMMAND ${Python3_EXECUTABLE} "${MUCORE_ROOT}/tools/check_firmware.py"
                     --nm "${CMAKE_NM}" --elf $<TARGET_FILE:${FW_TARGET}>
-                    --memory-ld "${_memory_ld}" --min-stack "${FW_MIN_STACK}"
+                    --memory-ld "${_mem_check_ld}" --min-stack "${MUCORE_MIN_STACK}"
             COMMAND ${CMAKE_SIZE} $<TARGET_FILE:${FW_TARGET}>
             BYPRODUCTS "${_app_bin}"
             COMMENT "${FW_OUTPUT_NAME}.bin for 0x08000000 (no bootloader)"
@@ -211,8 +316,8 @@ function(mucore_add_firmware)
         COMMAND ${Python3_EXECUTABLE} "${_mubl_image}" stamp "${_app_bin}"
         COMMAND ${Python3_EXECUTABLE} "${MUCORE_ROOT}/tools/check_firmware.py"
                 --nm "${CMAKE_NM}" --elf $<TARGET_FILE:${FW_TARGET}>
-                --bin "${_app_bin}" --memory-ld "${_memory_ld}"
-                --min-stack "${FW_MIN_STACK}" --board-id ${_fw_MUBL_BOARD_ID}
+                --bin "${_app_bin}" --memory-ld "${_mem_check_ld}"
+                --min-stack "${MUCORE_MIN_STACK}" --board-id ${_fw_MUBL_BOARD_ID}
         COMMAND ${Python3_EXECUTABLE} "${_mubl_image}" apj "${_app_bin}"
                 --board-id ${_fw_MUBL_BOARD_ID} -o "${_app_apj}"
         ${_extra_cmds}
@@ -222,7 +327,11 @@ function(mucore_add_firmware)
         VERBATIM
     )
 
-    # Build µBL bootloader directly using third_party/mubl's Makefile.
+    # Build µBL bootloader when boards/<board>/mubl/board.h is present and not disabled.
+    if(NOT _has_mubl_board_h OR FW_NO_MUBL_BUILD)
+        return()
+    endif()
+
     find_program(_make_prog NAMES gmake make REQUIRED)
     string(REGEX REPLACE "gcc(\\.exe)?$" "" _cross "${CMAKE_C_COMPILER}")
     set(_mubl_build "${CMAKE_BINARY_DIR}/mubl")
@@ -249,12 +358,19 @@ function(mucore_add_firmware)
         VERBATIM
     )
 
-    if(FW_COMBINED_IMAGE AND _bl_max GREATER 0)
+    set(_combined_off 0)
+    if(DEFINED FW_COMBINED_APP_OFFSET)
+        set(_combined_off "${FW_COMBINED_APP_OFFSET}")
+    elseif(_bl_max GREATER 0)
+        set(_combined_off "${_bl_max}")
+    endif()
+
+    if(FW_COMBINED_IMAGE AND _combined_off GREATER 0)
         add_custom_target(${FW_TARGET}_combined ALL
             COMMAND ${Python3_EXECUTABLE} "${MUCORE_ROOT}/tools/combine_images.py"
                     --bootloader "${CMAKE_BINARY_DIR}/${FW_BOOTLOADER_NAME}.bin"
                     --app "${_app_bin}"
-                    --app-offset ${_bl_max}
+                    --app-offset ${_combined_off}
                     --output "${CMAKE_BINARY_DIR}/${FW_OUTPUT_NAME}-combined.bin"
             DEPENDS bootloader ${FW_TARGET}
             BYPRODUCTS "${CMAKE_BINARY_DIR}/${FW_OUTPUT_NAME}-combined.bin"

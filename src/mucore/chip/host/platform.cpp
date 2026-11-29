@@ -30,17 +30,20 @@ void set_group_busy(unsigned g, bool b) {
 
 void set_auto_run_groups(bool enable) { g_auto_run = enable; }
 
-void drain_pending_groups() {
+void drain_pending_groups(uint8_t below) {
   for (;;) {
     unsigned best = sched::max_groups;
     for (unsigned g = 1; g < sched::max_groups; g++) {
-      if (g_pending[g] &&
-          (best == sched::max_groups || g_prio[g] < g_prio[best]))
+      if (g_pending[g] && !g_busy[g] && g_prio[g] < below &&
+          (best == sched::max_groups || g_prio[g] < g_prio[best])) {
         best = g;
+      }
     }
     if (best == sched::max_groups) break;
     g_pending[best] = false;
+    g_busy[best] = true;
     sched::scheduler().run_group(best);
+    g_busy[best] = false;
   }
 }
 

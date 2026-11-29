@@ -7,8 +7,8 @@
 
 namespace mucore::chip {
 
-// Four unused NVIC interrupt lines on MPS2 AN386 dedicated to scheduler
-// groups 1..4.
-inline constexpr int sched_irqs[4] = {16, 17, 18, 19};
+// Five unused NVIC interrupt lines on MPS2 AN386 dedicated to scheduler
+// groups 1..5.
+inline constexpr int sched_irqs[5] = {16, 17, 18, 19, 20};
 
 }  // namespace mucore::chip

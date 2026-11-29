@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace mucore::hal {
 
@@ -17,6 +18,34 @@ class SpiDevice {
   // Place SPI bus pins into a safe low-power / non-back-powering state when the
   // slave is off, or re-enable them once the slave is powered.
   virtual void set_bus_powered(bool powered) { (void)powered; }
+  // Change the maximum SCK clock rate for subsequent transfers.
+  virtual void set_max_hz(uint32_t hz) { (void)hz; }
+  // Enforce a minimum quiet interval after CS deassertion before the next
+  // transfer (e.g. sensor inter-transfer recovery time).
+  virtual void set_min_gap_us(uint32_t us) { (void)us; }
+};
+
+class I2cDevice {
+ public:
+  virtual ~I2cDevice() = default;
+  virtual bool write(const uint8_t* data, size_t n) = 0;
+  virtual bool write_read(const uint8_t* tx, size_t ntx, uint8_t* rx,
+                          size_t nrx) = 0;
+};
+
+// Block storage in 512-byte sectors (SD card, etc.).
+class BlockDevice {
+ public:
+  static constexpr size_t sector_bytes = 512;
+
+  virtual ~BlockDevice() = default;
+  virtual bool present() = 0;
+  virtual bool init() = 0;
+  virtual bool ready() const = 0;
+  virtual uint32_t sector_count() const = 0;
+  virtual bool read(uint32_t sector, uint8_t* buf, uint32_t count) = 0;
+  virtual bool write(uint32_t sector, const uint8_t* buf, uint32_t count) = 0;
+  virtual bool sync() = 0;
 };
 
 class UartPort {
@@ -34,11 +63,26 @@ class UartPort {
 };
 
 struct CanFrame {
-  uint32_t id = 0;  // 29-bit extended CAN ID
+  uint32_t id = 0;  // 11-bit standard or 29-bit extended CAN ID
   uint8_t data[8]{};
   uint8_t len = 0;
+  bool extended = true;
+  bool remote = false;
   uint64_t ts_us = 0;  // monotonic reception timestamp (us)
 };
+
+enum class CanMode : uint8_t { normal, listen_only, loopback };
+
+// Status flags returned by CanBus::status() (matches SLCAN 'F' bit layout).
+namespace can_status {
+inline constexpr uint8_t rx_overflow = 1U << 0;
+inline constexpr uint8_t tx_full = 1U << 1;
+inline constexpr uint8_t error_warning = 1U << 2;
+inline constexpr uint8_t rx_overrun = 1U << 3;
+inline constexpr uint8_t error_passive = 1U << 4;
+inline constexpr uint8_t arbitration_lost = 1U << 5;
+inline constexpr uint8_t bus_error = 1U << 6;
+}  // namespace can_status
 
 // 32-bit extended-ID acceptance filter entry (matches when (rx_id & mask) ==
 // (id & mask)).
@@ -77,21 +121,49 @@ struct CanFilter {
 class CanBus {
  public:
   virtual ~CanBus() = default;
-  virtual bool init(uint32_t bitrate, bool listen_only = false) = 0;
+  virtual bool open(uint32_t bitrate, CanMode mode = CanMode::normal) = 0;
+  virtual void close() {}
+  virtual bool is_open() const { return false; }
+
+  // Convenience alias for DroneCAN callers.
+  bool init(uint32_t bitrate, bool listen_only = false) {
+    return open(bitrate, listen_only ? CanMode::listen_only : CanMode::normal);
+  }
+
   // Install hardware acceptance filters. Passing count == 0 accepts all 29-bit
-  // extended frames.
+  // extended data frames.
   virtual bool set_filters(const CanFilter* filters, size_t count) {
     (void)filters;
     (void)count;
     return true;
   }
-  virtual bool receive(CanFrame& out) = 0;
-  // Queue a 29-bit extended frame for transmission. When track_ts is true,
-  // hardware TX completion records a monotonic timestamp retrievable via
+
+  // Queue a frame for transmission. When track_ts is true, hardware TX
+  // completion records a monotonic timestamp retrievable via
   // take_tx_timestamp().
-  virtual bool transmit(uint32_t id, const uint8_t* data, uint8_t len,
-                        bool track_ts = false) = 0;
-  virtual bool tx_idle() const = 0;
+  virtual bool send(const CanFrame& frame, bool track_ts = false) = 0;
+
+  // Convenience helper for 29-bit extended DroneCAN data frames.
+  bool transmit(uint32_t id, const uint8_t* data, uint8_t len,
+                bool track_ts = false) {
+    CanFrame frame{};
+    frame.id = id;
+    frame.len = len > 8U ? 8U : len;
+    frame.extended = true;
+    frame.remote = false;
+    if (frame.len > 0U && data != nullptr) {
+      std::memcpy(frame.data, data, frame.len);
+    }
+    return send(frame, track_ts);
+  }
+
+  virtual bool receive(CanFrame& out) = 0;
+  // Status bitmask (can_status::*); when clear is true, sticky bits are reset.
+  virtual uint8_t status(bool clear) {
+    (void)clear;
+    return 0;
+  }
+  virtual bool tx_idle() const { return true; }
   virtual bool take_tx_timestamp(uint64_t& ts_us) {
     (void)ts_us;
     return false;
@@ -101,10 +173,12 @@ class CanBus {
   virtual bool take_bus_error() { return false; }
   // Monotonic count of dropped RX frames (hardware FIFO overrun or software
   // ring full).
-  virtual uint32_t rx_dropped() const = 0;
+  virtual uint32_t rx_dropped() const { return 0; }
   // Live controller error state (error warning, error passive, or bus-off).
-  virtual bool error_warning() const = 0;
-  virtual uint32_t bitrate() const = 0;
+  virtual bool error_warning() const { return false; }
+  virtual uint32_t bitrate() const { return 0; }
+  // Optional callback invoked from RX/TX interrupts to wake a scheduler group.
+  virtual void set_wakeup(void (*fn)()) { (void)fn; }
 };
 
 // Combines live controller error state with a decaying recent-RX-drop window so
@@ -150,6 +224,12 @@ class GpioOut {
  public:
   virtual ~GpioOut() = default;
   virtual void write(bool high) = 0;
+};
+
+class GpioIn {
+ public:
+  virtual ~GpioIn() = default;
+  virtual bool read() const = 0;
 };
 
 // Hardware rising-edge capture for a 1PPS timing pulse (e.g. GNSS TIMEPULSE).

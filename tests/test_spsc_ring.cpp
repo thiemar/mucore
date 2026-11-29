@@ -17,6 +17,7 @@ void test_spsc_basic_and_wraparound() {
   CHECK(r.push(20));
   CHECK(r.push(30));
   CHECK(!r.push(40));
+  CHECK(r.dropped() == 1);
   CHECK(r.size() == 3);
   CHECK(r.free() == 0);
 
@@ -106,6 +107,25 @@ void test_byte_ring_wraparound_and_edges() {
   CHECK(b.push(42));
   b.clear();
   CHECK(b.empty());
+
+  // Zero-copy block write_all / peek / consume across wraparound.
+  ByteRing<16> blk;
+  const uint8_t data[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  CHECK(blk.write_all(data, 12));
+  CHECK(!blk.write_all(data, 5));
+  CHECK(blk.dropped_bytes() == 5);
+  const uint8_t* ptr = nullptr;
+  CHECK(blk.peek(&ptr) == 12 && ptr[0] == 1);
+  blk.consume(10);
+  CHECK(blk.used() == 2);
+  CHECK(blk.write_all(data, 12));
+  size_t n = blk.peek(&ptr);
+  CHECK(n == 6 && ptr[0] == 11 && ptr[1] == 12 && ptr[2] == 1);
+  blk.consume(n);
+  n = blk.peek(&ptr);
+  CHECK(n == 8 && ptr[0] == 5);
+  blk.consume(n);
+  CHECK(blk.empty());
 }
 
 }  // namespace

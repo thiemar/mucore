@@ -9,6 +9,7 @@ int g1 = 0;
 int g2 = 0;
 int g3 = 0;
 int g4 = 0;
+int g5 = 0;
 
 void fn0() {
   g0++;
@@ -30,6 +31,10 @@ void fn4() {
   g4++;
   mucore::host::advance_us(5);
 }
+void fn5() {
+  g5++;
+  mucore::host::advance_us(8);
+}
 
 void test_validation_and_limits() {
   using namespace mucore;
@@ -37,6 +42,7 @@ void test_validation_and_limits() {
   auto& s = sched::scheduler();
   s.reset();
   CHECK(s.count() == 0);
+  CHECK(s.ticks() == 0);
   CHECK(!s.hard_overrun());
 
   // Calls before start() are no-ops.
@@ -48,20 +54,20 @@ void test_validation_and_limits() {
   CHECK(!s.add({"null_fn", 1, 1, sched::Deadline::hard, nullptr}));
   CHECK(s.count() == 0);
 
-  // Fill all max_groups slots.
+  // Fill all max_groups slots (6 groups: 0..5).
   CHECK(s.add({"g0", 1, 2, sched::Deadline::hard, fn0}));
   CHECK(s.add({"g1", 2, 4, sched::Deadline::hard, fn1}));
   CHECK(s.add({"g2", 5, 6, sched::Deadline::soft, fn2}));
   CHECK(s.add({"g3", 10, 8, sched::Deadline::soft, fn3}));
   CHECK(s.add({"g4", 20, 10, sched::Deadline::soft, fn4}));
+  CHECK(s.add({"g5", 50, 12, sched::Deadline::soft, fn5}));
   CHECK(s.count() == sched::max_groups);
 
   // Beyond max_groups rejected.
-  CHECK(!s.add({"overflow", 1, 12, sched::Deadline::soft, fn0}));
+  CHECK(!s.add({"overflow", 1, 14, sched::Deadline::soft, fn0}));
 
   s.start();
-  // Adding after start() rejected even if reset wasn't called.
-  CHECK(!s.add({"after_start", 1, 12, sched::Deadline::soft, fn0}));
+  CHECK(!s.add({"after_start", 1, 14, sched::Deadline::soft, fn0}));
 
   // Out-of-range stats return zeroed struct; invalid wake indices are ignored.
   const auto oob = s.stats(sched::max_groups);
@@ -75,7 +81,7 @@ void test_validation_and_limits() {
 void test_dividers_overruns_and_stats() {
   using namespace mucore;
 
-  g0 = g1 = g2 = g3 = g4 = 0;
+  g0 = g1 = g2 = g3 = g4 = g5 = 0;
   host::set_time_us(0);
   host::set_auto_run_groups(true);
 
@@ -90,6 +96,7 @@ void test_dividers_overruns_and_stats() {
   for (int i = 0; i < 10; i++) {
     s.on_tick();
   }
+  CHECK(s.ticks() == 10);
   CHECK(g0 == 10);
   CHECK(g1 == 5);
   CHECK(g2 == 2);
@@ -128,6 +135,41 @@ void test_dividers_overruns_and_stats() {
   host::set_group_busy(1, false);
 }
 
+void test_phase_and_group0_overrun() {
+  using namespace mucore;
+
+  static int phase_ticks[4];
+  static int phase_n;
+  phase_n = 0;
+
+  host::set_time_us(0);
+  host::set_auto_run_groups(true);
+
+  auto& s = sched::scheduler();
+  s.reset();
+  CHECK(s.add(
+      {"tick", 1, 2, sched::Deadline::hard, []() { host::advance_us(1200); }}));
+  CHECK(s.add({"phased", 4, 4, sched::Deadline::soft,
+               []() {
+                 if (phase_n < 4) {
+                   phase_ticks[phase_n++] =
+                       static_cast<int>(sched::scheduler().ticks() - 1);
+                 }
+               },
+               2}));
+  s.start();
+
+  for (int i = 0; i < 8; i++) {
+    s.on_tick();
+  }
+  CHECK(phase_n == 2);
+  CHECK(phase_ticks[0] == 2);
+  CHECK(phase_ticks[1] == 6);
+  // Group 0 ran 1200 us > 1000 us period -> hard overrun detected.
+  CHECK(s.stats(0).overruns == 8);
+  CHECK(s.hard_overrun());
+}
+
 void test_deferred_priority_ordering() {
   using namespace mucore;
 
@@ -151,10 +193,13 @@ void test_deferred_priority_ordering() {
   s.start();
 
   s.on_tick();
-  host::drain_pending_groups();
-  CHECK(idx == 3);
+  // Drain only groups more urgent than priority 8 -> high(4), mid(6), NOT low.
+  host::drain_pending_groups(8);
+  CHECK(idx == 2);
   CHECK(order[0] == 4);
   CHECK(order[1] == 6);
+  host::drain_pending_groups();
+  CHECK(idx == 3);
   CHECK(order[2] == 10);
 
   host::set_auto_run_groups(true);
@@ -165,6 +210,7 @@ void test_deferred_priority_ordering() {
 int main() {
   test_validation_and_limits();
   test_dividers_overruns_and_stats();
+  test_phase_and_group0_overrun();
   test_deferred_priority_ordering();
   return test::result();
 }

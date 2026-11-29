@@ -1,7 +1,7 @@
 # STM32F3 (Cortex-M4F with FPv4-SP): compiler flags, CMSIS headers, chip drivers, linker script.
 set(MUCORE_CPU_FLAGS -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard)
 
-if(NOT DEFINED MUCORE_MIN_STACK)
+if(NOT DEFINED MUCORE_MIN_STACK OR "${MUCORE_MIN_STACK}" STREQUAL "")
     set(MUCORE_MIN_STACK 2K)
 endif()
 

@@ -10,11 +10,11 @@ Scheduler& scheduler() { return g_scheduler; }
 
 void Scheduler::reset() {
   count_ = 0;
+  ticks_ = 0;
   started_ = false;
   hard_overrun_.store(false, std::memory_order_relaxed);
   for (unsigned i = 0; i < max_groups; i++) {
     cfg_[i] = GroupConfig{};
-    rt_[i].countdown = 1;
     rt_[i].runs.store(0, std::memory_order_relaxed);
     rt_[i].overruns.store(0, std::memory_order_relaxed);
     rt_[i].release_cycles.store(0, std::memory_order_relaxed);
@@ -27,7 +27,6 @@ bool Scheduler::add(const GroupConfig& cfg) {
   if (started_ || count_ >= max_groups || cfg.divider == 0 || cfg.fn == nullptr)
     return false;
   cfg_[count_] = cfg;
-  rt_[count_].countdown = 1;
   count_++;
   return true;
 }
@@ -41,11 +40,13 @@ void Scheduler::start() {
 
 void Scheduler::on_tick() {
   if (!started_) return;
+  const uint64_t tick = ticks_++;
   const uint32_t now = backend::cycles();
 
+  // Release lower-rate groups first so a long tick group cannot delay their
+  // release timestamp.
   for (unsigned g = 1; g < count_; g++) {
-    if (--rt_[g].countdown > 0) continue;
-    rt_[g].countdown = cfg_[g].divider;
+    if ((tick % cfg_[g].divider) != (cfg_[g].phase % cfg_[g].divider)) continue;
     if (backend::busy(g)) {
       rt_[g].overruns.fetch_add(1, std::memory_order_relaxed);
       if (cfg_[g].deadline == Deadline::hard) {
@@ -57,12 +58,10 @@ void Scheduler::on_tick() {
     backend::pend(g);
   }
 
-  if (count_ > 0) {
-    if (--rt_[0].countdown == 0) {
-      rt_[0].countdown = cfg_[0].divider;
-      rt_[0].release_cycles.store(now, std::memory_order_relaxed);
-      run_group(0);
-    }
+  if (count_ > 0 &&
+      (tick % cfg_[0].divider) == (cfg_[0].phase % cfg_[0].divider)) {
+    rt_[0].release_cycles.store(now, std::memory_order_relaxed);
+    run_group(0);
   }
 }
 
@@ -70,8 +69,8 @@ void Scheduler::wake(unsigned g) {
   if (!started_ || g == 0 || g >= count_) return;
   if (!backend::busy(g)) {
     rt_[g].release_cycles.store(backend::cycles(), std::memory_order_relaxed);
+    backend::pend(g);
   }
-  backend::pend(g);
 }
 
 void Scheduler::run_group(unsigned g) {
@@ -86,6 +85,12 @@ void Scheduler::run_group(unsigned g) {
   uint32_t prev = rt_[g].max_us.load(std::memory_order_relaxed);
   while (us > prev && !rt_[g].max_us.compare_exchange_weak(
                           prev, us, std::memory_order_relaxed)) {
+  }
+  if (g == 0 && us >= 1000U * cfg_[0].divider) {
+    rt_[0].overruns.fetch_add(1, std::memory_order_relaxed);
+    if (cfg_[0].deadline == Deadline::hard) {
+      hard_overrun_.store(true, std::memory_order_relaxed);
+    }
   }
 }
 

@@ -1,11 +1,25 @@
 #include "mucore/mubl/mubl.hpp"
 
 // clang-format off
-// mubl/board.h must precede mubl_config.h and mubl_app.h (config macros).
+// When a board supplies boards/<board>/mubl/board.h, include it before
+// mubl_config.h and mubl_app.h so all MUBL_* board macros are visible.
+// Otherwise MUBL_HANDOFF_ADDR and board identity macros come from CMake.
+#if defined(MUCORE_HAS_MUBL_BOARD_H) || __has_include("mubl/board.h")
 #include "mubl/board.h"
 #include "mubl_config.h"
+#endif
 #include "mubl_app.h"
 // clang-format on
+
+#ifndef MUBL_BOARD_NAME
+#define MUBL_BOARD_NAME ""
+#endif
+#ifndef MUBL_HW_VERSION_MAJOR
+#define MUBL_HW_VERSION_MAJOR 0
+#endif
+#ifndef MUBL_HW_VERSION_MINOR
+#define MUBL_HW_VERSION_MINOR 0
+#endif
 
 // ArduPilot/µBL unsigned application descriptor stamped post-build by
 // third_party/mubl/tools/mubl_image.py. Declared const volatile via mubl_app.h

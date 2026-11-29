@@ -11,9 +11,10 @@ namespace mucore::irq {
 namespace {
 
 constexpr int vector_count = 16 + MUCORE_IRQ_COUNT;
-constexpr uint32_t align_bytes = vector_count * 4 <= 256   ? 256
-                                 : vector_count * 4 <= 512 ? 512
-                                                           : 1024;
+constexpr uint32_t align_bytes = vector_count * 4 <= 256    ? 256
+                                 : vector_count * 4 <= 512  ? 512
+                                 : vector_count * 4 <= 1024 ? 1024
+                                                            : 2048;
 alignas(align_bytes) Handler ram_vectors[vector_count];
 
 std::atomic<uint32_t> unexpected{0};

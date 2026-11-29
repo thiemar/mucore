@@ -22,6 +22,9 @@ extern "C" [[noreturn]] __attribute__((used)) void fault_record(
                     SCB->CFSR,   SCB->HFSR, SCB->MMFAR,
                     SCB->BFAR,   count};
   __DSB();
+#if (__CORTEX_M == 7)
+  SCB_CleanDCache();
+#endif
   NVIC_SystemReset();
 }
 

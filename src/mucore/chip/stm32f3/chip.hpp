@@ -15,12 +15,9 @@
 namespace mucore::chip {
 
 // Spare NVIC lines on STM32F302/F303 used by the scheduler for rate
-// groups 1..4.
+// groups 1..5.
 inline constexpr int sched_irqs[sched::max_groups - 1] = {
-    I2C1_EV_IRQn,
-    I2C1_ER_IRQn,
-    I2C2_EV_IRQn,
-    I2C2_ER_IRQn,
+    I2C1_EV_IRQn, I2C1_ER_IRQn, I2C2_EV_IRQn, I2C2_ER_IRQn, RTC_Alarm_IRQn,
 };
 
 }  // namespace mucore::chip

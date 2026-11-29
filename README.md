@@ -5,17 +5,18 @@ Shared Cortex-M embedded firmware platform, HAL, build system, verification tool
 ## What µcore Provides
 
 - **Portable runtime (`mucore::core`)**:
-  - `mucore/core/scheduler.hpp`: NVIC rate-group scheduler (up to 5 priority-ordered rate groups, overrun/latency stats, wake-from-ISR)
+  - `mucore/core/scheduler.hpp`: NVIC rate-group scheduler (up to 6 priority-ordered rate groups, phase stagger, overrun/latency stats, wake-from-ISR)
   - `mucore/core/spsc_ring.hpp`: lock-free `SpscRing<T, N>` and `ByteRing<N>`
   - `mucore/core/crc.hpp`: IEEE 802.3 / zlib CRC-32
   - `mucore/core/flash_store.hpp`: power-fail-safe CRC-32 ping-pong flash record persistence
-  - `mucore/core/can_timing.hpp`: exact CAN nominal bit-timing solver
+  - `mucore/core/can_timing.hpp`: exact CAN nominal bit-timing solver (bxCAN and FDCAN)
 - **Hardware abstraction (`mucore::hal`, `mucore::platform`)**:
-  - Canonical interfaces (`CanBus`, `CanFilter`, `CanErrorTracker`, `SpiDevice`, `UartPort`, `GpioOut`, `PpsCapture`, `FlashStorage`)
+  - Canonical interfaces (`CanBus`, `CanFrame`, `CanMode`, `can_status`, `CanFilter`, `CanErrorTracker`, `SpiDevice`, `I2cDevice`, `BlockDevice`, `UartPort`, `GpioOut`, `GpioIn`, `PpsCapture`, `FlashStorage`)
   - Deterministic host stand-in (`mucore::host`) with `MemoryFlash` and simulated clock/scheduler for ASan+UBSan unit tests
-- **Cortex-M architecture & STM32 chip drivers (`mucore::arch`, `mucore::stm32f3`)**:
-  - Startup, RAM vector table (`mucore::irq`), `.noinit` fault capture (`mucore::fault`), `_sbrk` heap guard
-  - Unified STM32F3 drivers: clock tree with HSI fallback, GPIO, TIM2 1 MHz monotonic clock + optional TIM2_CH1 1PPS capture, TIM6 1 kHz scheduler tick, IWDG, internal flash, SPI master with power-off pin parking, interrupt-driven USART, and unified bxCAN (hardware acceptance filters, optional transceiver silent pin, optional hardware TX timestamping, listen-only autobaud, `ABOM`)
+- **Cortex-M architecture & STM32 chip drivers (`mucore::arch`, `mucore::stm32f3`, `mucore::stm32f4`, `mucore::stm32g4`, `mucore::stm32h7`)**:
+  - Cortex-M4F and Cortex-M7 startup (incl. M7 MPU non-cacheable DMA region, ITCM/AXI init, I/D-Cache enable), RAM vector table (`mucore::irq`, `with_ceiling`), `.noinit` fault capture (`mucore::fault`), `_sbrk` heap guard
+  - Shared bxCAN core (`mucore/chip/stm32_common/bxcan_core.hpp`) used by both `stm32f3` and `stm32f4` (hardware acceptance filters, standard+extended+remote frames, normal/listen-only/loopback modes, optional transceiver silent pin, TX timestamps, `ABOM`, `TXFP`, status flags)
+  - Full bare-metal drivers for STM32F3 (`CAN`, `SPI`, `USART`, `TIM2`+1PPS, `TIM6`, `IWDG`, flash), STM32F4 (`CAN1`, `SPI`, `TIM7`, `IWDG`, flash), STM32G4 (`SPI`, `USART`/`LPUART`, `USB FS` TinyUSB, `EXTI`, `TIM7`, `IWDG`, flash), and STM32H7 (`FDCAN` with bus-off recovery, `SPI`, `I2C`, `SDMMC` IDMA, `USB OTG` TinyUSB, debug `USART`, `TIM7`)
 - **µBL bootloader integration (`mucore::mubl`)**:
   - Wraps `third_party/mubl/app/mubl_app.h`, using `MUBL_DEFINE_APP_DESCRIPTOR` and `const volatile` `mubl_app_image_crc()` so post-link CRCs are never constant-folded
   - Builds µBL, derives `memory.ld` from `boards/<board>/mubl/board.h`, stamps `.bin`, generates `.apj`, optional DroneCAN-named `.bin`, and combined factory image

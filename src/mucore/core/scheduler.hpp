@@ -8,7 +8,7 @@
 
 namespace mucore::sched {
 
-inline constexpr unsigned max_groups = 5;
+inline constexpr unsigned max_groups = 6;
 
 enum class Deadline : uint8_t { hard, soft };
 
@@ -19,6 +19,7 @@ struct GroupConfig {
   uint8_t priority = 0;  // NVIC priority (lower number = higher priority)
   Deadline deadline = Deadline::hard;
   void (*fn)() = nullptr;
+  uint16_t phase = 0;  // tick offset within divider to stagger releases
 };
 
 struct GroupStats {
@@ -38,6 +39,7 @@ class Scheduler {
   void run_group(unsigned g);
 
   unsigned count() const { return count_; }
+  uint64_t ticks() const { return ticks_; }
   const GroupConfig& config(unsigned g) const { return cfg_[g]; }
   GroupStats stats(unsigned g) const;
   bool hard_overrun() const {
@@ -47,7 +49,6 @@ class Scheduler {
 
  private:
   struct Runtime {
-    uint16_t countdown = 1;
     std::atomic<uint32_t> runs{0};
     std::atomic<uint32_t> overruns{0};
     std::atomic<uint32_t> release_cycles{0};
@@ -58,6 +59,7 @@ class Scheduler {
   GroupConfig cfg_[max_groups]{};
   Runtime rt_[max_groups]{};
   unsigned count_ = 0;
+  uint64_t ticks_ = 0;
   bool started_ = false;
   std::atomic<bool> hard_overrun_{false};
 };

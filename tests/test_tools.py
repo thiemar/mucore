@@ -58,6 +58,21 @@ class CheckFirmwareExprTest(unittest.TestCase):
             self.assertEqual(regions["CONFIG_FLASH"], (0x0800F000, 4 * 1024))
             self.assertEqual(regions["RAM"], (0x20000100, 16 * 1024 - 256))
 
+        h7_sample = """
+        MEMORY
+        {
+            FLASH (rx) : ORIGIN = 0x08020000, LENGTH = 896K
+            DTCM (rwx) : ORIGIN = 0x20000000 + 256, LENGTH = 128K - 256
+            AXI (rwx)  : ORIGIN = 0x24000000, LENGTH = 320K
+        }
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "h7.ld"
+            p.write_text(h7_sample, encoding="utf-8")
+            regions = check_firmware.parse_memory_ld(str(p))
+            self.assertEqual(regions["FLASH"], (0x08020000, 896 * 1024))
+            self.assertEqual(regions["DTCM"], (0x20000100, 128 * 1024 - 256))
+
     def test_check_stamped_bin_valid_and_corrupt(self) -> None:
         flash_origin = 0x08002800
         flash_end = flash_origin + 50 * 1024

@@ -13,7 +13,8 @@ void group_isr() {
 }
 
 constexpr irq::Handler handlers[max_groups] = {
-    nullptr, group_isr<1>, group_isr<2>, group_isr<3>, group_isr<4>,
+    nullptr,      group_isr<1>, group_isr<2>,
+    group_isr<3>, group_isr<4>, group_isr<5>,
 };
 
 uint32_t cycles_us = 1;
@@ -22,6 +23,9 @@ uint32_t cycles_us = 1;
 
 void attach(unsigned g, uint8_t priority) {
   CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+#if (__CORTEX_M == 7)
+  DWT->LAR = 0xC5ACCE55U;
+#endif
   DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
   cycles_us = SystemCoreClock / 1000000U;
   irq::attach(chip::sched_irqs[g - 1U], handlers[g], priority);

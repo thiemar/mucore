@@ -287,11 +287,12 @@ def main() -> int:
     ram_size = args.ram_size
     if args.memory_ld:
         regions = parse_memory_ld(args.memory_ld)
-        if "FLASH" not in regions or "RAM" not in regions:
-            print(f"ERROR: FLASH/RAM regions not found in {args.memory_ld}", file=sys.stderr)
+        ram_region = regions.get("RAM") or regions.get("DTCM")
+        if "FLASH" not in regions or ram_region is None:
+            print(f"ERROR: FLASH and RAM/DTCM regions not found in {args.memory_ld}", file=sys.stderr)
             return 1
         flash_origin, flash_size = regions["FLASH"]
-        ram_origin, ram_size = regions["RAM"]
+        ram_origin, ram_size = ram_region
 
     if None in (flash_origin, flash_size, ram_origin, ram_size):
         print("ERROR: provide --memory-ld or all of --flash-origin/size and --ram-origin/size", file=sys.stderr)
