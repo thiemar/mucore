@@ -234,6 +234,113 @@ def check_elf_boundaries(nm: str, elf: str, flash_origin: int, flash_end: int,
     return errs
 
 
+def _is_noload_section_name(name: str) -> bool:
+    return (
+        name in (".bss", ".axi_bss", ".dma")
+        or name.startswith(".axi_bss.")
+        or name.startswith(".dma.")
+    )
+
+
+def check_noload_sections(objdump: str, path: str, check_relocs: bool = False) -> list[str]:
+    """Verify zeroed/NOLOAD sections (.axi_bss*, .dma*, .bss) carry no static initializers or relocations.
+
+    On a linked ELF (check_relocs=False), NOLOAD sections must not carry CONTENTS/LOAD flags.
+    On relocatable objects/archives (check_relocs=True), GCC marks custom sections like
+    .axi_bss.* and .dma.* as SHT_PROGBITS even when all-zero, so verify both zero static
+    relocations and 100% zero-filled section contents.
+    """
+    errs: list[str] = []
+    out = subprocess.check_output([objdump, "-h", path], text=True)
+    lines = out.splitlines()
+    progbins_noload: set[str] = set()
+    for i, line in enumerate(lines):
+        m = re.match(r"^\s*\d+\s+(\S+)\s+([0-9a-fA-F]+)\s+", line)
+        if not m:
+            continue
+        sec_name = m.group(1)
+        sec_size = int(m.group(2), 16)
+        if not _is_noload_section_name(sec_name) or sec_size == 0:
+            continue
+        flags_line = lines[i + 1] if i + 1 < len(lines) else ""
+        flags = {tok.strip(",") for tok in flags_line.split()}
+        if "CONTENTS" in flags or "LOAD" in flags:
+            if not check_relocs:
+                errs.append(
+                    f"{path}: zeroed/NOLOAD section '{sec_name}' ({sec_size} B) has LOAD/CONTENTS ({flags_line.strip()})"
+                )
+            else:
+                progbins_noload.add(sec_name)
+
+    if check_relocs:
+        rel = subprocess.check_output([objdump, "-r", path], text=True)
+        for line in rel.splitlines():
+            m = re.match(r"^RELOCATION RECORDS FOR \[([^\]]+)\]:", line)
+            if m and _is_noload_section_name(m.group(1)):
+                errs.append(
+                    f"{path}: zeroed/NOLOAD section '{m.group(1)}' contains static relocations"
+                )
+        if progbins_noload:
+            dump = subprocess.check_output([objdump, "-s", path], text=True)
+            cur_sec: str | None = None
+            reported: set[str] = set()
+            for line in dump.splitlines():
+                m_hdr = re.match(r"^Contents of section ([^:]+):$", line)
+                if m_hdr:
+                    sec = m_hdr.group(1)
+                    cur_sec = sec if sec in progbins_noload else None
+                    continue
+                if cur_sec is None or cur_sec in reported:
+                    continue
+                m_row = re.match(r"^\s+[0-9a-fA-F]+\s+([0-9a-fA-F ]+?)\s{2}", line)
+                if m_row and any(ch not in ("0", " ") for ch in m_row.group(1)):
+                    errs.append(
+                        f"{path}: zeroed/NOLOAD section '{cur_sec}' contains non-zero static initializer bytes ({line.strip()})"
+                    )
+                    reported.add(cur_sec)
+    return errs
+
+
+def load_demangled_symbols(nm: str, elf: str) -> list[tuple[str, int]]:
+    out = subprocess.check_output([nm, "-n", "-C", elf], text=True)
+    syms: list[tuple[str, int]] = []
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3:
+            try:
+                syms.append((parts[2].strip(), int(parts[0], 16)))
+            except ValueError:
+                pass
+    return syms
+
+
+def check_symbol_regions(nm: str, elf: str, regions: dict[str, tuple[int, int]],
+                         rules: list[str]) -> list[str]:
+    """Assert any linked symbol matching SYMBOL resides within REGION from memory.ld."""
+    if not rules:
+        return []
+    errs: list[str] = []
+    syms = load_demangled_symbols(nm, elf)
+    for rule in rules:
+        if "=" not in rule:
+            errs.append(f"invalid --require-region-if-present rule {rule!r} (expected SYMBOL=REGION)")
+            continue
+        sym_name, region_name = rule.split("=", 1)
+        if region_name not in regions:
+            errs.append(f"unknown region {region_name!r} for rule {rule!r}")
+            continue
+        r_origin, r_len = regions[region_name]
+        r_end = r_origin + r_len
+        for name, addr in syms:
+            if name == sym_name or name.endswith(f"::{sym_name}"):
+                if not (r_origin <= addr < r_end):
+                    errs.append(
+                        f"symbol {name!r} at 0x{addr:08x} is outside required region {region_name} "
+                        f"[0x{r_origin:08x}, 0x{r_end:08x})"
+                    )
+    return errs
+
+
 def check_stamped_bin(bin_path: str, flash_origin: int, flash_end: int,
                       ram_origin: int, ram_end: int, expected_board_id: int) -> list[str]:
     errs: list[str] = []
@@ -270,8 +377,11 @@ def check_stamped_bin(bin_path: str, flash_origin: int, flash_end: int,
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--nm", default="arm-none-eabi-nm")
+    ap.add_argument("--objdump", default="")
     ap.add_argument("--elf", required=True)
     ap.add_argument("--bin")
+    ap.add_argument("--noload-check-obj", nargs="*", default=[])
+    ap.add_argument("--require-region-if-present", action="append", default=[])
     ap.add_argument("--memory-ld", help="Parse FLASH and RAM regions directly from generated memory.ld")
     ap.add_argument("--flash-origin", type=eval_ld_expr)
     ap.add_argument("--flash-size", type=eval_ld_expr)
@@ -285,6 +395,7 @@ def main() -> int:
     flash_size = args.flash_size
     ram_origin = args.ram_origin
     ram_size = args.ram_size
+    regions: dict[str, tuple[int, int]] = {}
     if args.memory_ld:
         regions = parse_memory_ld(args.memory_ld)
         ram_region = regions.get("RAM") or regions.get("DTCM")
@@ -304,6 +415,12 @@ def main() -> int:
         ram_origin, ram_origin + ram_size,
         args.min_stack,
     )
+    if args.objdump:
+        errs += check_noload_sections(args.objdump, args.elf, check_relocs=False)
+        for obj in args.noload_check_obj:
+            errs += check_noload_sections(args.objdump, obj, check_relocs=True)
+    if args.require_region_if_present:
+        errs += check_symbol_regions(args.nm, args.elf, regions, args.require_region_if_present)
     if args.bin and args.board_id is not None:
         errs += check_stamped_bin(
             args.bin,

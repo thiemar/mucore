@@ -10,7 +10,7 @@ function(mucore_add_firmware)
     cmake_parse_arguments(FW
         "COMBINED_IMAGE;DRONECAN_IMAGE;HAS_USB;NO_MUBL_BUILD"
         "TARGET;OUTPUT_NAME;BOARD;BOARD_DIR;BOOTLOADER;CHIP;DEVICE;VERSION_MAJOR;VERSION_MINOR;GIT_SHORT;BOOTLOADER_NAME;BOOTLOADER_MAX_SIZE;COMBINED_APP_OFFSET;BOARD_ID;BOARD_NAME;HW_VERSION_MAJOR;HW_VERSION_MINOR;MUBL_HANDOFF_ADDR;FLASH_ORIGIN;FLASH_SIZE;FLASH_SIZE_NO_BL;CONFIG_ORIGIN;CONFIG_SIZE;RAM_SIZE;RAM_RESERVED;AXI_SIZE;DMA_SIZE;MIN_STACK;TINYUSB_DIR;TINYUSB_CONFIG_DIR"
-        "SOURCES;LIBRARIES;INCLUDE_DIRS;DEFINES;EXTRA_FLOAT_CHECK_OBJECTS;EXTRA_DEPENDENCIES"
+        "SOURCES;LIBRARIES;INCLUDE_DIRS;DEFINES;EXTRA_FLOAT_CHECK_OBJECTS;EXTRA_DEPENDENCIES;REQUIRE_SYMBOL_REGIONS"
         ${ARGN}
     )
 
@@ -287,15 +287,32 @@ function(mucore_add_firmware)
         VERBATIM
     )
 
+    set(_noload_check_inputs $<TARGET_OBJECTS:${FW_TARGET}>)
+    foreach(_lib IN LISTS FW_LIBRARIES)
+        if(TARGET ${_lib})
+            get_target_property(_lib_type ${_lib} TYPE)
+            if(_lib_type STREQUAL "STATIC_LIBRARY")
+                list(APPEND _noload_check_inputs $<TARGET_FILE:${_lib}>)
+            endif()
+        endif()
+    endforeach()
+    set(_region_check_args "")
+    foreach(_rule IN LISTS FW_REQUIRE_SYMBOL_REGIONS)
+        list(APPEND _region_check_args --require-region-if-present "${_rule}")
+    endforeach()
+
     if(FW_BOOTLOADER STREQUAL "none")
         add_custom_command(TARGET ${FW_TARGET} POST_BUILD
             COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:${FW_TARGET}> "${_app_bin}"
             COMMAND ${Python3_EXECUTABLE} "${MUCORE_ROOT}/tools/check_firmware.py"
-                    --nm "${CMAKE_NM}" --elf $<TARGET_FILE:${FW_TARGET}>
+                    --nm "${CMAKE_NM}" --objdump "${CMAKE_OBJDUMP}" --elf $<TARGET_FILE:${FW_TARGET}>
                     --memory-ld "${_mem_check_ld}" --min-stack "${MUCORE_MIN_STACK}"
+                    --noload-check-obj ${_noload_check_inputs}
+                    ${_region_check_args}
             COMMAND ${CMAKE_SIZE} $<TARGET_FILE:${FW_TARGET}>
             BYPRODUCTS "${_app_bin}"
             COMMENT "${FW_OUTPUT_NAME}.bin for 0x08000000 (no bootloader)"
+            COMMAND_EXPAND_LISTS
             VERBATIM
         )
         return()
@@ -315,15 +332,18 @@ function(mucore_add_firmware)
         COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:${FW_TARGET}> "${_app_bin}"
         COMMAND ${Python3_EXECUTABLE} "${_mubl_image}" stamp "${_app_bin}"
         COMMAND ${Python3_EXECUTABLE} "${MUCORE_ROOT}/tools/check_firmware.py"
-                --nm "${CMAKE_NM}" --elf $<TARGET_FILE:${FW_TARGET}>
+                --nm "${CMAKE_NM}" --objdump "${CMAKE_OBJDUMP}" --elf $<TARGET_FILE:${FW_TARGET}>
                 --bin "${_app_bin}" --memory-ld "${_mem_check_ld}"
                 --min-stack "${MUCORE_MIN_STACK}" --board-id ${_fw_MUBL_BOARD_ID}
+                --noload-check-obj ${_noload_check_inputs}
+                ${_region_check_args}
         COMMAND ${Python3_EXECUTABLE} "${_mubl_image}" apj "${_app_bin}"
                 --board-id ${_fw_MUBL_BOARD_ID} -o "${_app_apj}"
         ${_extra_cmds}
         COMMAND ${CMAKE_SIZE} $<TARGET_FILE:${FW_TARGET}>
         BYPRODUCTS ${_post_byproducts}
         COMMENT "Stamping ${FW_OUTPUT_NAME}.bin for µBL and packaging ${FW_OUTPUT_NAME}.apj"
+        COMMAND_EXPAND_LISTS
         VERBATIM
     )
 
