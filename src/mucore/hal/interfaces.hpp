@@ -59,6 +59,9 @@ class UartPort {
     (void)baud;
     return true;
   }
+  // True once all previously queued TX bytes have physically left the port
+  // (software TX ring empty and UART shift-register transmission complete).
+  virtual bool tx_idle() const { return true; }
   virtual uint32_t rx_overruns() const { return 0; }
 };
 

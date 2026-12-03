@@ -11,8 +11,8 @@ DOUBLE_INSN = re.compile(
     r"v\w+(?:\.\w+)*\.f64(?:\.\w+)*|"
     r"__aeabi_d(?:add|sub|mul|div|rsub|neg|"
     r"cmpeq|cmplt|cmple|cmpge|cmpgt|cmpun|"
-    r"cdcmpeq|cdcmple|cdrcmple|cfcmpeq|cfcmple|cfrcmple|"
     r"2iz|2uiz|2lz|2ulz|2f|2h)|"
+    r"__aeabi_cd(?:cmpeq|cmple|rcmple)|"
     r"__aeabi_(?:f|h|i|ui|l|ul)2d"
     r")\b"
 )

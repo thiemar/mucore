@@ -309,6 +309,41 @@ void run_boot_1() {
   QCHECK(tracker.poll(false, 1U, 1000000ULL), "tracker drop latch");
   QCHECK(!tracker.poll(false, 1U, 3000000ULL), "tracker drop expire");
 
+  // Guarded BusFault read recovery (e.g. STM32H743 uncorrectable flash ECC).
+  sh_puts("[boot1] guarded_read_u32 BusFault recovery\n");
+  {
+    g_fault_hook_ran = 0U;
+    volatile uint32_t valid_word = 0xA55A1234U;
+    uint32_t out = 0U;
+    QCHECK(fault::guarded_read_u32(&valid_word, out) && out == 0xA55A1234U,
+           "guarded_read_u32 failed on valid RAM");
+
+    // 0x80000000 is unmapped on MPS2-AN386 and raises a precise BusFault.
+    const auto* bad_addr =
+        reinterpret_cast<const volatile uint32_t*>(0x80000000U);
+    out = 0xDEADBEEFU;
+    QCHECK(!fault::guarded_read_u32(bad_addr, out),
+           "guarded_read_u32 did not trap BusFault");
+    QCHECK(out == 0U, "guarded_read_u32 did not zero output on fault");
+    QCHECK(g_fault_hook_ran == 0U,
+           "mucore_on_fault() must not run for guarded BusFault");
+    QCHECK((SCB->CFSR & SCB_CFSR_BUSFAULTSR_Msk) == 0U,
+           "CFSR BusFault bits not cleared after recovery");
+
+    // Verify recovery also works when BusFault escalates to HardFault under
+    // PRIMASK=1.
+    __disable_irq();
+    out = 0xDEADBEEFU;
+    const bool esc_ok = fault::guarded_read_u32(bad_addr, out);
+    __enable_irq();
+    QCHECK(!esc_ok && out == 0U,
+           "guarded_read_u32 failed under PRIMASK HardFault escalation");
+    QCHECK(g_fault_hook_ran == 0U,
+           "mucore_on_fault() must not run for guarded escalated fault");
+    QCHECK((SCB->HFSR & SCB_HFSR_FORCED_Msk) == 0U,
+           "HFSR.FORCED not cleared after guarded escalated fault");
+  }
+
   // Write firmware-update handoff block to verify retention across reset.
   mubl::request_firmware_update(42U, 1000000U, 1U, "qemu-app.bin");
 

@@ -100,6 +100,7 @@ function(mucore_add_firmware)
 
     set(MUCORE_FLASH_VECTORS_LINE "")
     set(MUCORE_VECTORS_REGION "FLASH")
+    set(_split_no_bl FALSE)
     if(FW_BOOTLOADER STREQUAL "none")
         if(FW_FLASH_ORIGIN_NO_BL)
             set(MUCORE_FLASH_ORIGIN "${FW_FLASH_ORIGIN_NO_BL}")
@@ -115,6 +116,7 @@ function(mucore_add_firmware)
             set(MUCORE_FLASH_VECTORS_LINE
                 "FLASH_VECTORS (rx) : ORIGIN = ${FW_FLASH_VECTORS_ORIGIN_NO_BL}, LENGTH = ${FW_FLASH_VECTORS_SIZE_NO_BL}")
             set(MUCORE_VECTORS_REGION "FLASH_VECTORS")
+            set(_split_no_bl TRUE)
         endif()
         set(MUCORE_RAM_RESERVED 0)
     else()
@@ -314,20 +316,46 @@ function(mucore_add_firmware)
 
     if(FW_BOOTLOADER STREQUAL "none")
         set(_app_hex "${CMAKE_BINARY_DIR}/${FW_OUTPUT_NAME}.hex")
-        add_custom_command(TARGET ${FW_TARGET} POST_BUILD
-            COMMAND ${CMAKE_OBJCOPY} -O binary --gap-fill 0xFF $<TARGET_FILE:${FW_TARGET}> "${_app_bin}"
-            COMMAND ${CMAKE_OBJCOPY} -O ihex $<TARGET_FILE:${FW_TARGET}> "${_app_hex}"
-            COMMAND ${Python3_EXECUTABLE} "${MUCORE_ROOT}/tools/check_firmware.py"
-                    --nm "${CMAKE_NM}" --objdump "${CMAKE_OBJDUMP}" --elf $<TARGET_FILE:${FW_TARGET}>
-                    --memory-ld "${_mem_check_ld}" --min-stack "${MUCORE_MIN_STACK}"
-                    --noload-check-obj ${_noload_check_inputs}
-                    ${_region_check_args}
-            COMMAND ${CMAKE_SIZE} $<TARGET_FILE:${FW_TARGET}>
-            BYPRODUCTS "${_app_bin}" "${_app_hex}"
-            COMMENT "${FW_OUTPUT_NAME}.bin/.hex for 0x08000000 (no bootloader)"
-            COMMAND_EXPAND_LISTS
-            VERBATIM
-        )
+        if(_split_no_bl)
+            # Split layout straddles reserved persistent-config flash sectors:
+            # emit a sparse Intel HEX (skipping the reserved gap completely)
+            # plus non-overlapping vector/app binary segments instead of a
+            # gap-filled monolithic .bin that could erase config sectors.
+            set(_vec_bin "${CMAKE_BINARY_DIR}/${FW_OUTPUT_NAME}-vectors.bin")
+            set(_seg_app_bin "${CMAKE_BINARY_DIR}/${FW_OUTPUT_NAME}-app.bin")
+            add_custom_command(TARGET ${FW_TARGET} POST_BUILD
+                COMMAND ${CMAKE_OBJCOPY} -O ihex $<TARGET_FILE:${FW_TARGET}> "${_app_hex}"
+                COMMAND ${CMAKE_OBJCOPY} -O binary -j .isr_vector -j .app_descriptor $<TARGET_FILE:${FW_TARGET}> "${_vec_bin}"
+                COMMAND ${CMAKE_OBJCOPY} -O binary -R .isr_vector -R .app_descriptor $<TARGET_FILE:${FW_TARGET}> "${_seg_app_bin}"
+                COMMAND ${Python3_EXECUTABLE} "${MUCORE_ROOT}/tools/check_firmware.py"
+                        --nm "${CMAKE_NM}" --objdump "${CMAKE_OBJDUMP}" --elf $<TARGET_FILE:${FW_TARGET}>
+                        --memory-ld "${_mem_check_ld}" --min-stack "${MUCORE_MIN_STACK}"
+                        --hex "${_app_hex}"
+                        --forbid-hex-range "${FW_FLASH_VECTORS_ORIGIN_NO_BL}+${FW_FLASH_VECTORS_SIZE_NO_BL}:${MUCORE_FLASH_ORIGIN}"
+                        --noload-check-obj ${_noload_check_inputs}
+                        ${_region_check_args}
+                COMMAND ${CMAKE_SIZE} $<TARGET_FILE:${FW_TARGET}>
+                BYPRODUCTS "${_app_hex}" "${_vec_bin}" "${_seg_app_bin}"
+                COMMENT "${FW_OUTPUT_NAME}.hex and split -vectors/-app .bin (preserving reserved config sectors)"
+                COMMAND_EXPAND_LISTS
+                VERBATIM
+            )
+        else()
+            add_custom_command(TARGET ${FW_TARGET} POST_BUILD
+                COMMAND ${CMAKE_OBJCOPY} -O binary --gap-fill 0xFF $<TARGET_FILE:${FW_TARGET}> "${_app_bin}"
+                COMMAND ${CMAKE_OBJCOPY} -O ihex $<TARGET_FILE:${FW_TARGET}> "${_app_hex}"
+                COMMAND ${Python3_EXECUTABLE} "${MUCORE_ROOT}/tools/check_firmware.py"
+                        --nm "${CMAKE_NM}" --objdump "${CMAKE_OBJDUMP}" --elf $<TARGET_FILE:${FW_TARGET}>
+                        --memory-ld "${_mem_check_ld}" --min-stack "${MUCORE_MIN_STACK}"
+                        --noload-check-obj ${_noload_check_inputs}
+                        ${_region_check_args}
+                COMMAND ${CMAKE_SIZE} $<TARGET_FILE:${FW_TARGET}>
+                BYPRODUCTS "${_app_bin}" "${_app_hex}"
+                COMMENT "${FW_OUTPUT_NAME}.bin/.hex for 0x08000000 (no bootloader)"
+                COMMAND_EXPAND_LISTS
+                VERBATIM
+            )
+        endif()
         return()
     endif()
 

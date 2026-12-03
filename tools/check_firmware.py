@@ -374,12 +374,50 @@ def check_stamped_bin(bin_path: str, flash_origin: int, flash_end: int,
     return errs
 
 
+def check_ihex_forbidden_ranges(hex_path: str,
+                                ranges: list[tuple[int, int]]) -> list[str]:
+    """Verify an Intel HEX image emits zero bytes inside any forbidden [lo, hi) range."""
+    if not ranges:
+        return []
+    errs: list[str] = []
+    upper = 0
+    for lineno, raw in enumerate(pathlib.Path(hex_path).read_text().splitlines(), start=1):
+        line = raw.strip()
+        if not line:
+            continue
+        if not line.startswith(":") or len(line) < 11:
+            errs.append(f"{hex_path}:{lineno}: malformed Intel HEX record")
+            continue
+        count = int(line[1:3], 16)
+        addr = int(line[3:7], 16)
+        rtype = int(line[7:9], 16)
+        payload = bytes.fromhex(line[9:9 + 2 * count])
+        if rtype == 0x04 and count == 2:
+            upper = ((payload[0] << 8) | payload[1]) << 16
+        elif rtype == 0x02 and count == 2:
+            upper = ((payload[0] << 8) | payload[1]) << 4
+        elif rtype == 0x00 and count > 0:
+            rec_lo = upper + addr
+            rec_hi = rec_lo + count
+            for lo, hi in ranges:
+                if rec_lo < hi and rec_hi > lo:
+                    errs.append(
+                        f"{hex_path}:{lineno}: data [0x{rec_lo:08x}, 0x{rec_hi:08x}) "
+                        f"overlaps forbidden reserved range [0x{lo:08x}, 0x{hi:08x})"
+                    )
+                    return errs
+    return errs
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--nm", default="arm-none-eabi-nm")
     ap.add_argument("--objdump", default="")
     ap.add_argument("--elf", required=True)
     ap.add_argument("--bin")
+    ap.add_argument("--hex", help="Optional Intel HEX output to inspect")
+    ap.add_argument("--forbid-hex-range", action="append", default=[],
+                    help="Reserved START:END range that --hex must not emit data into")
     ap.add_argument("--noload-check-obj", nargs="*", default=[])
     ap.add_argument("--require-region-if-present", action="append", default=[])
     ap.add_argument("--memory-ld", help="Parse FLASH and RAM regions directly from generated memory.ld")
@@ -421,6 +459,17 @@ def main() -> int:
             errs += check_noload_sections(args.objdump, obj, check_relocs=True)
     if args.require_region_if_present:
         errs += check_symbol_regions(args.nm, args.elf, regions, args.require_region_if_present)
+    if args.hex and args.forbid_hex_range:
+        parsed_ranges: list[tuple[int, int]] = []
+        for spec in args.forbid_hex_range:
+            if ":" not in spec:
+                errs.append(f"invalid --forbid-hex-range {spec!r} (expected START:END)")
+                continue
+            lo_s, hi_s = spec.split(":", 1)
+            lo_v, hi_v = eval_ld_expr(lo_s), eval_ld_expr(hi_s)
+            if hi_v > lo_v:
+                parsed_ranges.append((lo_v, hi_v))
+        errs += check_ihex_forbidden_ranges(args.hex, parsed_ranges)
     if args.bin and args.board_id is not None:
         errs += check_stamped_bin(
             args.bin,

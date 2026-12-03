@@ -186,6 +186,9 @@ class CheckFloatOnlyTest(unittest.TestCase):
             "   34: R_ARM_THM_CALL __aeabi_ul2d",
             "   38: R_ARM_THM_CALL __aeabi_d2f",
             "   3c: R_ARM_THM_CALL __aeabi_d2iz",
+            "   40: R_ARM_THM_CALL __aeabi_cdcmpeq",
+            "   44: R_ARM_THM_CALL __aeabi_cdcmple",
+            "   48: R_ARM_THM_CALL __aeabi_cdrcmple",
         ]
         for line in must_match:
             self.assertIsNotNone(pat.search(line), f"expected match on: {line}")
@@ -195,6 +198,9 @@ class CheckFloatOnlyTest(unittest.TestCase):
             "   14: eeb8 0ac0   vcvt.f32.s32 s0, s0",
             "   18: R_ARM_THM_CALL __aeabi_fadd",
             "   1c: R_ARM_THM_CALL __aeabi_i2f",
+            "   20: R_ARM_THM_CALL __aeabi_cfcmpeq",
+            "   24: R_ARM_THM_CALL __aeabi_cfcmple",
+            "   28: R_ARM_THM_CALL __aeabi_cfrcmple",
         ]
         for line in must_not_match:
             self.assertIsNone(pat.search(line), f"unexpected match on: {line}")
@@ -239,6 +245,72 @@ class CheckFloatOnlyTest(unittest.TestCase):
             )
             m7_hits = check_float_only.check_file(objdump, str(m7_o))
             self.assertTrue(len(m7_hits) > 0, "check_float_only missed FPv5 .f64 instruction")
+
+            # Cortex-M4 Thumb object referencing RTABI32 double comparison
+            # helpers (__aeabi_cdcmpeq, __aeabi_cdcmple, __aeabi_cdrcmple) MUST
+            # fail for every helper!
+            for helper in ("__aeabi_cdcmpeq", "__aeabi_cdcmple", "__aeabi_cdrcmple"):
+                cmp_s = t / f"{helper}.s"
+                cmp_o = t / f"{helper}.o"
+                cmp_s.write_text(
+                    f".syntax unified\n.thumb\n.global f_{helper}\n"
+                    f".type f_{helper}, %function\n"
+                    f"f_{helper}:\n  bl {helper}\n  bx lr\n",
+                    encoding="utf-8",
+                )
+                subprocess.run(
+                    [gcc, "-mcpu=cortex-m4", "-mthumb", "-c", str(cmp_s), "-o", str(cmp_o)],
+                    check=True,
+                )
+                chits = check_float_only.check_file(objdump, str(cmp_o))
+                self.assertTrue(
+                    any(helper in line for _, line in chits),
+                    f"check_float_only missed {helper} in Thumb object: {chits}",
+                )
+
+
+class CheckIhexForbiddenRangesTest(unittest.TestCase):
+    @staticmethod
+    def _ihex_line(addr16: int, rtype: int, data: bytes) -> str:
+        rec = bytes([len(data), (addr16 >> 8) & 0xFF, addr16 & 0xFF, rtype]) + data
+        cksum = (-sum(rec)) & 0xFF
+        return ":" + (rec + bytes([cksum])).hex().upper()
+
+    def test_sparse_split_hex_skips_reserved_config_sectors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            good_hex = t / "good.hex"
+            good_hex.write_text(
+                "\n".join([
+                    self._ihex_line(0x0000, 0x04, bytes([0x08, 0x00])),
+                    self._ihex_line(0x0000, 0x00, b"\x00\x00\x02\x20"),  # 0x08000000
+                    self._ihex_line(0xC000, 0x00, b"\x01\x02\x03\x04"),  # 0x0800C000
+                    self._ihex_line(0x0000, 0x01, b""),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                check_firmware.check_ihex_forbidden_ranges(
+                    str(good_hex), [(0x08004000, 0x0800C000)]
+                ),
+                [],
+            )
+
+            bad_hex = t / "bad.hex"
+            bad_hex.write_text(
+                "\n".join([
+                    self._ihex_line(0x0000, 0x04, bytes([0x08, 0x00])),
+                    self._ihex_line(0x0000, 0x00, b"\x00\x00\x02\x20"),
+                    self._ihex_line(0x4000, 0x00, b"\xFF\xFF\xFF\xFF"),  # overlaps Sector 1!
+                    self._ihex_line(0xC000, 0x00, b"\x01\x02\x03\x04"),
+                    self._ihex_line(0x0000, 0x01, b""),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            errs = check_firmware.check_ihex_forbidden_ranges(
+                str(bad_hex), [(0x08004000, 0x0800C000)]
+            )
+            self.assertTrue(len(errs) > 0 and "forbidden reserved range" in errs[0])
 
 
 class CheckNoloadSectionsTest(unittest.TestCase):
