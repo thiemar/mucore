@@ -9,7 +9,7 @@
 function(mucore_add_firmware)
     cmake_parse_arguments(FW
         "COMBINED_IMAGE;DRONECAN_IMAGE;HAS_USB;NO_MUBL_BUILD"
-        "TARGET;OUTPUT_NAME;BOARD;BOARD_DIR;BOOTLOADER;CHIP;DEVICE;VERSION_MAJOR;VERSION_MINOR;GIT_SHORT;BOOTLOADER_NAME;BOOTLOADER_MAX_SIZE;COMBINED_APP_OFFSET;BOARD_ID;BOARD_NAME;HW_VERSION_MAJOR;HW_VERSION_MINOR;MUBL_HANDOFF_ADDR;FLASH_ORIGIN;FLASH_SIZE;FLASH_SIZE_NO_BL;CONFIG_ORIGIN;CONFIG_SIZE;RAM_SIZE;RAM_RESERVED;AXI_SIZE;DMA_SIZE;MIN_STACK;TINYUSB_DIR;TINYUSB_CONFIG_DIR"
+        "TARGET;OUTPUT_NAME;BOARD;BOARD_DIR;BOOTLOADER;CHIP;DEVICE;VERSION_MAJOR;VERSION_MINOR;GIT_SHORT;BOOTLOADER_NAME;BOOTLOADER_MAX_SIZE;COMBINED_APP_OFFSET;BOARD_ID;BOARD_NAME;HW_VERSION_MAJOR;HW_VERSION_MINOR;MUBL_HANDOFF_ADDR;FLASH_ORIGIN;FLASH_SIZE;FLASH_ORIGIN_NO_BL;FLASH_SIZE_NO_BL;FLASH_VECTORS_ORIGIN_NO_BL;FLASH_VECTORS_SIZE_NO_BL;CONFIG_ORIGIN;CONFIG_SIZE;RAM_SIZE;RAM_RESERVED;AXI_SIZE;DMA_SIZE;MIN_STACK;TINYUSB_DIR;TINYUSB_CONFIG_DIR"
         "SOURCES;LIBRARIES;INCLUDE_DIRS;DEFINES;EXTRA_FLOAT_CHECK_OBJECTS;EXTRA_DEPENDENCIES;REQUIRE_SYMBOL_REGIONS"
         ${ARGN}
     )
@@ -98,12 +98,23 @@ function(mucore_add_firmware)
     endif()
     set(MUCORE_HAS_USB ${FW_HAS_USB})
 
+    set(MUCORE_FLASH_VECTORS_LINE "")
+    set(MUCORE_VECTORS_REGION "FLASH")
     if(FW_BOOTLOADER STREQUAL "none")
-        set(MUCORE_FLASH_ORIGIN "0x08000000")
+        if(FW_FLASH_ORIGIN_NO_BL)
+            set(MUCORE_FLASH_ORIGIN "${FW_FLASH_ORIGIN_NO_BL}")
+        else()
+            set(MUCORE_FLASH_ORIGIN "0x08000000")
+        endif()
         if(FW_FLASH_SIZE_NO_BL)
             set(MUCORE_FLASH_SIZE "${FW_FLASH_SIZE_NO_BL}")
         else()
             set(MUCORE_FLASH_SIZE "${FW_FLASH_SIZE}")
+        endif()
+        if(FW_FLASH_VECTORS_ORIGIN_NO_BL AND FW_FLASH_VECTORS_SIZE_NO_BL)
+            set(MUCORE_FLASH_VECTORS_LINE
+                "FLASH_VECTORS (rx) : ORIGIN = ${FW_FLASH_VECTORS_ORIGIN_NO_BL}, LENGTH = ${FW_FLASH_VECTORS_SIZE_NO_BL}")
+            set(MUCORE_VECTORS_REGION "FLASH_VECTORS")
         endif()
         set(MUCORE_RAM_RESERVED 0)
     else()
@@ -302,16 +313,18 @@ function(mucore_add_firmware)
     endforeach()
 
     if(FW_BOOTLOADER STREQUAL "none")
+        set(_app_hex "${CMAKE_BINARY_DIR}/${FW_OUTPUT_NAME}.hex")
         add_custom_command(TARGET ${FW_TARGET} POST_BUILD
-            COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:${FW_TARGET}> "${_app_bin}"
+            COMMAND ${CMAKE_OBJCOPY} -O binary --gap-fill 0xFF $<TARGET_FILE:${FW_TARGET}> "${_app_bin}"
+            COMMAND ${CMAKE_OBJCOPY} -O ihex $<TARGET_FILE:${FW_TARGET}> "${_app_hex}"
             COMMAND ${Python3_EXECUTABLE} "${MUCORE_ROOT}/tools/check_firmware.py"
                     --nm "${CMAKE_NM}" --objdump "${CMAKE_OBJDUMP}" --elf $<TARGET_FILE:${FW_TARGET}>
                     --memory-ld "${_mem_check_ld}" --min-stack "${MUCORE_MIN_STACK}"
                     --noload-check-obj ${_noload_check_inputs}
                     ${_region_check_args}
             COMMAND ${CMAKE_SIZE} $<TARGET_FILE:${FW_TARGET}>
-            BYPRODUCTS "${_app_bin}"
-            COMMENT "${FW_OUTPUT_NAME}.bin for 0x08000000 (no bootloader)"
+            BYPRODUCTS "${_app_bin}" "${_app_hex}"
+            COMMENT "${FW_OUTPUT_NAME}.bin/.hex for 0x08000000 (no bootloader)"
             COMMAND_EXPAND_LISTS
             VERBATIM
         )

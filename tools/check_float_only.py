@@ -7,14 +7,20 @@ import subprocess
 import sys
 
 DOUBLE_INSN = re.compile(
-    r"\b(?:v\w+\.f64\b|__aeabi_d(?:add|sub|mul|div|cmpeq|cmplt|cmple|cmpge|cmpgt|"
-    r"cdcmpeq|cdcmple|cdrcmple|2iz|2uiz|2lz|2ulz|2f|f2d|i2d|ui2d|l2d|ul2d)\b)"
+    r"\b(?:"
+    r"v\w+(?:\.\w+)*\.f64(?:\.\w+)*|"
+    r"__aeabi_d(?:add|sub|mul|div|rsub|neg|"
+    r"cmpeq|cmplt|cmple|cmpge|cmpgt|cmpun|"
+    r"cdcmpeq|cdcmple|cdrcmple|cfcmpeq|cfcmple|cfrcmple|"
+    r"2iz|2uiz|2lz|2ulz|2f|2h)|"
+    r"__aeabi_(?:f|h|i|ui|l|ul)2d"
+    r")\b"
 )
 FUNC_HEADER = re.compile(r"^[0-9a-f]+\s+<([^>]+)>:")
 
 
 def check_file(objdump: str, path: str) -> list[tuple[str, str]]:
-    out = subprocess.check_output([objdump, "-d", "-C", path], text=True)
+    out = subprocess.check_output([objdump, "-d", "-r", "-C", path], text=True)
     hits: list[tuple[str, str]] = []
     func = "<unknown>"
     for line in out.splitlines():
