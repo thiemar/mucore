@@ -299,15 +299,15 @@ void WifiMac::init_mac_hw() {
   mmio::write(kWifiBase + 0x404U, 0x00090A0BU);
   mmio::write(kWifiBase + 0x408U, 0x00050100U);
 
-  // Initialize hardware crypto block with all key slots disabled (WPA2 AES-CCMP
-  // runs in software using the dedicated ESP32-C3 HW AES-128 accelerator).
-  mmio::write(kCryptoIface0CtrlReg, 0x00030000U);
-  mmio::write(kCryptoIface1CtrlReg, 0x00030000U);
+  // Disable hardware MAC crypto filtering across all 4 interfaces and key slots
+  // so Protected=1 frames enter RX DMA intact for software/HW-AES-128 CCMP.
+  mmio::write(kCryptoIface0CtrlReg, 0U);
+  mmio::write(kCryptoIface1CtrlReg, 0U);
   mmio::write(kCryptoIface2CtrlReg, 0U);
   mmio::write(kCryptoIface3CtrlReg, 0U);
   mmio::write(kCryptoKeySlotStateReg, 0U);
   mmio::write(kCryptoGeneralCtrlReg, 0U);
-  mmio::set_bits(kCryptoAuxCtrlReg, 0x00000019U);
+  mmio::clear_bits(kCryptoAuxCtrlReg, 0x00000019U);
 
   // Antenna / TX slot PLCP2 baseline configuration across all 8 HW TX slots.
   for (uint32_t addr = kWifiBase + 0x1314U; addr > kWifiBase + 0x10B4U;
