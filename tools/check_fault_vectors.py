@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Verify Cortex-M fault vectors capture faults/reset and never spin in an infinite loop."""
+"""Verify Cortex-M or RISC-V fault vectors capture faults/reset and never spin in an infinite loop."""
+
+from __future__ import annotations
 
 import argparse
 import re
@@ -46,7 +48,7 @@ def vector_table(objdump: str, elf: str, start: int, size: int) -> list[int]:
     return [int.from_bytes(data[i:i + 4], "little") for i in range(0, len(data) - 3, 4)]
 
 
-def self_loops(objdump: str, elf: str) -> set[int]:
+def self_loops_arm(objdump: str, elf: str) -> set[int]:
     out = subprocess.check_output([objdump, "-d", elf], text=True)
     loops: set[int] = set()
     for line in out.splitlines():
@@ -56,12 +58,81 @@ def self_loops(objdump: str, elf: str) -> set[int]:
     return loops
 
 
+def self_loops_riscv(objdump: str, elf: str) -> set[int]:
+    out = subprocess.check_output([objdump, "-d", elf], text=True)
+    loops: set[int] = set()
+    for line in out.splitlines():
+        m = re.match(
+            r"^\s*([0-9a-f]+):\s+[0-9a-f]{4,8}\s+(?:c\.)?(?:j|jal)\s+(?:zero,\s*)?([0-9a-f]+)\b",
+            line,
+        )
+        if m and int(m.group(1), 16) == int(m.group(2), 16):
+            loops.add(int(m.group(1), 16))
+    return loops
+
+
+def check_riscv(objdump: str, nm: str, elf: str) -> list[str]:
+    by_name, by_addr, _sizes = symbols(nm, elf)
+    if "_vector_table" not in by_name:
+        return [f"_vector_table not found in {elf}"]
+    vt_addr = by_name["_vector_table"]
+    errors: list[str] = []
+    if (vt_addr & 0xFF) != 0:
+        errors.append(f"_vector_table=0x{vt_addr:08x} is not 256-byte aligned (required by mtvec)")
+
+    loops = self_loops_riscv(objdump, elf)
+    # Disassemble the 32-entry (128-byte) vectored mtvec table.
+    out = subprocess.check_output(
+        [objdump, "-d", f"--start-address=0x{vt_addr:x}", f"--stop-address=0x{vt_addr + 128:x}", elf],
+        text=True,
+    )
+    entries: dict[int, int] = {}
+    for line in out.splitlines():
+        m = re.match(
+            r"^\s*([0-9a-f]+):\s+[0-9a-f]{4,8}\s+(?:c\.)?(?:j|jal)\s+(?:zero,\s*)?([0-9a-f]+)\b",
+            line,
+        )
+        if m:
+            pc = int(m.group(1), 16)
+            target = int(m.group(2), 16)
+            if vt_addr <= pc < vt_addr + 128 and ((pc - vt_addr) & 3) == 0:
+                entries[(pc - vt_addr) // 4] = target
+
+    if len(entries) < 32:
+        errors.append(f"_vector_table has only {len(entries)} valid 4-byte jump entries (expected 32)")
+
+    exc_addr = by_name.get("exception_entry")
+    if exc_addr is None:
+        errors.append("missing exception_entry symbol")
+    elif entries.get(0) != exc_addr:
+        got_name = by_addr.get(entries.get(0, 0), f"0x{entries.get(0, 0):08x}")
+        errors.append(f"mtvec entry 0 -> {got_name}, expected exception_entry")
+
+    for idx, target in sorted(entries.items()):
+        if target in loops:
+            name = by_addr.get(target, f"0x{target:08x}")
+            errors.append(f"mtvec entry {idx} -> {name}, which spins in a self-loop")
+    if "Default_Handler" in by_name and by_name["Default_Handler"] in loops:
+        errors.append("Default_Handler spins in a self-loop")
+    return errors
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--arch", default="cortex_m", choices=["cortex_m", "riscv32"])
     ap.add_argument("--objdump", default="arm-none-eabi-objdump")
     ap.add_argument("--nm", default="arm-none-eabi-nm")
     ap.add_argument("elf")
     args = ap.parse_args()
+
+    if args.arch == "riscv32":
+        errors = check_riscv(args.objdump, args.nm, args.elf)
+        if errors:
+            print(f"ERROR: RISC-V trap vector checks failed in {args.elf}:", file=sys.stderr)
+            for e in errors:
+                print("  " + e, file=sys.stderr)
+            return 1
+        return 0
 
     by_name, by_addr, sizes = symbols(args.nm, args.elf)
     if "vector_table" not in by_name:
@@ -69,7 +140,7 @@ def main() -> int:
         return 1
 
     vectors = vector_table(args.objdump, args.elf, by_name["vector_table"], sizes["vector_table"])
-    loops = self_loops(args.objdump, args.elf)
+    loops = self_loops_arm(args.objdump, args.elf)
     if len(vectors) < 16:
         print(f"ERROR: .isr_vector has only {len(vectors)} entries", file=sys.stderr)
         return 1

@@ -2,7 +2,8 @@
 #include "app/app.hpp"
 #include "board/board.hpp"
 #include "core/config.hpp"
-#include "mucore/arch/cortex_m/irq.hpp"
+#include "mucore/arch/cpu.hpp"
+#include "mucore/arch/irq.hpp"
 #include "mucore/core/scheduler.hpp"
 #include "mucore/hal/platform.hpp"
 #include "mucore/mubl/mubl.hpp"
@@ -47,6 +48,6 @@ int main() {
   mucore::platform::watchdog_start(4000U);
 
   for (;;) {
-    __asm volatile("wfi");
+    mucore::arch::wait_for_interrupt();
   }
 }

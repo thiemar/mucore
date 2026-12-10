@@ -1,0 +1,132 @@
+/* ESP32-C3 Direct Boot linker script template (µcore).
+ *
+ * ESP32-C3 Rev 3+ mask ROM detects the 0xaedb041d x2 header at flash offset 0x0,
+ * maps external SPI flash directly to BOTH IROM (0x42000000) and DROM (0x3C000000),
+ * and jumps to 0x42000008 (Reset_Handler).
+ *
+ * Physical 400 KiB SRAM layout:
+ *   0x4037C000..0x4037FFFF  16 KiB ICache (hardware reserved)
+ *   0x40380000..+IRAM_SIZE  IRAM (.iram.text: vectors, ISRs, atomics, flash driver)
+ *   0x3FC80000+IRAM_SIZE..  DRAM (.data, .bss, stack; non-overlapping with IRAM)
+ *   0x3FCDC000..0x3FCE0000  16 KiB reserved for mask ROM loader & PHY ROM statics
+ *   0x50000000..0x50001FFF   8 KiB RTC FAST RAM (.rtc_noinit fault records)
+ */
+ENTRY(Reset_Handler)
+
+MEMORY
+{
+    IROM     (rx)  : ORIGIN = 0x42000000, LENGTH = @MUCORE_FLASH_SIZE@
+    DROM     (r)   : ORIGIN = 0x3C000000, LENGTH = @MUCORE_FLASH_SIZE@
+    IRAM     (rwx) : ORIGIN = 0x40380000, LENGTH = @MUCORE_IRAM_SIZE@
+    DRAM     (rw)  : ORIGIN = 0x3FC80000 + @MUCORE_IRAM_SIZE@, LENGTH = 0x5C000 - @MUCORE_IRAM_SIZE@
+    RTC_FAST (rw)  : ORIGIN = 0x50000000, LENGTH = 8K
+}
+
+_min_stack = @MUCORE_MIN_STACK@;
+_estack = ORIGIN(DRAM) + LENGTH(DRAM);
+
+SECTIONS
+{
+    /* Flash offset 0x0: Direct Boot magic (8 B) + Reset_Handler + XIP .text. */
+    .text :
+    {
+        KEEP(*(.direct_boot_header))
+        *(.text .text.*)
+        *(.literal .literal.*)
+        KEEP(*(.init))
+        KEEP(*(.fini))
+        . = ALIGN(16);
+        _etext_irom = .;
+    } > IROM
+
+    _rodata_flash_off = _etext_irom - ORIGIN(IROM);
+
+    /* Read-only data and constructor tables: VMA in DROM (0x3C000000 + off),
+     * LMA contiguous in IROM (0x42000000 + off) so objcopy -O binary produces
+     * a compact flat image where every byte matches its DROM/IROM MMU offset.
+     */
+    .rodata (ORIGIN(DROM) + _rodata_flash_off) : AT (ORIGIN(IROM) + _rodata_flash_off)
+    {
+        . = ALIGN(4);
+        *(.rodata .rodata.*)
+        *(.srodata .srodata.*)
+        . = ALIGN(4);
+        PROVIDE_HIDDEN(__preinit_array_start = .);
+        KEEP(*(.preinit_array*))
+        PROVIDE_HIDDEN(__preinit_array_end = .);
+        . = ALIGN(4);
+        PROVIDE_HIDDEN(__init_array_start = .);
+        KEEP(*(SORT(.init_array.*)))
+        KEEP(*(.init_array*))
+        PROVIDE_HIDDEN(__init_array_end = .);
+        . = ALIGN(4);
+        KEEP(*(SORT(.fini_array.*)))
+        KEEP(*(.fini_array*))
+        . = ALIGN(4);
+    } > DROM
+
+    _iram_flash_lma = ALIGN(LOADADDR(.rodata) + SIZEOF(.rodata), 4);
+    _siram_lma_drom = ORIGIN(DROM) + (_iram_flash_lma - ORIGIN(IROM));
+
+    /* IRAM-resident trap vectors, ISRs, atomics, flash erase/program, and libphy IRAM. */
+    .iram.text : AT (_iram_flash_lma)
+    {
+        . = ALIGN(4);
+        _siram_text = .;
+        KEEP(*(.iram.text))
+        *(.iram.text.*)
+        *(.iram1 .iram1.*)
+        . = ALIGN(4);
+        _eiram_text = .;
+    } > IRAM
+
+    _data_flash_lma = ALIGN(LOADADDR(.iram.text) + SIZEOF(.iram.text), 4);
+    _sidata_drom = ORIGIN(DROM) + (_data_flash_lma - ORIGIN(IROM));
+
+    .data : AT (_data_flash_lma)
+    {
+        . = ALIGN(4);
+        _sdata = .;
+        *(.data .data.*)
+        *(.sdata .sdata.*)
+        *(.dram1 .dram1.*)
+        . = ALIGN(4);
+        _edata = .;
+    } > DRAM
+
+    .bss (NOLOAD) :
+    {
+        . = ALIGN(4);
+        _sbss = .;
+        *(.bss .bss.*)
+        *(.sbss .sbss.*)
+        *(COMMON)
+        . = ALIGN(4);
+        _ebss = .;
+    } > DRAM
+
+    ._stack_reserve (NOLOAD) :
+    {
+        . = ALIGN(16);
+        . = . + _min_stack;
+        . = ALIGN(16);
+    } > DRAM
+
+    ASSERT(_estack - _ebss >= _min_stack, "not enough DRAM left for the stack")
+    ASSERT((_eiram_text - 0x40380000) <= (@MUCORE_IRAM_SIZE@), "IRAM overflow into DRAM")
+
+    .rtc_noinit (NOLOAD) :
+    {
+        . = ALIGN(4);
+        *(.rtc_noinit .rtc_noinit.*)
+        *(.noinit .noinit.*)
+        . = ALIGN(4);
+    } > RTC_FAST
+
+    /DISCARD/ :
+    {
+        *(.riscv.attributes)
+        *(.comment)
+        *(.eh_frame*)
+    }
+}

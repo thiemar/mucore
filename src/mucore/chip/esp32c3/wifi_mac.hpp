@@ -1,0 +1,118 @@
+// Static-memory, zero-heap open Wi-Fi MAC DMA driver for ESP32-C3 (0x60033000)
+// implementing mucore::hal::WifiMac on top of bare-metal libphy.a.
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+
+#include "mucore/arch/riscv32/irq.hpp"
+#include "mucore/core/spsc_ring.hpp"
+#include "mucore/hal/interfaces.hpp"
+#include "mucore/hal/wifi.hpp"
+
+namespace mucore::esp32c3 {
+
+class WifiMac : public hal::WifiMac {
+ public:
+  // Static RX/TX pool sizing (all DRAM-resident, zero dynamic allocation).
+  static constexpr size_t kRxDmaCount = 8;
+  static constexpr size_t kRxDmaBufBytes = 1600;
+  static constexpr size_t kRxQueueDepth = 8;
+  static constexpr size_t kTxQueueDepth = 8;
+
+  explicit WifiMac(hal::FlashStorage* phy_cal_flash = nullptr,
+                   int8_t max_tx_power_qdbm = 80,
+                   uint8_t irq_priority = irq::prio_device);
+
+  bool open(const uint8_t mac_addr[6]) override;
+  void close() override;
+  bool is_open() const override { return open_; }
+
+  bool set_channel(uint8_t channel, uint8_t secondary = 0) override;
+  uint8_t channel() const override { return channel_; }
+
+  void set_bssid_filter(const uint8_t bssid[6], bool enable) override;
+  void set_scan_filter(bool beacons, bool mgmt_and_data) override;
+
+  bool transmit(const uint8_t* mpdu, size_t len,
+                hal::WifiTxRate rate = hal::WifiTxRate::g_6m,
+                bool wait_for_ack = true) override;
+
+  size_t receive(uint8_t* out, size_t max_len, hal::WifiRxMeta& meta) override;
+
+  void poll() override;
+
+  uint32_t rx_dropped() const override {
+    return rx_dropped_.load(std::memory_order_relaxed);
+  }
+  uint32_t tx_done_count() const override {
+    return tx_done_.load(std::memory_order_relaxed);
+  }
+  uint32_t tx_fail_count() const override {
+    return tx_fail_.load(std::memory_order_relaxed);
+  }
+  void set_wakeup(void (*fn)()) override { wakeup_ = fn; }
+
+  // Called by WIFI_MAC interrupt trampoline.
+  void on_irq();
+
+ private:
+  struct alignas(4) DmaDesc {
+    uint32_t flags;
+    uint32_t buf;
+    uint32_t next;
+  };
+
+  struct RxPacket {
+    hal::WifiRxMeta meta{};
+    uint16_t len = 0;
+    uint8_t data[max_mpdu_bytes]{};
+  };
+
+  struct TxPacket {
+    uint16_t len = 0;
+    hal::WifiTxRate rate = hal::WifiTxRate::g_6m;
+    bool wait_for_ack = true;
+    alignas(4) uint8_t data[max_mpdu_bytes + 4]{};
+  };
+
+  void reset_mac();
+  void set_mac_state(bool active);
+  void init_rx_dma();
+  void reload_rx_descriptors();
+  void drain_rx_dma(bool& wake);
+  void kick_tx();
+  void start_tx_slot(const TxPacket& pkt);
+  void handle_tx_irq(uint32_t cause, bool& wake);
+
+  hal::FlashStorage* phy_cal_flash_;
+  int8_t max_tx_power_qdbm_;
+  uint8_t irq_priority_;
+  bool open_ = false;
+  uint8_t channel_ = 1U;
+  uint8_t mac_addr_[6]{};
+  void (*wakeup_)() = nullptr;
+
+  // RX DMA linked list (always kRxDmaCount descriptors chained head -> tail).
+  DmaDesc rx_descs_[kRxDmaCount]{};
+  alignas(4) uint8_t rx_dma_bufs_[kRxDmaCount][kRxDmaBufBytes]{};
+  DmaDesc* rx_head_ = nullptr;
+  DmaDesc* rx_tail_ = nullptr;
+
+  // Single active TX DMA descriptor + static buffer for hardware TX slot 4.
+  DmaDesc tx_desc_{};
+  alignas(4) uint8_t tx_active_buf_[max_mpdu_bytes + 4]{};
+  std::atomic<bool> tx_in_flight_{false};
+  std::atomic<uint32_t> tx_since_pwctrl_{0};
+
+  // Lock-free SPSC queues between ISR and application/STA task.
+  SpscRing<RxPacket, kRxQueueDepth> rx_ring_{};
+  SpscRing<TxPacket, kTxQueueDepth> tx_ring_{};
+
+  std::atomic<uint32_t> rx_dropped_{0};
+  std::atomic<uint32_t> tx_done_{0};
+  std::atomic<uint32_t> tx_fail_{0};
+};
+
+}  // namespace mucore::esp32c3

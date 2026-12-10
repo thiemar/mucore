@@ -24,6 +24,8 @@ def _load_module(name: str, path: Path):
 
 
 check_firmware = _load_module("check_firmware", TOOLS_DIR / "check_firmware.py")
+check_float_only = _load_module("check_float_only", TOOLS_DIR / "check_float_only.py")
+esp_image = _load_module("esp_image", TOOLS_DIR / "esp_image.py")
 
 
 class CheckFirmwareExprTest(unittest.TestCase):
@@ -166,6 +168,79 @@ class CombineImagesTest(unittest.TestCase):
                 text=True,
             )
             self.assertNotEqual(res.returncode, 0)
+
+
+class Esp32c3ToolsTest(unittest.TestCase):
+    def test_parse_esp32c3_memory_ld(self) -> None:
+        sample = """
+        MEMORY
+        {
+            IROM     (rx)  : ORIGIN = 0x42000000, LENGTH = 3968K
+            DROM     (r)   : ORIGIN = 0x3C000000, LENGTH = 3968K
+            IRAM     (rwx) : ORIGIN = 0x40380000, LENGTH = 64K
+            DRAM     (rw)  : ORIGIN = 0x3FC80000 + 64K, LENGTH = 0x5C000 - 64K
+            RTC_FAST (rw)  : ORIGIN = 0x50000000, LENGTH = 8K
+        }
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "esp32c3.ld"
+            p.write_text(sample, encoding="utf-8")
+            regions = check_firmware.parse_memory_ld(str(p))
+            self.assertEqual(regions["IROM"], (0x42000000, 3968 * 1024))
+            self.assertEqual(regions["IRAM"], (0x40380000, 64 * 1024))
+            self.assertEqual(regions["DRAM"], (0x3FC90000, 0x5C000 - 64 * 1024))
+            self.assertEqual(regions["RTC_FAST"], (0x50000000, 8 * 1024))
+
+    def test_esp_image_direct_and_e9(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            direct = t / "direct.bin"
+            # Valid Direct Boot header: 0xaedb041d twice + dummy code.
+            direct.write_bytes(struct.pack("<II", 0xAEDB041D, 0xAEDB041D) + b"\x13\x00\x00\x00" * 4)
+            self.assertEqual(esp_image.verify_direct_boot_bin(str(direct)), [])
+
+            # Corrupt magic must fail.
+            bad_direct = t / "bad_direct.bin"
+            bad_direct.write_bytes(struct.pack("<II", 0xDEADBEEF, 0xAEDB041D) + b"\x00" * 16)
+            self.assertTrue(esp_image.verify_direct_boot_bin(str(bad_direct)))
+
+            # Build a minimal valid ELF32-LE executable with 1 PT_LOAD segment.
+            seg_data = b"\x13\x00\x00\x00" * 8  # 32 bytes
+            e_ehsize = 52
+            e_phentsize = 32
+            p_offset = e_ehsize + e_phentsize
+            ehdr = struct.pack(
+                "<4sBBBBB7sHHIIIIIHHHHHH",
+                b"\x7fELF", 1, 1, 1, 0, 0, b"\x00" * 7,
+                2, 243, 1, 0x42000008, e_ehsize, 0, 0,
+                e_ehsize, e_phentsize, 1, 0, 0, 0,
+            )
+            phdr = struct.pack(
+                "<IIIIIIII",
+                1, p_offset, 0x40380000, 0x40380000, len(seg_data), len(seg_data), 5, 4,
+            )
+            elf = t / "mini.elf"
+            elf.write_bytes(ehdr + phdr + seg_data)
+
+            e9 = t / "mini_e9.bin"
+            esp_image.pack_e9_image(str(elf), str(e9))
+            self.assertEqual(esp_image.verify_e9_image(str(e9)), [])
+
+            # Flip a payload byte -> checksum & SHA-256 must fail.
+            bad_e9 = bytearray(e9.read_bytes())
+            bad_e9[34] ^= 0x01
+            (t / "bad_e9.bin").write_bytes(bad_e9)
+            errs = esp_image.verify_e9_image(str(t / "bad_e9.bin"))
+            self.assertTrue(any("checksum" in e.lower() for e in errs))
+            self.assertTrue(any("sha-256" in e.lower() for e in errs))
+
+    def test_riscv_double_regex(self) -> None:
+        rx = check_float_only.DOUBLE_INSN
+        self.assertIsNotNone(rx.search("  42001000:  fadd.d fa0,fa0,fa1"))
+        self.assertIsNotNone(rx.search("  42001004:  jal ra,42010000 <__divdf3>"))
+        self.assertIsNotNone(rx.search("  42001008:  call <__floatsidf>"))
+        self.assertIsNone(rx.search("  4200100c:  fadd.s fa0,fa0,fa1"))
+        self.assertIsNone(rx.search("  42001010:  jal ra,42010000 <__divsf3>"))
 
 
 if __name__ == "__main__":

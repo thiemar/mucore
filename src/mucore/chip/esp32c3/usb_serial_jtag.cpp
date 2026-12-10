@@ -1,0 +1,104 @@
+// ESP32-C3 fixed-function USB Serial/JTAG controller (GPIO18/19) implementing
+// mucore::hal::UartPort with IRQ-driven SPSC rings and automatic packet flush.
+#include "mucore/arch/riscv32/irq.hpp"
+#include "mucore/arch/riscv32/mmio.hpp"
+#include "mucore/chip/esp32c3/peripherals.hpp"
+#include "soc/interrupts.h"
+#include "soc/system_reg.h"
+#include "soc/usb_serial_jtag_reg.h"
+
+namespace mucore::esp32c3 {
+
+namespace {
+
+UsbSerialJtag* g_usj = nullptr;
+
+void usj_isr() {
+  if (g_usj != nullptr) g_usj->on_irq();
+}
+
+}  // namespace
+
+UsbSerialJtag::UsbSerialJtag(uint8_t irq_priority)
+    : irq_priority_(irq_priority) {}
+
+void UsbSerialJtag::init() {
+  g_usj = this;
+  mmio::set_bits(SYSTEM_PERIP_CLK_EN0_REG, SYSTEM_USB_DEVICE_CLK_EN);
+  mmio::clear_bits(SYSTEM_PERIP_RST_EN0_REG, SYSTEM_USB_DEVICE_RST);
+
+  // Clear pending RX/TX interrupts and enable RX packet-received interrupt.
+  mmio::write(USB_SERIAL_JTAG_INT_CLR_REG,
+              USB_SERIAL_JTAG_SERIAL_OUT_RECV_PKT_INT_CLR |
+                  USB_SERIAL_JTAG_SERIAL_IN_EMPTY_INT_CLR);
+  mmio::write(USB_SERIAL_JTAG_INT_ENA_REG,
+              USB_SERIAL_JTAG_SERIAL_OUT_RECV_PKT_INT_ENA);
+
+  irq::attach(ETS_USB_SERIAL_JTAG_INTR_SOURCE, usj_isr, irq_priority_);
+  initialized_ = true;
+}
+
+void UsbSerialJtag::pump_tx() {
+  // Fill up to one 64-byte full-speed USB IN packet whenever the TX FIFO has
+  // room, then assert WR_DONE to flush short packets to the host immediately.
+  if (tx_.empty()) {
+    mmio::clear_bits(USB_SERIAL_JTAG_INT_ENA_REG,
+                     USB_SERIAL_JTAG_SERIAL_IN_EMPTY_INT_ENA);
+    return;
+  }
+  bool wrote = false;
+  uint32_t count = 0U;
+  while (count < 64U && (mmio::read(USB_SERIAL_JTAG_EP1_CONF_REG) &
+                         USB_SERIAL_JTAG_SERIAL_IN_EP_DATA_FREE) != 0U) {
+    uint8_t b = 0;
+    if (!tx_.pop(b)) break;
+    mmio::write(USB_SERIAL_JTAG_EP1_REG, b);
+    wrote = true;
+    count++;
+  }
+  if (wrote && count < 64U) {
+    mmio::write(USB_SERIAL_JTAG_EP1_CONF_REG, USB_SERIAL_JTAG_WR_DONE);
+  }
+  if (!tx_.empty()) {
+    mmio::set_bits(USB_SERIAL_JTAG_INT_ENA_REG,
+                   USB_SERIAL_JTAG_SERIAL_IN_EMPTY_INT_ENA);
+  } else {
+    mmio::clear_bits(USB_SERIAL_JTAG_INT_ENA_REG,
+                     USB_SERIAL_JTAG_SERIAL_IN_EMPTY_INT_ENA);
+  }
+}
+
+size_t UsbSerialJtag::write(const uint8_t* data, size_t n) {
+  if (!initialized_ || data == nullptr || n == 0U) return 0U;
+  const size_t written = tx_.write(data, n);
+  if (written > 0U) {
+    irq::with_ceiling(irq_priority_, [this]() { pump_tx(); });
+  }
+  return written;
+}
+
+size_t UsbSerialJtag::read(uint8_t* data, size_t max) {
+  if (!initialized_ || data == nullptr || max == 0U) return 0U;
+  return rx_.read(data, max);
+}
+
+void UsbSerialJtag::on_irq() {
+  const uint32_t st = mmio::read(USB_SERIAL_JTAG_INT_ST_REG);
+  if ((st & USB_SERIAL_JTAG_SERIAL_OUT_RECV_PKT_INT_ST) != 0U) {
+    mmio::write(USB_SERIAL_JTAG_INT_CLR_REG,
+                USB_SERIAL_JTAG_SERIAL_OUT_RECV_PKT_INT_CLR);
+    while ((mmio::read(USB_SERIAL_JTAG_EP1_CONF_REG) &
+            USB_SERIAL_JTAG_SERIAL_OUT_EP_DATA_AVAIL) != 0U) {
+      const auto b =
+          static_cast<uint8_t>(mmio::read(USB_SERIAL_JTAG_EP1_REG) & 0xFFU);
+      (void)rx_.push(b);
+    }
+  }
+  if ((st & USB_SERIAL_JTAG_SERIAL_IN_EMPTY_INT_ST) != 0U) {
+    mmio::write(USB_SERIAL_JTAG_INT_CLR_REG,
+                USB_SERIAL_JTAG_SERIAL_IN_EMPTY_INT_CLR);
+    pump_tx();
+  }
+}
+
+}  // namespace mucore::esp32c3

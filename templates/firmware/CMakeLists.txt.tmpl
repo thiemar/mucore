@@ -9,8 +9,8 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
 set({{PROJECT_UPPER}}_BOARD host CACHE STRING "Target board: host, or a directory under boards/")
-set({{PROJECT_UPPER}}_BOOTLOADER mubl CACHE STRING "Bootloader layout: mubl (default) or none (SWD at 0x08000000)")
-set_property(CACHE {{PROJECT_UPPER}}_BOOTLOADER PROPERTY STRINGS mubl none)
+set({{PROJECT_UPPER}}_BOOTLOADER {{DEFAULT_BOOTLOADER}} CACHE STRING "Bootloader layout: mubl, none, or esp")
+set_property(CACHE {{PROJECT_UPPER}}_BOOTLOADER PROPERTY STRINGS mubl none esp)
 set({{PROJECT_UPPER}}_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
 
 set({{PROJECT_UPPER}}_BOARD_DIR "${{{PROJECT_UPPER}}_ROOT}/boards/${{{PROJECT_UPPER}}_BOARD}")
@@ -42,6 +42,33 @@ if({{PROJECT_UPPER}}_CHIP STREQUAL "host")
     target_compile_options({{PROJECT_IDENT}}_core PRIVATE ${MUCORE_HOST_SANITIZERS})
     enable_testing()
     add_subdirectory(tests)
+elseif({{PROJECT_UPPER}}_CHIP STREQUAL "esp32c3")
+    set(_wifi_flag "")
+    if({{PROJECT_UPPER}}_HAS_WIFI)
+        set(_wifi_flag HAS_WIFI)
+    endif()
+    mucore_add_firmware(
+        TARGET {{PROJECT_IDENT}}
+        OUTPUT_NAME "{{PROJECT_IDENT}}"
+        BOARD "${{{PROJECT_UPPER}}_BOARD}"
+        BOARD_DIR "${{{PROJECT_UPPER}}_BOARD_DIR}"
+        BOOTLOADER "${{{PROJECT_UPPER}}_BOOTLOADER}"
+        CHIP "${{{PROJECT_UPPER}}_CHIP}"
+        DEVICE "${{{PROJECT_UPPER}}_DEVICE}"
+        BOARD_NAME "{{BOARD_NAME}}"
+        BOARD_ID {{BOARD_ID}}
+        VERSION_MAJOR ${PROJECT_VERSION_MAJOR}
+        VERSION_MINOR ${PROJECT_VERSION_MINOR}
+        GIT_SHORT "${{{PROJECT_UPPER}}_GIT_SHORT}"
+        ${_wifi_flag}
+        INCLUDE_DIRS "${{{PROJECT_UPPER}}_ROOT}/src"
+        LIBRARIES {{PROJECT_IDENT}}_core
+        SOURCES
+            "${{{PROJECT_UPPER}}_BOARD_DIR}/board.cpp"
+            src/app/can_task.cpp
+            src/app/main.cpp
+            src/app/status_task.cpp
+    )
 else()
     mucore_add_firmware(
         TARGET {{PROJECT_IDENT}}

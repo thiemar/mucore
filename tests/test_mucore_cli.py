@@ -75,6 +75,52 @@ class MucoreCliTest(unittest.TestCase):
             subprocess.run(["cmake", "--build", "--preset", "demo001-r1-swd"], cwd=str(proj), check=True)
             self.assertTrue((proj / "build" / "demo001-r1-swd" / "demo_sensor.elf").exists())
 
+    def test_init_esp32c3_builds(self) -> None:
+        doc = json.loads(
+            subprocess.check_output(
+                [sys.executable, str(MUCORE_CLI), "doctor", "--json-out"],
+                text=True,
+            )
+        )
+        with tempfile.TemporaryDirectory(prefix="mucore-init-esp32c3-") as tmp:
+            proj = Path(tmp) / "xiao-node"
+            res_out = subprocess.check_output(
+                [
+                    sys.executable,
+                    str(MUCORE_CLI),
+                    "init",
+                    str(proj),
+                    "--name",
+                    "xiao-node",
+                    "--board",
+                    "xiao-c3",
+                    "--chip",
+                    "esp32c3",
+                    "--board-id",
+                    "3204",
+                    "--mucore-path",
+                    str(MUCORE_ROOT),
+                    "--no-git",
+                ],
+                text=True,
+            )
+            res = json.loads(res_out)
+            self.assertEqual(res["chip"], "esp32c3")
+            self.assertEqual(res["mcu_define"], "ESP32C3")
+
+            # Host tests always run.
+            subprocess.run(["cmake", "--preset", "host"], cwd=str(proj), check=True)
+            subprocess.run(["cmake", "--build", "--preset", "host"], cwd=str(proj), check=True)
+            subprocess.run(["ctest", "--preset", "host"], cwd=str(proj), check=True)
+
+            # Target ESP32-C3 build runs whenever riscv32-esp-elf is installed.
+            if doc.get("riscv_toolchain_dir"):
+                subprocess.run(["cmake", "--preset", "xiao-c3"], cwd=str(proj), check=True)
+                subprocess.run(["cmake", "--build", "--preset", "xiao-c3"], cwd=str(proj), check=True)
+                esp_build = proj / "build" / "xiao-c3"
+                self.assertTrue((esp_build / "xiao_node.elf").exists())
+                self.assertTrue((esp_build / "xiao_node.bin").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

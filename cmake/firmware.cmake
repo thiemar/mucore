@@ -1,15 +1,17 @@
-# Reusable firmware image builder for µcore projects (STM32F3, F4, G4, H7):
+# Reusable firmware image builder for µcore projects (STM32F3/F4/G4/H7 and ESP32-C3):
 #   - Supports boards with local boards/<board>/mubl/board.h (generating memory.ld and optionally
-#     building µBL + combined factory image) AND boards with external µBL metadata in board.cmake.
-#   - Compiles µcore Cortex-M startup/fault/irq/chip drivers, optional TinyUSB device stack,
+#     building µBL + combined factory image), external µBL metadata in board.cmake, and ESP32-C3
+#     mask-ROM Direct Boot / 0xE9 builds.
+#   - Compiles µcore startup/fault/irq/chip drivers, optional TinyUSB or bare-metal Wi-Fi PHY/MAC,
 #     and application sources.
-#   - Verifies single-precision float only, fault vectors, and ELF/descriptor boundaries.
-#   - Stamps .bin for µBL, packages .apj, optional DroneCAN-named .bin, and optional combined image.
+#   - Verifies single-precision float only, fault/trap vectors, and ELF/memory/image boundaries.
+#   - Stamps .bin for µBL (or verifies ESP32-C3 Direct Boot .bin), packages .apj, optional
+#     DroneCAN-named .bin, and optional combined image.
 
 function(mucore_add_firmware)
     cmake_parse_arguments(FW
-        "COMBINED_IMAGE;DRONECAN_IMAGE;HAS_USB;NO_MUBL_BUILD"
-        "TARGET;OUTPUT_NAME;BOARD;BOARD_DIR;BOOTLOADER;CHIP;DEVICE;VERSION_MAJOR;VERSION_MINOR;GIT_SHORT;BOOTLOADER_NAME;BOOTLOADER_MAX_SIZE;COMBINED_APP_OFFSET;BOARD_ID;BOARD_NAME;HW_VERSION_MAJOR;HW_VERSION_MINOR;MUBL_HANDOFF_ADDR;FLASH_ORIGIN;FLASH_SIZE;FLASH_SIZE_NO_BL;CONFIG_ORIGIN;CONFIG_SIZE;RAM_SIZE;RAM_RESERVED;AXI_SIZE;DMA_SIZE;MIN_STACK;TINYUSB_DIR;TINYUSB_CONFIG_DIR"
+        "COMBINED_IMAGE;DRONECAN_IMAGE;HAS_USB;HAS_WIFI;NO_MUBL_BUILD"
+        "TARGET;OUTPUT_NAME;BOARD;BOARD_DIR;BOOTLOADER;CHIP;DEVICE;VERSION_MAJOR;VERSION_MINOR;GIT_SHORT;BOOTLOADER_NAME;BOOTLOADER_MAX_SIZE;COMBINED_APP_OFFSET;BOARD_ID;BOARD_NAME;HW_VERSION_MAJOR;HW_VERSION_MINOR;MUBL_HANDOFF_ADDR;FLASH_ORIGIN;FLASH_SIZE;FLASH_SIZE_NO_BL;CONFIG_ORIGIN;CONFIG_SIZE;RAM_SIZE;RAM_RESERVED;IRAM_SIZE;AXI_SIZE;DMA_SIZE;MIN_STACK;TINYUSB_DIR;TINYUSB_CONFIG_DIR"
         "SOURCES;LIBRARIES;INCLUDE_DIRS;DEFINES;EXTRA_FLOAT_CHECK_OBJECTS;EXTRA_DEPENDENCIES"
         ${ARGN}
     )
@@ -20,14 +22,18 @@ function(mucore_add_firmware)
     if(NOT FW_OUTPUT_NAME)
         set(FW_OUTPUT_NAME "${FW_TARGET}")
     endif()
-    if(NOT FW_BOOTLOADER)
-        set(FW_BOOTLOADER "mubl")
-    endif()
-    if(NOT FW_BOOTLOADER STREQUAL "mubl" AND NOT FW_BOOTLOADER STREQUAL "none")
-        message(FATAL_ERROR "mucore_add_firmware: BOOTLOADER must be mubl or none (got '${FW_BOOTLOADER}')")
-    endif()
     if(NOT FW_CHIP)
         set(FW_CHIP "${MUCORE_CHIP}")
+    endif()
+    if(NOT FW_BOOTLOADER)
+        if(FW_CHIP STREQUAL "esp32c3")
+            set(FW_BOOTLOADER "esp")
+        else()
+            set(FW_BOOTLOADER "mubl")
+        endif()
+    endif()
+    if(NOT FW_BOOTLOADER STREQUAL "mubl" AND NOT FW_BOOTLOADER STREQUAL "none" AND NOT FW_BOOTLOADER STREQUAL "esp")
+        message(FATAL_ERROR "mucore_add_firmware: BOOTLOADER must be mubl, none, or esp (got '${FW_BOOTLOADER}')")
     endif()
     if(NOT FW_DEVICE)
         set(FW_DEVICE "${MUCORE_DEVICE}")
@@ -88,18 +94,29 @@ function(mucore_add_firmware)
     endif()
 
     # Resolve chip-specific linker variables before including chip.cmake.
+    set(MUCORE_ARCH "cortex_m")
+    set(MUCORE_CHIP_SYSTEM_INCLUDES "")
+    set(MUCORE_CHIP_LINK_OPTIONS "")
+    set(MUCORE_CHIP_LIBRARIES "")
+    set(MUCORE_FLOAT_IGNORE_ARCHIVES "")
     set(MUCORE_DEVICE "${FW_DEVICE}")
     set(MUCORE_MIN_STACK "${FW_MIN_STACK}")
     set(MUCORE_RAM_SIZE "${FW_RAM_SIZE}")
+    set(MUCORE_IRAM_SIZE "${FW_IRAM_SIZE}")
     set(MUCORE_AXI_SIZE "${FW_AXI_SIZE}")
     set(MUCORE_DMA_SIZE "${FW_DMA_SIZE}")
     if(FW_TINYUSB_DIR)
         set(FW_HAS_USB TRUE)
     endif()
     set(MUCORE_HAS_USB ${FW_HAS_USB})
+    set(MUCORE_HAS_WIFI ${FW_HAS_WIFI})
 
-    if(FW_BOOTLOADER STREQUAL "none")
-        set(MUCORE_FLASH_ORIGIN "0x08000000")
+    if(FW_BOOTLOADER STREQUAL "none" OR FW_BOOTLOADER STREQUAL "esp")
+        if(FW_FLASH_ORIGIN)
+            set(MUCORE_FLASH_ORIGIN "${FW_FLASH_ORIGIN}")
+        elseif(NOT FW_CHIP STREQUAL "esp32c3")
+            set(MUCORE_FLASH_ORIGIN "0x08000000")
+        endif()
         if(FW_FLASH_SIZE_NO_BL)
             set(MUCORE_FLASH_SIZE "${FW_FLASH_SIZE_NO_BL}")
         else()
@@ -192,9 +209,14 @@ function(mucore_add_firmware)
         target_compile_options(${_tusb_lib} PRIVATE ${_fw_common_flags})
     endif()
 
+    set(_mubl_cpp "${MUCORE_ROOT}/src/mucore/mubl/none.cpp")
+    if(FW_BOOTLOADER STREQUAL "mubl")
+        set(_mubl_cpp "${MUCORE_ROOT}/src/mucore/mubl/mubl.cpp")
+    endif()
+
     add_executable(${FW_TARGET}
         ${MUCORE_CHIP_SOURCES}
-        "${MUCORE_ROOT}/src/mucore/mubl/${FW_BOOTLOADER}.cpp"
+        "${_mubl_cpp}"
         ${FW_SOURCES}
     )
     set(_link_deps "${MUCORE_LINKER_SCRIPT}")
@@ -212,6 +234,11 @@ function(mucore_add_firmware)
         ${FW_INCLUDE_DIRS}
         ${MUCORE_CHIP_INCLUDES}
     )
+    if(MUCORE_CHIP_SYSTEM_INCLUDES)
+        target_include_directories(${FW_TARGET} SYSTEM PRIVATE
+            ${MUCORE_CHIP_SYSTEM_INCLUDES}
+        )
+    endif()
     if(_need_memory_ld_dep)
         add_dependencies(${FW_TARGET} ${FW_TARGET}_memory_ld)
     endif()
@@ -250,7 +277,7 @@ function(mucore_add_firmware)
         MUCORE_APP_VERSION_MAJOR=${FW_VERSION_MAJOR}
         MUCORE_APP_VERSION_MINOR=${FW_VERSION_MINOR}
         MUCORE_APP_GIT_HASH=${_git_hash_val}U
-        $<$<STREQUAL:${FW_BOOTLOADER},none>:MUCORE_NO_BOOTLOADER=1>
+        $<$<NOT:$<STREQUAL:${FW_BOOTLOADER},mubl>>:MUCORE_NO_BOOTLOADER=1>
     )
     target_compile_options(${FW_TARGET} PRIVATE
         ${_fw_common_flags}
@@ -261,6 +288,7 @@ function(mucore_add_firmware)
         ${MUCORE_CPU_FLAGS}
         -T${MUCORE_LINKER_SCRIPT}
         -L${CMAKE_BINARY_DIR}
+        ${MUCORE_CHIP_LINK_OPTIONS}
         -nostartfiles
         --specs=nano.specs
         --specs=nosys.specs
@@ -269,7 +297,7 @@ function(mucore_add_firmware)
         -Wl,-Map=${CMAKE_BINARY_DIR}/${FW_OUTPUT_NAME}.map
         -Wl,--print-memory-usage
     )
-    target_link_libraries(${FW_TARGET} PRIVATE mucore_core ${FW_LIBRARIES} ${_tusb_lib} m)
+    target_link_libraries(${FW_TARGET} PRIVATE mucore_core ${FW_LIBRARIES} ${_tusb_lib} ${MUCORE_CHIP_LIBRARIES} m)
 
     set(_app_bin "${CMAKE_BINARY_DIR}/${FW_OUTPUT_NAME}.bin")
     set(_mem_check_ld "${MUCORE_LINKER_SCRIPT}")
@@ -277,25 +305,46 @@ function(mucore_add_firmware)
         set(_mem_check_ld "${_memory_ld}")
     endif()
 
-    # Post-build static ELF checks (float-only and fault vectors).
+    set(_float_ignore_args "")
+    foreach(_ign IN LISTS MUCORE_FLOAT_IGNORE_ARCHIVES)
+        list(APPEND _float_ignore_args --ignore-archive "${_ign}")
+    endforeach()
+
+    # Post-build static ELF checks (float-only and fault/trap vectors).
     add_custom_command(TARGET ${FW_TARGET} POST_BUILD
         COMMAND ${Python3_EXECUTABLE} "${MUCORE_ROOT}/tools/check_float_only.py"
-                --objdump "${CMAKE_OBJDUMP}" $<TARGET_FILE:${FW_TARGET}> ${FW_EXTRA_FLOAT_CHECK_OBJECTS}
+                --objdump "${CMAKE_OBJDUMP}" --nm "${CMAKE_NM}" ${_float_ignore_args}
+                $<TARGET_FILE:${FW_TARGET}> ${FW_EXTRA_FLOAT_CHECK_OBJECTS}
         COMMAND ${Python3_EXECUTABLE} "${MUCORE_ROOT}/tools/check_fault_vectors.py"
-                --objdump "${CMAKE_OBJDUMP}" --nm "${CMAKE_NM}" $<TARGET_FILE:${FW_TARGET}>
+                --arch "${MUCORE_ARCH}" --objdump "${CMAKE_OBJDUMP}" --nm "${CMAKE_NM}" $<TARGET_FILE:${FW_TARGET}>
         COMMENT "Checking ${FW_OUTPUT_NAME}.elf for double precision and fault vectors"
         VERBATIM
     )
+
+    if(FW_BOOTLOADER STREQUAL "esp")
+        add_custom_command(TARGET ${FW_TARGET} POST_BUILD
+            COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:${FW_TARGET}> "${_app_bin}"
+            COMMAND ${Python3_EXECUTABLE} "${MUCORE_ROOT}/tools/check_firmware.py"
+                    --arch "${MUCORE_ARCH}" --nm "${CMAKE_NM}" --elf $<TARGET_FILE:${FW_TARGET}>
+                    --esp-direct-bin "${_app_bin}"
+                    --memory-ld "${_mem_check_ld}" --min-stack "${MUCORE_MIN_STACK}"
+            COMMAND ${CMAKE_SIZE} $<TARGET_FILE:${FW_TARGET}>
+            BYPRODUCTS "${_app_bin}"
+            COMMENT "${FW_OUTPUT_NAME}.bin (ESP32-C3 Direct Boot image for flash offset 0x0)"
+            VERBATIM
+        )
+        return()
+    endif()
 
     if(FW_BOOTLOADER STREQUAL "none")
         add_custom_command(TARGET ${FW_TARGET} POST_BUILD
             COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:${FW_TARGET}> "${_app_bin}"
             COMMAND ${Python3_EXECUTABLE} "${MUCORE_ROOT}/tools/check_firmware.py"
-                    --nm "${CMAKE_NM}" --elf $<TARGET_FILE:${FW_TARGET}>
+                    --arch "${MUCORE_ARCH}" --nm "${CMAKE_NM}" --elf $<TARGET_FILE:${FW_TARGET}>
                     --memory-ld "${_mem_check_ld}" --min-stack "${MUCORE_MIN_STACK}"
             COMMAND ${CMAKE_SIZE} $<TARGET_FILE:${FW_TARGET}>
             BYPRODUCTS "${_app_bin}"
-            COMMENT "${FW_OUTPUT_NAME}.bin for 0x08000000 (no bootloader)"
+            COMMENT "${FW_OUTPUT_NAME}.bin (no bootloader)"
             VERBATIM
         )
         return()

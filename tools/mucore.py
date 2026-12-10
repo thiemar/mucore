@@ -60,6 +60,24 @@ def locate_arm_toolchain(root: Path | None = None) -> Path | None:
     return Path(which).parent if which else None
 
 
+def locate_riscv_toolchain(root: Path | None = None) -> Path | None:
+    base = (root or repo_root()).resolve()
+    search_roots = [base, *list(base.parents)[:4]]
+    for sr in search_roots:
+        candidates = sorted(
+            [*sr.glob("toolchains/riscv32-esp-elf-*/bin"), sr / "toolchains" / "riscv32-esp-elf" / "bin"],
+            reverse=True,
+        )
+        for c in candidates:
+            if (c / "riscv32-esp-elf-gcc").exists():
+                return c
+        alt = sr / ".toolchains" / "riscv32-esp-elf" / "bin"
+        if (alt / "riscv32-esp-elf-gcc").exists():
+            return alt
+    which = shutil.which("riscv32-esp-elf-gcc")
+    return Path(which).parent if which else None
+
+
 def _tool_version(cmd: list[str]) -> str | None:
     try:
         out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True, timeout=5)
@@ -72,16 +90,35 @@ def _tool_version(cmd: list[str]) -> str | None:
 def run_doctor(root: Path | None = None) -> dict[str, Any]:
     mc_root = (root or repo_root()).resolve()
     arm_bin = locate_arm_toolchain(mc_root)
+    riscv_bin = locate_riscv_toolchain(mc_root)
 
-    def _find_tool(name: str, arm: bool = False) -> tuple[str | None, str | None]:
-        exe = str(arm_bin / name) if (arm and arm_bin) else shutil.which(name)
+    def _find_tool(name: str, arm: bool = False, riscv: bool = False) -> tuple[str | None, str | None]:
+        if arm and arm_bin:
+            exe = str(arm_bin / name)
+        elif riscv and riscv_bin:
+            exe = str(riscv_bin / name)
+        else:
+            exe = shutil.which(name)
         if not exe or not Path(exe).exists():
             return None, None
         ver = _tool_version([exe, "--version"])
         return exe, ver
 
     required = ["cmake", "python3", "git", "arm-none-eabi-gcc", "arm-none-eabi-objdump", "arm-none-eabi-nm"]
-    optional = ["ninja", "make", "qemu-system-arm", "clang-format", "clang-tidy", "openocd", "JLinkExe"]
+    optional = [
+        "riscv32-esp-elf-gcc",
+        "riscv32-esp-elf-objdump",
+        "riscv32-esp-elf-nm",
+        "esptool",
+        "qemu-system-riscv32",
+        "ninja",
+        "make",
+        "qemu-system-arm",
+        "clang-format",
+        "clang-tidy",
+        "openocd",
+        "JLinkExe",
+    ]
 
     tools: dict[str, Any] = {}
     all_ok = True
@@ -92,7 +129,7 @@ def run_doctor(root: Path | None = None) -> dict[str, Any]:
             all_ok = False
         tools[name] = {"ok": ok, "required": True, "path": exe, "version": ver}
     for name in optional:
-        exe, ver = _find_tool(name, arm=False)
+        exe, ver = _find_tool(name, riscv=name.startswith("riscv32-esp-elf-"))
         tools[name] = {"ok": exe is not None, "required": False, "path": exe, "version": ver}
 
     submodules = {
@@ -101,6 +138,8 @@ def run_doctor(root: Path | None = None) -> dict[str, Any]:
         "cmsis-device-f4": (mc_root / "third_party" / "cmsis-device-f4" / "Include" / "stm32f4xx.h").exists(),
         "cmsis-device-g4": (mc_root / "third_party" / "cmsis-device-g4" / "Include" / "stm32g4xx.h").exists(),
         "cmsis-device-h7": (mc_root / "third_party" / "cmsis-device-h7" / "Include" / "stm32h7xx.h").exists(),
+        "esp-phy-lib": (mc_root / "third_party" / "esp-phy-lib" / "esp32c3" / "libphy.a").exists(),
+        "esp32c3-headers": (mc_root / "third_party" / "esp32c3" / "include" / "soc" / "soc.h").exists(),
         "mubl": (mc_root / "third_party" / "mubl" / "app" / "mubl_app.h").exists(),
     }
     if not all(submodules.values()):
@@ -110,6 +149,7 @@ def run_doctor(root: Path | None = None) -> dict[str, Any]:
         "ok": all_ok,
         "mucore_root": str(mc_root),
         "arm_toolchain_dir": str(arm_bin) if arm_bin else None,
+        "riscv_toolchain_dir": str(riscv_bin) if riscv_bin else None,
         "tools": tools,
         "submodules": submodules,
     }
@@ -175,15 +215,16 @@ def init_firmware_repo(
     magic_chars = (proj_upper + "XXXX")[:4]
     config_magic_hex = "0x" + "".join(f"{ord(c):02X}" for c in magic_chars) + "U"
 
+    toolchain_name = "riscv32-esp-elf.cmake" if chip == "esp32c3" else "arm-none-eabi.cmake"
     if mucore_path_override:
         mucore_cmake_dir = mucore_path_override
         if Path(mucore_path_override).is_absolute():
-            mucore_toolchain_file = f"{mucore_path_override.rstrip('/')}/cmake/arm-none-eabi.cmake"
+            mucore_toolchain_file = f"{mucore_path_override.rstrip('/')}/cmake/{toolchain_name}"
         else:
-            mucore_toolchain_file = f"${{sourceDir}}/{mucore_path_override.rstrip('/')}/cmake/arm-none-eabi.cmake"
+            mucore_toolchain_file = f"${{sourceDir}}/{mucore_path_override.rstrip('/')}/cmake/{toolchain_name}"
     else:
         mucore_cmake_dir = "third_party/mucore"
-        mucore_toolchain_file = "${sourceDir}/third_party/mucore/cmake/arm-none-eabi.cmake"
+        mucore_toolchain_file = f"${{sourceDir}}/third_party/mucore/cmake/{toolchain_name}"
 
     mucore_rel = _posix_relpath(root, target, fallback="../mucore")
 
@@ -196,6 +237,7 @@ def init_firmware_repo(
         "{{PROJECT_UPPER}}": proj_upper,
         "{{BOARD_SLUG}}": b_slug,
         "{{CHIP}}": chip,
+        "{{DEFAULT_BOOTLOADER}}": "esp" if chip == "esp32c3" else "mubl",
         "{{MUBL_FAMILY_LOWER}}": mubl_family_lower,
         "{{MCU_DEFINE}}": mcu_define,
         "{{BOARD_NAME}}": dc_board_name,
@@ -213,7 +255,10 @@ def init_firmware_repo(
     created_files: list[str] = []
 
     for src in sorted(template_dir.rglob("*")):
-        rel_str = str(src.relative_to(template_dir))
+        rel_raw = str(src.relative_to(template_dir))
+        if chip == "esp32c3" and ("/mubl" in rel_raw or rel_raw.endswith("openocd.cfg.tmpl")):
+            continue
+        rel_str = rel_raw
         for k, v in replacements.items():
             rel_str = rel_str.replace(k, v)
         if rel_str.endswith(".tmpl"):
@@ -233,6 +278,85 @@ def init_firmware_repo(
         except UnicodeDecodeError:
             shutil.copy2(src, dst)
         created_files.append(rel_str)
+
+    if chip == "esp32c3":
+        # Replace STM32-specific board files and presets with ESP32-C3 Direct Boot defaults.
+        (target / "boards" / b_slug / "board.cmake").write_text(
+            f"# ESP32-C3 board definition for {b_slug} ({dc_board_name}).\n"
+            f"set({proj_upper}_CHIP esp32c3)\n"
+            f"set({proj_upper}_DEVICE {mcu_define})\n"
+            f"option({proj_upper}_HAS_WIFI \"Enable bare-metal libphy.a + open Wi-Fi MAC/STA\" OFF)\n",
+            encoding="utf-8",
+        )
+        (target / "boards" / b_slug / "board.cpp").write_text(
+            f"// ESP32-C3 board support package for {b_slug} ({dc_board_name}).\n"
+            "// Default wiring matches Seeed Studio XIAO ESP32-C3 + TJA1051.\n"
+            '#include "board/board.hpp"\n\n'
+            '#include "mucore/chip/esp32c3/chip.hpp"\n'
+            '#include "mucore/chip/esp32c3/peripherals.hpp"\n\n'
+            f"namespace {proj_ident}::board {{\n\n"
+            "namespace {\n\n"
+            "using namespace mucore::esp32c3;\n\n"
+            "constexpr Pin pin_can_tx{6U};      // XIAO D4\n"
+            "constexpr Pin pin_can_rx{7U};      // XIAO D5\n"
+            "constexpr Pin pin_can_silent{5U};  // XIAO D3 (TJA1051 S, active-HIGH)\n\n"
+            "UsbSerialJtag usb_console;\n"
+            "TwaiCan can_bus(pin_can_rx, pin_can_tx, pin_can_silent, true);\n"
+            "// Top 2 x 4 KiB flash sectors (0x3F0000..0x3F1FFF on 4 MiB flash).\n"
+            "SpiFlashStorage config_flash(0x3F0000U, 2U);\n\n"
+            "const Description board_desc = {\n"
+            f'    "{b_slug}",\n'
+            "    &can_bus,\n"
+            "    &config_flash,\n"
+            "};\n\n"
+            "}  // namespace\n\n"
+            "void init() {\n"
+            "  clock::init(ClockConfig{40U, 160U});\n"
+            "  timebase::init();\n"
+            "  usb_console.init();\n"
+            "}\n\n"
+            "void start_tick() { timebase::start_tick(); }\n\n"
+            "const Description& describe() { return board_desc; }\n\n"
+            "void set_can_rx_wakeup(void (*fn)()) { can_bus.set_wakeup(fn); }\n\n"
+            "bool hse_active() { return true; }\n\n"
+            f"}}  // namespace {proj_ident}::board\n",
+            encoding="utf-8",
+        )
+        presets_obj = {
+            "version": 6,
+            "configurePresets": [
+                {
+                    "name": "host",
+                    "displayName": "Host unit tests (ASan + UBSan)",
+                    "generator": "Unix Makefiles",
+                    "binaryDir": "${sourceDir}/build/host",
+                    "cacheVariables": {
+                        f"{proj_upper}_BOARD": "host",
+                        "CMAKE_BUILD_TYPE": "Debug",
+                    },
+                },
+                {
+                    "name": b_slug,
+                    "displayName": f"{project_name} ({b_slug}, {mcu_define}, Direct Boot)",
+                    "generator": "Unix Makefiles",
+                    "toolchainFile": mucore_toolchain_file,
+                    "binaryDir": f"${{sourceDir}}/build/{b_slug}",
+                    "cacheVariables": {
+                        f"{proj_upper}_BOARD": b_slug,
+                        f"{proj_upper}_BOOTLOADER": "esp",
+                        "CMAKE_BUILD_TYPE": "MinSizeRel",
+                    },
+                },
+            ],
+            "buildPresets": [
+                {"name": "host", "configurePreset": "host"},
+                {"name": b_slug, "configurePreset": b_slug},
+            ],
+            "testPresets": [
+                {"name": "host", "configurePreset": "host", "output": {"outputOnFailure": True}},
+            ],
+        }
+        (target / "CMakePresets.json").write_text(json.dumps(presets_obj, indent=2) + "\n", encoding="utf-8")
 
     sync_res = sync_agents(target_dir=target, mucore_root=root)
 
@@ -285,7 +409,7 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument(
         "--chip",
         default="stm32f3",
-        choices=["stm32f3", "stm32f4", "stm32g4", "stm32h7"],
+        choices=["stm32f3", "stm32f4", "stm32g4", "stm32h7", "esp32c3"],
         help="MCU family (default: stm32f3)",
     )
     p_init.add_argument(
@@ -309,6 +433,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"µcore root: {rep['mucore_root']}")
             print(f"ARM toolchain: {rep['arm_toolchain_dir'] or 'not found'}")
+            print(f"RISC-V toolchain: {rep['riscv_toolchain_dir'] or 'not found'}")
             print("\nTools:")
             for name, info in rep["tools"].items():
                 mark = "OK  " if info["ok"] else ("MISS" if info["required"] else "OPT ")
@@ -329,6 +454,7 @@ def main(argv: list[str] | None = None) -> int:
             "stm32f4": "STM32F446xx",
             "stm32g4": "STM32G431xx",
             "stm32h7": "STM32H743xx",
+            "esp32c3": "ESP32C3",
         }
         mcu_define = args.mcu or default_mcus[args.chip]
         res = init_firmware_repo(

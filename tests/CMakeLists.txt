@@ -3,6 +3,11 @@ mucore_add_host_test(test_spsc_ring test_spsc_ring.cpp)
 mucore_add_host_test(test_crc_and_flash_store test_crc_and_flash_store.cpp)
 mucore_add_host_test(test_can_timing_and_errors test_can_timing_and_errors.cpp)
 mucore_add_host_test(test_host_platform test_host_platform.cpp)
+mucore_add_host_test(test_esp32c3_twai_codec test_esp32c3_twai_codec.cpp)
+mucore_add_host_test(test_wifi_crypto_and_frames test_wifi_crypto_and_frames.cpp)
+target_link_libraries(test_wifi_crypto_and_frames PRIVATE mucore::wifi)
+mucore_add_host_test(test_wifi_sta test_wifi_sta.cpp)
+target_link_libraries(test_wifi_sta PRIVATE mucore::wifi)
 
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 get_filename_component(_cmake_bin_dir "${CMAKE_COMMAND}" DIRECTORY)
@@ -25,5 +30,16 @@ if(MUCORE_RUN_QEMU_TESTS)
     add_test(
         NAME test_qemu_cortex_m4
         COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/qemu/run_qemu.py"
+    )
+endif()
+
+option(MUCORE_RUN_ESP32C3_BUILD_TESTS "Run bare-metal ESP32-C3 cross-compilation tests via ctest" ON)
+if(MUCORE_RUN_ESP32C3_BUILD_TESTS)
+    add_test(
+        NAME test_esp32c3_xiao_build
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/run_esp32c3_build.py"
+    )
+    set_tests_properties(test_esp32c3_xiao_build PROPERTIES
+        ENVIRONMENT "PATH=${_cmake_bin_dir}:$ENV{PATH}"
     )
 endif()
