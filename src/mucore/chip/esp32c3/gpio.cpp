@@ -83,6 +83,13 @@ void route_input(Pin p, uint32_t periph_in_sig, Pull pull) {
               GPIO_SIG0_IN_SEL | (static_cast<uint32_t>(p.num) & 0x1FU));
 }
 
+void route_input_shared(Pin p, uint32_t periph_in_sig) {
+  if (!p.valid() || is_flash_pin(p)) return;
+  mmio::set_bits(iomux_reg(p), FUN_IE);
+  mmio::write(in_sel_reg(periph_in_sig),
+              GPIO_SIG0_IN_SEL | (static_cast<uint32_t>(p.num) & 0x1FU));
+}
+
 void write(Pin p, bool high) {
   if (!p.valid() || is_flash_pin(p)) return;
   const uint32_t mask = 1U << p.num;

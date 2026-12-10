@@ -45,6 +45,10 @@ void input(Pin p, Pull pull = Pull::none);
 void route_output(Pin p, uint32_t periph_out_sig, bool open_drain = false,
                   Pull pull = Pull::none, Drive drive = Drive::ma20);
 void route_input(Pin p, uint32_t periph_in_sig, Pull pull = Pull::none);
+// Route an already-configured pin (e.g. an output pin with FUN_IE=1) into a
+// peripheral input signal without disabling its output driver (useful for
+// internal GPIO-matrix loopback).
+void route_input_shared(Pin p, uint32_t periph_in_sig);
 void write(Pin p, bool high);
 bool read(Pin p);
 

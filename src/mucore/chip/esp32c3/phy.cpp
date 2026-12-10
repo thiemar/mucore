@@ -27,11 +27,11 @@ void phy_close_rf(void);
 void phy_xpd_tsens(void);
 void phy_init_flag(void);
 void phy_param_track_tot(bool en_wifi, bool en_ble_154);
-int phy_change_channel(uint8_t primary, uint8_t arg1, uint8_t arg2,
-                       uint8_t secondary);
+void chip_v7_set_chan(uint8_t primary, uint8_t secondary);
 void tx_pwctrl_background(uint8_t arg0, uint8_t arg1);
 void rom1_disable_wifi_agc(void);
 void rom1_enable_wifi_agc(void);
+void phy_disable_low_rate(void);
 const char* get_phy_version_str(void);
 }
 
@@ -258,7 +258,7 @@ bool set_channel(uint8_t primary_ch, uint8_t secondary_ch) {
       secondary_ch > 2U) {
     return false;
   }
-  (void)phy_change_channel(primary_ch, 0U, 0U, secondary_ch);
+  chip_v7_set_chan(primary_ch, secondary_ch);
   g_current_channel = primary_ch;
   return true;
 }
@@ -285,6 +285,10 @@ void disable_agc() {
 
 void enable_agc() {
   if (g_phy_initialized) rom1_enable_wifi_agc();
+}
+
+void disable_low_rate() {
+  if (g_phy_initialized) phy_disable_low_rate();
 }
 
 const char* version() { return get_phy_version_str(); }

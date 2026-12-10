@@ -82,7 +82,12 @@ bool TwaiCan::open(uint32_t bitrate, hal::CanMode mode) {
     gpio::route_output(tx_pin_, TWAI_TX_IDX, false, gpio::Pull::none,
                        gpio::Drive::ma20);
   }
-  if (rx_pin_.valid()) {
+  if (loopback_ && tx_pin_.valid()) {
+    // Route TWAI_RX back from the TX pad inside the GPIO matrix so self-test
+    // loopback works identically with or without an external CAN transceiver.
+    if (rx_pin_.valid()) gpio::input(rx_pin_, gpio::Pull::up);
+    gpio::route_input_shared(tx_pin_, TWAI_RX_IDX);
+  } else if (rx_pin_.valid()) {
     gpio::route_input(rx_pin_, TWAI_RX_IDX, gpio::Pull::up);
   }
 

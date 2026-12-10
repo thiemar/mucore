@@ -79,6 +79,7 @@ class WifiMac : public hal::WifiMac {
 
   void reset_mac();
   void set_mac_state(bool active);
+  void init_mac_hw();
   void init_rx_dma();
   void reload_rx_descriptors();
   void drain_rx_dma(bool& wake);

@@ -35,12 +35,14 @@ constexpr uint32_t filter_mask_hi(uint32_t bank, uint32_t iface) {
 constexpr uint32_t kFilterEnableBit = (1U << 16);
 
 // RX control and DMA list registers.
+constexpr uint32_t kRxBufCfgReg = kWifiBase + 0x080U;
 constexpr uint32_t kRxCtrlReg = kWifiBase + 0x084U;
 constexpr uint32_t kRxDescrReloadBit = (1U << 0);
 constexpr uint32_t kRxEnableBit = (1U << 31);
 constexpr uint32_t kRxDescrBaseReg = kWifiBase + 0x088U;
 constexpr uint32_t kRxDescrNextReg = kWifiBase + 0x08CU;
 constexpr uint32_t kRxDescrLastReg = kWifiBase + 0x090U;
+constexpr uint32_t kRxPolicyCtrlReg = kWifiBase + 0x09CU;
 
 // Per-interface RX filter controls.
 constexpr uint32_t filter_ctrl_reg(uint32_t iface) {
@@ -51,28 +53,47 @@ constexpr uint32_t kFilterBssidCheck = (1U << 1);
 constexpr uint32_t kFilterBlockMulticast = (1U << 2);
 constexpr uint32_t kFilterScanMode = (1U << 4);
 constexpr uint32_t kFilterDataAndMgmt = (1U << 8);
+constexpr uint32_t kFilterPolicyMask = 0x00000917U;
 
 constexpr uint32_t rx_ctrl_filter_reg(uint32_t iface) {
   return kWifiBase + 0x100U + iface * 4U;
 }
 
-// Hardware crypto control (disabled here; software/HW-AES CCMP is used).
+// Hardware crypto control (key slots stay disabled; software/HW-AES CCMP).
+constexpr uint32_t kCryptoIface0CtrlReg = kWifiBase + 0x800U;
+constexpr uint32_t kCryptoIface1CtrlReg = kWifiBase + 0x804U;
+constexpr uint32_t kCryptoIface2CtrlReg = kWifiBase + 0x808U;
+constexpr uint32_t kCryptoIface3CtrlReg = kWifiBase + 0x80CU;
+constexpr uint32_t kCryptoKeySlotStateReg = kWifiBase + 0x810U;
 constexpr uint32_t kCryptoGeneralCtrlReg = kWifiBase + 0x814U;
+constexpr uint32_t kCryptoAuxCtrlReg = kWifiBase + 0x840U;
 
-// MAC interrupt status and clear registers.
+// MAC interrupt enable, status, and clear registers.
+constexpr uint32_t kMacIntEnableReg = kWifiBase + 0xC34U;
 constexpr uint32_t kMacIntStatusReg = kWifiBase + 0xC3CU;
 constexpr uint32_t kMacIntClearReg = kWifiBase + 0xC40U;
-constexpr uint32_t kMacIntRxMask = 0x00100024U;
+constexpr uint32_t kMacIntEnableMask = 0x19A849E0U;
+constexpr uint32_t kMacIntRxMask = 0x01204060U;
 constexpr uint32_t kMacIntTxDoneBit = 0x00000080U;
 constexpr uint32_t kMacIntTxCollisionBit = 0x00000100U;
 constexpr uint32_t kMacIntTxTimeoutBit = 0x00080000U;
 constexpr uint32_t kMacIntTxMask =
     kMacIntTxDoneBit | kMacIntTxCollisionBit | kMacIntTxTimeoutBit;
 
-// MAC state / power control.
+// MAC state / power control & init handshake.
 constexpr uint32_t kMacCtrlReg = kWifiBase + 0xCA0U;
 constexpr uint32_t kMacCtrlInitMask = 0xFF00EFFFU;
 constexpr uint32_t kMacCtrlReadyMask = 0x00006000U;
+constexpr uint32_t kMacInitHandshakeReg = kWifiBase + 0xD14U;
+
+// MAC DMA upper address prefix (0x3FC00000 for ESP32-C3 DRAM).
+constexpr uint32_t kMacDmaCfg0Reg = kWifiBase + 0xC5CU;
+constexpr uint32_t kMacDmaCfg1Reg = kWifiBase + 0xC60U;
+constexpr uint32_t kMacDmaAddrHighReg = kWifiBase + 0xC64U;
+constexpr uint32_t kEsp32c3DramBaseHigh = 0x3FC00000U;
+
+// MAC timer / coex registers (base 0x60035000).
+constexpr uint32_t kWifiPwrBase = 0x60035000U;
 
 // TX queue completion / error status & clear (slot bit b maps to HW slot 4 -
 // b).
@@ -95,6 +116,9 @@ constexpr uint32_t tx_slot_plcp0_reg(uint32_t slot) {
 constexpr uint32_t tx_slot_plcp1_reg(uint32_t slot) {
   return kWifiBase + 0x11C8U + slot * kTxSlotStride;
 }
+constexpr uint32_t tx_slot_pti_reg(uint32_t slot) {
+  return kWifiBase + 0x11CCU + slot * kTxSlotStride;
+}
 constexpr uint32_t tx_slot_ht_sig_reg(uint32_t slot) {
   return kWifiBase + 0x11D0U + slot * kTxSlotStride;
 }
@@ -112,12 +136,12 @@ constexpr uint32_t tx_slot_pmd_reg(uint32_t slot) {
 }
 
 constexpr uint32_t kPlcp0DmaAddrMask = 0x000FFFFFU;
+constexpr uint32_t kPlcp0BaseBit = (1U << 21);
 constexpr uint32_t kPlcp0WaitAckBit = (1U << 24);
 constexpr uint32_t kPlcp0SlotValidBit = (1U << 30);
 constexpr uint32_t kPlcp0SlotEnabledBit = (1U << 31);
 
 constexpr uint32_t kPlcp1Is80211nBit = (1U << 25);
-constexpr uint32_t kPlcp1BandwidthBit = (1U << 28);
 
 constexpr uint32_t kPlcp2EnableBit = (1U << 5);
 
@@ -127,6 +151,14 @@ constexpr uint32_t kDmaLenShift = 12U;
 constexpr uint32_t kDmaLenMask = 0x00FFF000U;
 constexpr uint32_t kDmaSucEofBit = (1U << 30);
 constexpr uint32_t kDmaOwnerBit = (1U << 31);  // 1 = DMA owns, 0 = CPU owns
+
+// ESP32-C3 Wi-Fi RX DMA requires both size[11:0] and len[23:12] to be seeded
+// with the available buffer capacity when handing a descriptor to hardware.
+constexpr uint32_t kRxDescReadyFlags =
+    (static_cast<uint32_t>(WifiMac::kRxDmaBufBytes) & kDmaSizeMask) |
+    ((static_cast<uint32_t>(WifiMac::kRxDmaBufBytes) << kDmaLenShift) &
+     kDmaLenMask) |
+    kDmaOwnerBit;
 
 // ESP32-C3 hardware prepends a 48-byte (12-word) wifi_pkt_rx_ctrl_t header
 // ahead of every received MPDU in the DMA buffer.
@@ -172,16 +204,131 @@ void WifiMac::reset_mac() {
 
 void WifiMac::set_mac_state(bool active) {
   if (!active) {
+    mmio::set_bits(kMacCtrlReg, ~kMacCtrlInitMask);
+    platform::delay_us(20U);
     uint32_t wait = 100000U;
     while ((mmio::read(kMacCtrlReg) & kMacCtrlReadyMask) != 0U && wait-- > 0U) {
     }
-    mmio::set_bits(kMacCtrlReg, ~kMacCtrlInitMask);
-    wait = 100000U;
-    while ((mmio::read(kMacCtrlReg) & kMacCtrlReadyMask) != 0U && wait-- > 0U) {
-    }
+    platform::delay_us(5U);
   } else {
     mmio::clear_bits(kMacCtrlReg, ~kMacCtrlInitMask);
   }
+}
+
+void WifiMac::init_mac_hw() {
+  // MAC hardware initialization handshake (ESP32-C3 Wi-Fi MAC block).
+  mmio::set_bits(kMacInitHandshakeReg, (1U << 1));
+  uint32_t wait = 100000U;
+  while ((mmio::read(kMacInitHandshakeReg) & 1U) == 0U && wait-- > 0U) {
+  }
+
+  // Mask and clear all MAC interrupts while programming hardware blocks.
+  mmio::write(kMacIntEnableReg, 0U);
+  mmio::write(kMacIntClearReg, 0xFFFFFFFFU);
+
+  // TX/RX core engine timing, IFS, and control-frame baseline registers.
+  mmio::set_bits(kWifiBase + 0xC6CU, 0x8080A100U);
+  for (uint32_t iface = 0; iface < 4U; iface++) {
+    mmio::set_bits(filter_ctrl_reg(iface), 0x00000060U);
+  }
+  mmio::set_bits(kWifiBase + 0xC74U, 0x00000008U);
+  for (uint32_t iface = 0; iface < 4U; iface++) {
+    mmio::clear_bits(rx_ctrl_filter_reg(iface), 0xFFFF0000U);
+  }
+  mmio::set_bits(rx_ctrl_filter_reg(0U), 0x05000000U);
+  mmio::set_bits(rx_ctrl_filter_reg(1U), 0x05000000U);
+
+  mmio::set_bits(kWifiBase + 0xC6CU, 0x00000200U);
+  mmio::clear_bits(kWifiBase + 0x114U, 0x000000F0U);
+  mmio::set_bits(kWifiBase + 0x118U, 0x80000000U);
+  mmio::write(kWifiBase + 0x118U,
+              (mmio::read(kWifiBase + 0x118U) & 0xF00FFFFFU) | 0x01B00000U);
+  mmio::set_bits(kWifiBase + 0xC78U, 0x00000003U);
+  mmio::write(kWifiBase + 0xC10U,
+              (mmio::read(kWifiBase + 0xC10U) & 0xFFFFF000U) | 0xC00000F0U);
+  mmio::write(kWifiBase + 0xC14U,
+              (mmio::read(kWifiBase + 0xC14U) & 0xFFFFF000U) | 0x000000F0U);
+  mmio::write(kWifiBase + 0xC18U,
+              (mmio::read(kWifiBase + 0xC18U) & 0xFFFFF000U) | 0x000000F0U);
+  mmio::write(kWifiBase + 0xC94U,
+              (mmio::read(kWifiBase + 0xC94U) & ~0x000000F0U) | 0x00000040U);
+  mmio::set_bits(kWifiBase + 0xC54U, 0xFFFF0000U);
+  mmio::clear_bits(kWifiBase + 0xC88U, 0x0F000000U);
+  mmio::set_bits(kWifiBase + 0x2B8U, 0x00000002U);
+  mmio::clear_bits(kRxCtrlReg, kRxEnableBit);
+
+  // Configure DMA descriptor FIFO thresholds and upper DRAM address prefix
+  // (0x3FC00000) used to expand 20-bit TX PLCP0 and RX last-descriptor offsets.
+  mmio::write(kMacDmaCfg0Reg,
+              (mmio::read(kMacDmaCfg0Reg) & 0xFFF00000U) | 0x000E0000U);
+  mmio::write(kMacDmaCfg1Reg,
+              (mmio::read(kMacDmaCfg1Reg) & 0xFFF00000U) | 0x00080000U);
+  mmio::write(
+      kMacDmaAddrHighReg,
+      (mmio::read(kMacDmaAddrHighReg) & 0x000FFFFFU) | kEsp32c3DramBaseHigh);
+  mmio::clear_bits(kRxBufCfgReg, 0x000000FFU);
+
+  // RX frame-classification table (ARP/IP/EAPOL/DHCP priority match entries).
+  mmio::write(kWifiBase + 0x120U, 0x00023006U);
+  mmio::write(kWifiBase + 0x13CU, 0x00000608U);
+  mmio::write(kWifiBase + 0x158U, 0x0000FFFFU);
+  mmio::write(kWifiBase + 0x124U, 0x00023006U);
+  mmio::write(kWifiBase + 0x140U, 0x00000808U);
+  mmio::write(kWifiBase + 0x15CU, 0x0000FFFFU);
+  mmio::write(kWifiBase + 0x128U, 0x00023006U);
+  mmio::write(kWifiBase + 0x144U, 0x00008E88U);
+  mmio::write(kWifiBase + 0x160U, 0x0000FFFFU);
+  mmio::write(kWifiBase + 0x12CU, 0x0002301CU);
+  mmio::write(kWifiBase + 0x148U, 0x44004300U);
+  mmio::write(kWifiBase + 0x164U, 0xFFFFFFFFU);
+  mmio::write(kWifiBase + 0x130U, 0x0002301CU);
+  mmio::write(kWifiBase + 0x14CU, 0x43004400U);
+  mmio::write(kWifiBase + 0x168U, 0xFFFFFFFFU);
+  mmio::write(kWifiBase + 0x134U, 0x00023011U);
+  mmio::write(kWifiBase + 0x150U, 0x00000001U);
+  mmio::write(kWifiBase + 0x16CU, 0x000000FFU);
+  mmio::set_bits(kWifiBase + 0x11CU, 0x00003F7EU);
+  mmio::set_bits(kRxPolicyCtrlReg, 0x08000000U);
+
+  // Auto-ACK rate tables and disable legacy sub-1 Mbps low-rate mode.
+  mmio::write(kWifiBase + 0x418U, 0U);
+  mmio::write(kWifiBase + 0x40CU, 0x19191919U);
+  phy::disable_low_rate();
+  mmio::write(kWifiBase + 0x410U, 0x00090A0BU);
+  mmio::write(kWifiBase + 0x414U, 0x00050100U);
+  mmio::write(kWifiBase + 0x404U, 0x00090A0BU);
+  mmio::write(kWifiBase + 0x408U, 0x00050100U);
+
+  // Initialize hardware crypto block with all key slots disabled (WPA2 AES-CCMP
+  // runs in software using the dedicated ESP32-C3 HW AES-128 accelerator).
+  mmio::write(kCryptoIface0CtrlReg, 0x00030000U);
+  mmio::write(kCryptoIface1CtrlReg, 0x00030000U);
+  mmio::write(kCryptoIface2CtrlReg, 0U);
+  mmio::write(kCryptoIface3CtrlReg, 0U);
+  mmio::write(kCryptoKeySlotStateReg, 0U);
+  mmio::write(kCryptoGeneralCtrlReg, 0U);
+  mmio::set_bits(kCryptoAuxCtrlReg, 0x00000019U);
+
+  // Antenna / TX slot PLCP2 baseline configuration across all 8 HW TX slots.
+  for (uint32_t addr = kWifiBase + 0x1314U; addr > kWifiBase + 0x10B4U;
+       addr -= kTxSlotStride) {
+    mmio::write(addr, (mmio::read(addr) & ~0x0000001FU) | kPlcp2EnableBit);
+  }
+  mmio::write(kWifiBase + 0x2A8U,
+              (mmio::read(kWifiBase + 0x2A8U) & ~0x00000007U) | 0x00000020U);
+
+  // Enable MAC RX/TX hardware interrupts, RX timing, RTC timer & coex PTI.
+  mmio::write(kMacIntEnableReg, kMacIntEnableMask);
+  mmio::set_bits(kWifiBase + 0xC6CU, 0x10000000U);
+  uint32_t pol = mmio::read(kRxPolicyCtrlReg);
+  pol = (pol & ~0x0000FFFFU) | 0x00000201U | 0x00100000U;
+  mmio::write(kRxPolicyCtrlReg, pol);
+  mmio::set_bits(kWifiPwrBase + 0x024U, 0x02000000U);
+  mmio::write(kWifiPwrBase + 0x058U,
+              (mmio::read(kWifiPwrBase + 0x058U) & 0xFFFC0000U) | 28639U);
+  mmio::set_bits(kWifiPwrBase + 0x084U, 0x00000002U);
+  mmio::clear_bits(kWifiBase + 0x2ACU, 0x000000FFU);
+  mmio::clear_bits(kWifiPwrBase + 0x094U, 0x00000F00U);
 }
 
 void WifiMac::reload_rx_descriptors() {
@@ -193,8 +340,7 @@ void WifiMac::reload_rx_descriptors() {
 
 void WifiMac::init_rx_dma() {
   for (size_t i = 0; i < kRxDmaCount; i++) {
-    rx_descs_[i].flags =
-        (static_cast<uint32_t>(kRxDmaBufBytes) & kDmaSizeMask) | kDmaOwnerBit;
+    rx_descs_[i].flags = kRxDescReadyFlags;
     rx_descs_[i].buf = reinterpret_cast<uintptr_t>(rx_dma_bufs_[i]);
     rx_descs_[i].next = (i + 1U < kRxDmaCount)
                             ? static_cast<uint32_t>(reinterpret_cast<uintptr_t>(
@@ -233,25 +379,26 @@ bool WifiMac::open(const uint8_t mac_addr[6]) {
 
   reset_mac();
   set_mac_state(true);
-
-  // Disable hardware crypto slots (WPA2 AES-CCMP runs in software using the
-  // dedicated ESP32-C3 HW AES-128 block accelerator).
-  mmio::write(kCryptoGeneralCtrlReg, 0U);
+  init_mac_hw();
 
   // Clear all 4 interfaces' filters, then program interface 0 RA = our MAC.
+  // Preserve hardware bits [6:5] in filter_ctrl and [26,24] in rx_ctrl_filter.
   constexpr uint8_t kZeroMac[6] = {0, 0, 0, 0, 0, 0};
   constexpr uint8_t kExactMask[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
   for (uint32_t iface = 0; iface < 4U; iface++) {
     write_filter_addr(0U, iface, kZeroMac, kZeroMac, false);
     write_filter_addr(1U, iface, kZeroMac, kZeroMac, false);
-    mmio::write(filter_ctrl_reg(iface), kFilterBlockUnicast |
+    const uint32_t fc = mmio::read(filter_ctrl_reg(iface)) & ~kFilterPolicyMask;
+    mmio::write(filter_ctrl_reg(iface), fc | kFilterBlockUnicast |
                                             kFilterBssidCheck |
                                             kFilterBlockMulticast);
-    mmio::write(rx_ctrl_filter_reg(iface), 0U);
+    mmio::clear_bits(rx_ctrl_filter_reg(iface), 0x0000FFFFU);
   }
   write_filter_addr(1U, 0U, mac_addr_, kExactMask, true);
-  // Start with BSSID check off and beacon reception enabled for scanning.
-  mmio::write(filter_ctrl_reg(0U), kFilterBlockUnicast | kFilterScanMode);
+  // Start with BSSID check and scan mode off; caller enables scan/BSSID filter.
+  mmio::write(filter_ctrl_reg(0U),
+              (mmio::read(filter_ctrl_reg(0U)) & ~kFilterPolicyMask) |
+                  kFilterBlockUnicast);
 
   // Clear all pending TX slot status/error bits and MAC interrupts.
   mmio::write(kTxCompleteClearReg, 0x1FU);
@@ -274,6 +421,7 @@ bool WifiMac::open(const uint8_t mac_addr[6]) {
 void WifiMac::close() {
   if (!open_) return;
   irq::disable(ETS_WIFI_MAC_INTR_SOURCE);
+  mmio::write(kMacIntEnableReg, 0U);
   mmio::clear_bits(kRxCtrlReg, kRxEnableBit);
   mmio::write(kRxDescrBaseReg, 0U);
   reload_rx_descriptors();
@@ -349,24 +497,43 @@ void WifiMac::start_tx_slot(const TxPacket& pkt) {
   const uint32_t desc_addr =
       static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&tx_desc_)) &
       kPlcp0DmaAddrMask;
-  const uint32_t plcp0 = desc_addr | (ack ? kPlcp0WaitAckBit : 0U);
+  const uint32_t plcp0 =
+      desc_addr | kPlcp0BaseBit | (ack ? kPlcp0WaitAckBit : 0U);
   mmio::write(tx_slot_plcp0_reg(kTxSlot), plcp0);
 
   const uint8_t hw_rate = static_cast<uint8_t>(pkt.rate);
   const bool ht = hal::is_ht_rate(pkt.rate);
+  uint32_t ack_rate = 11U;  // Default 6 Mbps OFDM ACK rate
+  if (hw_rate <= 7U) {
+    ack_rate = hw_rate;
+  } else if (ht) {
+    ack_rate = ((hw_rate & 7U) <= 2U) ? 11U : 9U;
+  }
+
+  // PLCP1: 20 MHz channel width (bandwidth bit 28 = 0).
   const uint32_t plcp1 = (frame_len & 0xFFFU) |
                          ((static_cast<uint32_t>(hw_rate) & 0x1FU) << 12) |
-                         (ht ? kPlcp1Is80211nBit : 0U) | kPlcp1BandwidthBit;
+                         (ht ? kPlcp1Is80211nBit : 0U);
   mmio::write(tx_slot_plcp1_reg(kTxSlot), plcp1);
-  mmio::write(tx_slot_plcp2_reg(kTxSlot), kPlcp2EnableBit);
+  mmio::write(tx_slot_pti_reg(kTxSlot), 0U);
+
+  // PLCP2: keep antenna bit 5, set ACK rate [13:6] and TX format [23:22] = 1.
+  uint32_t plcp2 = mmio::read(tx_slot_plcp2_reg(kTxSlot));
+  plcp2 &= ~0x00C03FD0U;
+  plcp2 |= kPlcp2EnableBit | (ack_rate << 6) | (1U << 22);
+  mmio::write(tx_slot_plcp2_reg(kTxSlot), plcp2);
+
   mmio::write(tx_slot_duration_reg(kTxSlot),
               static_cast<uint32_t>(dur) | (static_cast<uint32_t>(dur) << 16));
 
+  // HT/length metadata register (programmed for both legacy and HT frames).
+  mmio::write(tx_slot_ht_unk_reg(kTxSlot),
+              (1U << 22) | (frame_len & 0x7FFFFU) |
+                  ((static_cast<uint32_t>(hw_rate) & 7U) << 28));
   if (ht) {
     const uint32_t mcs = static_cast<uint32_t>(hw_rate - 0x10U) & 0x7U;
     mmio::write(tx_slot_ht_sig_reg(kTxSlot),
                 mcs | ((frame_len & 0xFFFFU) << 8) | (0x7U << 24));
-    mmio::write(tx_slot_ht_unk_reg(kTxSlot), frame_len | 0x50000U);
   }
 
   tx_in_flight_.store(true, std::memory_order_release);
@@ -427,8 +594,12 @@ void WifiMac::poll() {
 
 void WifiMac::drain_rx_dma(bool& wake) {
   while (rx_head_ != nullptr) {
-    const uint32_t flags = rx_head_->flags;
-    if ((flags & kDmaSucEofBit) == 0U || (flags & kDmaOwnerBit) != 0U) {
+    __asm volatile("fence rw, rw" ::: "memory");
+    const uint32_t flags =
+        *static_cast<const volatile uint32_t*>(&rx_head_->flags);
+    // ESP32-C3 Wi-Fi RX DMA signals descriptor completion by setting EOF
+    // (bit 30) while leaving OWNER (bit 31) intact.
+    if ((flags & kDmaSucEofBit) == 0U) {
       break;
     }
     DmaDesc* desc = rx_head_;
@@ -464,7 +635,7 @@ void WifiMac::drain_rx_dma(bool& wake) {
         pkt.meta.rate = static_cast<uint8_t>((w[0] >> 8) & 0x1FU);
         pkt.meta.sig_mode = static_cast<uint8_t>((w[0] >> 14) & 0x3U);
         pkt.meta.mcs = static_cast<uint8_t>(w[1] & 0x7FU);
-        pkt.meta.channel = static_cast<uint8_t>((w[2] >> 16) & 0xFU);
+        pkt.meta.channel = channel_;
         pkt.meta.noise_floor_dbm = static_cast<int8_t>(w[5] & 0xFFU);
         pkt.meta.rx_state = rx_state;
         pkt.len = static_cast<uint16_t>(mpdu_len);
@@ -477,19 +648,35 @@ void WifiMac::drain_rx_dma(bool& wake) {
       }
     }
 
-    // Recycle descriptor to the tail of the hardware RX DMA chain.
-    desc->flags =
-        (static_cast<uint32_t>(kRxDmaBufBytes) & kDmaSizeMask) | kDmaOwnerBit;
+    // Recycle descriptor to the tail of the hardware RX DMA chain (matching
+    // ESP32-C3 wDev_AppendRxBlocks: reload tail, and only rewrite RX_DESCR_BASE
+    // if hardware exhausted RX_DESCR_NEXT).
+    desc->flags = kRxDescReadyFlags;
     desc->next = 0U;
     __asm volatile("fence rw, rw" ::: "memory");
 
     if (next != nullptr) {
       rx_head_ = next;
       rx_tail_->next = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(desc));
+      __asm volatile("fence rw, rw" ::: "memory");
       rx_tail_ = desc;
-      mmio::write(kRxDescrBaseReg,
-                  static_cast<uint32_t>(reinterpret_cast<uintptr_t>(rx_head_)));
       reload_rx_descriptors();
+      if (mmio::read(kRxDescrNextReg) == 0U) {
+        const uint32_t last_off = mmio::read(kRxDescrLastReg) & 0x000FFFFFU;
+        const uint32_t high = mmio::read(kMacDmaAddrHighReg) & 0xFFF00000U;
+        const uintptr_t last_addr = static_cast<uintptr_t>(last_off | high);
+        const uintptr_t base_addr = reinterpret_cast<uintptr_t>(&rx_descs_[0]);
+        const uintptr_t end_addr =
+            reinterpret_cast<uintptr_t>(&rx_descs_[kRxDmaCount]);
+        if (last_addr >= base_addr && last_addr < end_addr &&
+            ((last_addr - base_addr) % sizeof(DmaDesc)) == 0U) {
+          auto* last = reinterpret_cast<DmaDesc*>(last_addr);
+          if (last != desc && last->next != 0U) {
+            mmio::write(kRxDescrBaseReg, last->next);
+            reload_rx_descriptors();
+          }
+        }
+      }
     } else {
       rx_head_ = desc;
       rx_tail_ = desc;

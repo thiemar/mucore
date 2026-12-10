@@ -33,6 +33,9 @@ void tx_pwctrl_step();
 void disable_agc();
 void enable_agc();
 
+// Disable legacy sub-1 Mbps low-rate PHY mode (matches ESP32-C3 MAC init).
+void disable_low_rate();
+
 // Return the embedded Espressif libphy version string.
 const char* version();
 
