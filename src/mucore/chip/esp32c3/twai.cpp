@@ -47,7 +47,10 @@ void TwaiCan::recover_bus_off() {
   twai_dev_t* c = twai_regs();
   if (open_ && c->status_reg.bs != 0U && c->mode_reg.rm != 0U) {
     // Clearing RM while BS == 1 initiates standard 128 x 11 recessive-bit
-    // bus-off recovery on SJA1000/TWAI.
+    // bus-off recovery on SJA1000/TWAI. Any frame that was in flight before
+    // bus-off will never raise a TI interrupt, so clear tx_in_flight_ here.
+    tx_in_flight_.store(false, std::memory_order_release);
+    tx_track_ts_.store(false, std::memory_order_relaxed);
     c->mode_reg.rm = 0U;
   }
 }
@@ -330,6 +333,10 @@ void TwaiCan::on_irq() {
       flags |= hal::can_status::bus_error;
       bus_error_latched_.store(true, std::memory_order_relaxed);
       recover_bus_off();
+    } else if (c->status_reg.tbs != 0U &&
+               !tx_in_flight_.load(std::memory_order_acquire)) {
+      // Bus-off recovery completed (BS cleared, TX buffer free): resume TX.
+      kick_tx();
     }
     if (flags != 0U) {
       sticky_status_.fetch_or(flags, std::memory_order_relaxed);
