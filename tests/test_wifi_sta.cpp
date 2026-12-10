@@ -166,15 +166,24 @@ class SimAp {
   }
 
   // Send an AP -> STA Ethernet II frame (encrypted with PTK if unicast, GTK if
-  // multicast/broadcast, or cleartext on open network).
+  // multicast/broadcast, or cleartext on open network). When qos_tid >= 0,
+  // encodes a 26-byte QoS Data header with the given TID (0..15).
   void send_eth_to_sta(MockWifiMac& mac, const uint8_t* eth, size_t eth_len,
-                       bool force_cleartext = false, uint64_t override_pn = 0) {
+                       bool force_cleartext = false, uint64_t override_pn = 0,
+                       int qos_tid = -1) {
     assert(eth_len >= 14U);
     const uint8_t* dst = eth;
     const uint8_t* src = eth + 6U;
     const uint16_t et = static_cast<uint16_t>((eth[12] << 8) | eth[13]);
-    uint8_t hdr[24]{};
-    build_data_header(hdr, sizeof(hdr), false, true, dst, bssid_, src, seq_++);
+    uint8_t hdr[26]{};
+    build_data_header(hdr, 24U, false, true, dst, bssid_, src, seq_++);
+    size_t hdr_len = 24U;
+    if (qos_tid >= 0) {
+      hdr[0] = 0x88U;  // QoS Data
+      hdr[24] = static_cast<uint8_t>(qos_tid & 0x0FU);
+      hdr[25] = 0x00U;
+      hdr_len = 26U;
+    }
     uint8_t llc[1600]{};
     const size_t llc_len =
         build_llc_snap(llc, sizeof(llc), et, eth + 14U, eth_len - 14U);
@@ -186,14 +195,14 @@ class SimAp {
                               : (mcast ? tx_pn_gtk_++ : tx_pn_ptk_++);
       const uint8_t* key = mcast ? gtk_ : (ptk_ + 32U);
       const uint8_t kid = mcast ? gtk_id_ : 0U;
-      const size_t n = crypto::ccmp_encrypt(key, kid, pn, hdr, 24U, llc,
+      const size_t n = crypto::ccmp_encrypt(key, kid, pn, hdr, hdr_len, llc,
                                             llc_len, mpdu, sizeof(mpdu));
       assert(n > 0U);
       (void)mac.inject_rx(mpdu, n, channel_);
     } else {
-      std::memcpy(mpdu, hdr, 24U);
-      std::memcpy(mpdu + 24U, llc, llc_len);
-      (void)mac.inject_rx(mpdu, 24U + llc_len, channel_);
+      std::memcpy(mpdu, hdr, hdr_len);
+      std::memcpy(mpdu + hdr_len, llc, llc_len);
+      (void)mac.inject_rx(mpdu, hdr_len + llc_len, channel_);
     }
   }
 
@@ -555,11 +564,23 @@ void test_wpa2_full_lifecycle() {
   assert(sta.recv_eth(eth_out, sizeof(eth_out)) == sizeof(eth_rx_in));
   assert(std::memcmp(eth_out, eth_rx_in, sizeof(eth_rx_in)) == 0);
 
-  // 3. Replay attack (reusing PN=1) must be dropped!
+  // 3. Replay attack (reusing non-QoS PN=1) must be dropped!
   ap.send_eth_to_sta(mac, eth_rx_in, sizeof(eth_rx_in), false, 1ULL);
   sta.poll(now);
   assert(sta.recv_eth(eth_out, sizeof(eth_out)) == 0U);
   assert(sta.stats().replay_drop == 1U);
+
+  // 3b. Per-TID CCMP replay tracking: authenticated QoS TID-5 frame at PN=1
+  // must be accepted even after non-QoS PN=1 was received, while replaying
+  // TID-5 PN=1 must be dropped.
+  ap.send_eth_to_sta(mac, eth_rx_in, sizeof(eth_rx_in), false, 1ULL, 5);
+  sta.poll(now);
+  assert(sta.recv_eth(eth_out, sizeof(eth_out)) == sizeof(eth_rx_in));
+  assert(std::memcmp(eth_out, eth_rx_in, sizeof(eth_rx_in)) == 0);
+  ap.send_eth_to_sta(mac, eth_rx_in, sizeof(eth_rx_in), false, 1ULL, 5);
+  sta.poll(now);
+  assert(sta.recv_eth(eth_out, sizeof(eth_out)) == 0U);
+  assert(sta.stats().replay_drop == 2U);
 
   // 4. Cleartext non-EAPOL data under WPA2 must be dropped!
   ap.send_eth_to_sta(mac, eth_rx_in, sizeof(eth_rx_in), true);
@@ -592,6 +613,19 @@ void test_wpa2_full_lifecycle() {
   ap.send_eth_to_sta(mac, bcast_eth, sizeof(bcast_eth));
   sta.poll(now);
   assert(sta.recv_eth(eth_out, sizeof(eth_out)) == sizeof(bcast_eth));
+
+  // QoS TID-5 broadcast with PN=1 uses its own GTK replay slot and succeeds,
+  // while replaying QoS TID-5 broadcast PN=1 is dropped.
+  {
+    const uint32_t replay_before = sta.stats().replay_drop;
+    ap.send_eth_to_sta(mac, bcast_eth, sizeof(bcast_eth), false, 1ULL, 5);
+    sta.poll(now);
+    assert(sta.recv_eth(eth_out, sizeof(eth_out)) == sizeof(bcast_eth));
+    ap.send_eth_to_sta(mac, bcast_eth, sizeof(bcast_eth), false, 1ULL, 5);
+    sta.poll(now);
+    assert(sta.recv_eth(eth_out, sizeof(eth_out)) == 0U);
+    assert(sta.stats().replay_drop == replay_before + 1U);
+  }
 
   // 6a. Retransmitted Group M1 with the same GTK (newer EAPOL replay counter)
   // must acknowledge with Group M2 WITHOUT resetting rx_pn_gtk_ or double-

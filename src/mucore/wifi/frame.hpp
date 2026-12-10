@@ -44,6 +44,7 @@ struct MacHeader {
   bool from_ds = false;
   bool protected_frame = false;
   bool is_qos = false;
+  uint8_t qos_tid = 0;
   uint16_t duration = 0;
   uint16_t seq_ctrl = 0;
   uint8_t addr1[6]{};

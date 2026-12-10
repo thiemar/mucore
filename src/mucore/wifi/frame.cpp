@@ -109,6 +109,12 @@ bool parse_mac_header(const uint8_t* mpdu, size_t len, MacHeader& out) {
     if (out.is_qos) hlen += 2U;
   }
   if (hlen > len) return false;
+  if (out.is_qos) {
+    const size_t qos_off = (out.to_ds && out.from_ds) ? 30U : 24U;
+    out.qos_tid = static_cast<uint8_t>(mpdu[qos_off] & 0x0FU);
+  } else {
+    out.qos_tid = 0U;
+  }
   out.header_len = hlen;
   return true;
 }

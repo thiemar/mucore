@@ -161,9 +161,12 @@ class WifiSta {
   bool pending_ptk_valid_ = false;
   uint8_t gtk_[4][16]{};
   bool gtk_valid_[4]{};
+  // IEEE 802.11i §12.5.3.4.4 per-TID CCMP receive replay counters: slots 0..15
+  // for QoS TID 0..15 and slot 16 for non-QoS Data frames.
+  static constexpr size_t kNumReplaySlots = 17U;
   uint64_t tx_pn_ = 1ULL;
-  uint64_t rx_pn_ptk_ = 0ULL;
-  uint64_t rx_pn_gtk_[4]{};
+  uint64_t rx_pn_ptk_[kNumReplaySlots]{};
+  uint64_t rx_pn_gtk_[4][kNumReplaySlots]{};
   uint64_t last_eapol_replay_ = 0ULL;
   bool have_eapol_replay_ = false;
   uint32_t nonce_counter_ = 1U;

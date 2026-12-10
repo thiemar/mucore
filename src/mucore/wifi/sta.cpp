@@ -66,12 +66,12 @@ void WifiSta::reset_connection_state() {
   std::memset(gtk_, 0, sizeof(gtk_));
   for (int i = 0; i < 4; i++) {
     gtk_valid_[i] = false;
-    rx_pn_gtk_[i] = 0ULL;
   }
   ptk_installed_ = false;
   pending_ptk_valid_ = false;
   tx_pn_ = 1ULL;
-  rx_pn_ptk_ = 0ULL;
+  std::memset(rx_pn_ptk_, 0, sizeof(rx_pn_ptk_));
+  std::memset(rx_pn_gtk_, 0, sizeof(rx_pn_gtk_));
   last_eapol_replay_ = 0ULL;
   have_eapol_replay_ = false;
   aid_ = 0U;
@@ -87,7 +87,7 @@ bool WifiSta::install_gtk_if_changed(const GtkInfo& gtk) {
   }
   std::memcpy(gtk_[gtk.key_id], gtk.key, 16U);
   gtk_valid_[gtk.key_id] = true;
-  rx_pn_gtk_[gtk.key_id] = 0ULL;
+  std::memset(rx_pn_gtk_[gtk.key_id], 0, sizeof(rx_pn_gtk_[gtk.key_id]));
   return true;
 }
 
@@ -398,7 +398,7 @@ void WifiSta::handle_eapol(const uint8_t* eapol, size_t eapol_len,
         pending_ptk_valid_ = false;
         ptk_installed_ = true;
         tx_pn_ = 1ULL;
-        rx_pn_ptk_ = 0ULL;
+        std::memset(rx_pn_ptk_, 0, sizeof(rx_pn_ptk_));
         if (was_rekey) {
           stats_.ptk_rekeys++;
         } else {
@@ -600,20 +600,22 @@ void WifiSta::handle_data_frame(const MacHeader& hdr, const uint8_t* mpdu,
     }
     const uint8_t* key = nullptr;
     uint64_t* last_pn = nullptr;
+    const size_t replay_slot =
+        hdr.is_qos ? static_cast<size_t>(hdr.qos_tid & 0x0FU) : 16U;
     if (mcast) {
       if (key_id >= 4U || !gtk_valid_[key_id]) {
         stats_.decrypt_fail++;
         return;
       }
       key = gtk_[key_id];
-      last_pn = &rx_pn_gtk_[key_id];
+      last_pn = &rx_pn_gtk_[key_id][replay_slot];
     } else {
       if (!ptk_installed_ || key_id != 0U) {
         stats_.decrypt_fail++;
         return;
       }
       key = tk_;
-      last_pn = &rx_pn_ptk_;
+      last_pn = &rx_pn_ptk_[replay_slot];
     }
 
     if (pn <= *last_pn) {
