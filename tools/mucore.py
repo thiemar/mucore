@@ -256,7 +256,9 @@ def init_firmware_repo(
 
     for src in sorted(template_dir.rglob("*")):
         rel_raw = str(src.relative_to(template_dir))
-        if chip == "esp32c3" and ("/mubl" in rel_raw or rel_raw.endswith("openocd.cfg.tmpl")):
+        if chip == "esp32c3" and (
+            rel_raw.endswith("board.mk.tmpl") or rel_raw.endswith("openocd.cfg.tmpl")
+        ):
             continue
         rel_str = rel_raw
         for k, v in replacements.items():
@@ -280,30 +282,67 @@ def init_firmware_repo(
         created_files.append(rel_str)
 
     if chip == "esp32c3":
-        # Replace STM32-specific board files and presets with ESP32-C3 Direct Boot defaults.
+        # Replace STM32-specific board files and presets with ESP32-C3 Direct Boot defaults
+        # while keeping boards/<board>/mubl/board.h as the single source of truth for board
+        # identity, flash partitions, SRAM split, and pin assignments.
+        (target / "boards" / b_slug / "mubl" / "board.h").write_text(
+            "/*\n"
+            f" * Board identity and flash/RAM memory map for {b_slug}\n"
+            f" * ({dc_board_name}). Single source of truth for board identity,\n"
+            " * flash partitions, RAM layout, and pin assignments.\n"
+            " *\n"
+            " * TODO: Verify every pin and flash partition against the board schematic.\n"
+            " */\n"
+            "#ifndef MUBL_BOARD_H\n"
+            "#define MUBL_BOARD_H\n\n"
+            f'#define MUBL_BOARD_NAME "{dc_board_name}"\n'
+            f"#define MUBL_BOARD_ID {board_id}\n"
+            "#define MUBL_HW_VERSION_MAJOR 1\n"
+            "#define MUBL_HW_VERSION_MINOR 0\n\n"
+            "/* External SPI flash layout (4 MiB; top 64 KiB reserved for config/PHY). */\n"
+            "#define MUCORE_FLASH_TOTAL_SIZE (4096 * 1024)\n"
+            "#define MUCORE_CONFIG_FLASH_ORIGIN 0x3F0000\n"
+            "#define MUCORE_CONFIG_FLASH_SECTORS 2\n"
+            "#define MUCORE_CONFIG_FLASH_SIZE (MUCORE_CONFIG_FLASH_SECTORS * 4096)\n"
+            "#define MUCORE_APP_FLASH_SIZE MUCORE_CONFIG_FLASH_ORIGIN\n\n"
+            "/* On-chip SRAM partition (368 KiB usable across IRAM + DRAM;\n"
+            " * 16 KiB ICache + 16 KiB ROM reserved). */\n"
+            "#define MUCORE_SRAM_USABLE_SIZE 0x5C000\n"
+            "#define MUCORE_IRAM_SIZE_NO_WIFI (32 * 1024)\n"
+            "#define MUCORE_IRAM_SIZE_WIFI (64 * 1024)\n"
+            "#define MUCORE_MIN_STACK_SIZE (8 * 1024)\n\n"
+            "/* Default wiring matches Seeed Studio XIAO ESP32-C3 + TJA1051. */\n"
+            "#define MUCORE_PIN_CAN_TX 6\n"
+            "#define MUCORE_PIN_CAN_RX 7\n"
+            "#define MUCORE_PIN_CAN_SILENT 5\n\n"
+            "#endif /* MUBL_BOARD_H */\n",
+            encoding="utf-8",
+        )
         (target / "boards" / b_slug / "board.cmake").write_text(
             f"# ESP32-C3 board definition for {b_slug} ({dc_board_name}).\n"
+            f"# Identity and memory map are defined once in boards/{b_slug}/mubl/board.h.\n"
             f"set({proj_upper}_CHIP esp32c3)\n"
             f"set({proj_upper}_DEVICE {mcu_define})\n"
-            f"option({proj_upper}_HAS_WIFI \"Enable bare-metal libphy.a + open Wi-Fi MAC/STA\" OFF)\n",
+            f'option({proj_upper}_HAS_WIFI "Enable bare-metal libphy.a + open Wi-Fi MAC/STA" OFF)\n',
             encoding="utf-8",
         )
         (target / "boards" / b_slug / "board.cpp").write_text(
             f"// ESP32-C3 board support package for {b_slug} ({dc_board_name}).\n"
-            "// Default wiring matches Seeed Studio XIAO ESP32-C3 + TJA1051.\n"
+            f"// Identity, flash partitions, and pins live in boards/{b_slug}/mubl/board.h.\n"
             '#include "board/board.hpp"\n\n'
+            '#include "mubl/board.h"\n'
             '#include "mucore/chip/esp32c3/chip.hpp"\n'
             '#include "mucore/chip/esp32c3/peripherals.hpp"\n\n'
             f"namespace {proj_ident}::board {{\n\n"
             "namespace {\n\n"
             "using namespace mucore::esp32c3;\n\n"
-            "constexpr Pin pin_can_tx{6U};      // XIAO D4\n"
-            "constexpr Pin pin_can_rx{7U};      // XIAO D5\n"
-            "constexpr Pin pin_can_silent{5U};  // XIAO D3 (TJA1051 S, active-HIGH)\n\n"
+            "constexpr Pin pin_can_tx{MUCORE_PIN_CAN_TX};          // XIAO D4\n"
+            "constexpr Pin pin_can_rx{MUCORE_PIN_CAN_RX};          // XIAO D5\n"
+            "constexpr Pin pin_can_silent{MUCORE_PIN_CAN_SILENT};  // XIAO D3 (TJA1051 S)\n\n"
             "UsbSerialJtag usb_console;\n"
             "TwaiCan can_bus(pin_can_rx, pin_can_tx, pin_can_silent, true);\n"
-            "// Top 2 x 4 KiB flash sectors (0x3F0000..0x3F1FFF on 4 MiB flash).\n"
-            "SpiFlashStorage config_flash(0x3F0000U, 2U);\n\n"
+            "SpiFlashStorage config_flash(MUCORE_CONFIG_FLASH_ORIGIN,\n"
+            "                             MUCORE_CONFIG_FLASH_SECTORS);\n\n"
             "const Description board_desc = {\n"
             f'    "{b_slug}",\n'
             "    &can_bus,\n"

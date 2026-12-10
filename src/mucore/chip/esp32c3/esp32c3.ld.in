@@ -13,16 +13,8 @@
  */
 ENTRY(Reset_Handler)
 
-MEMORY
-{
-    IROM     (rx)  : ORIGIN = 0x42000000, LENGTH = @MUCORE_FLASH_SIZE@
-    DROM     (r)   : ORIGIN = 0x3C000000, LENGTH = @MUCORE_FLASH_SIZE@
-    IRAM     (rwx) : ORIGIN = 0x40380000, LENGTH = @MUCORE_IRAM_SIZE@
-    DRAM     (rw)  : ORIGIN = 0x3FC80000 + @MUCORE_IRAM_SIZE@, LENGTH = 0x5C000 - @MUCORE_IRAM_SIZE@
-    RTC_FAST (rw)  : ORIGIN = 0x50000000, LENGTH = 8K
-}
+@MUCORE_MEMORY_INCLUDE@
 
-_min_stack = @MUCORE_MIN_STACK@;
 _estack = ORIGIN(DRAM) + LENGTH(DRAM);
 
 SECTIONS
@@ -113,7 +105,7 @@ SECTIONS
     } > DRAM
 
     ASSERT(_estack - _ebss >= _min_stack, "not enough DRAM left for the stack")
-    ASSERT((_eiram_text - 0x40380000) <= (@MUCORE_IRAM_SIZE@), "IRAM overflow into DRAM")
+    ASSERT((_eiram_text - ORIGIN(IRAM)) <= LENGTH(IRAM), "IRAM overflow into DRAM")
 
     .rtc_noinit (NOLOAD) :
     {

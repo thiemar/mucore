@@ -25,13 +25,20 @@ constexpr uint32_t kSystimerTicksPerUs = 16U;
 constexpr uint32_t kTickPeriodTicks = 1000U * kSystimerTicksPerUs;  // 1 kHz
 
 uint64_t read_systimer_ticks() {
-  mmio::write(SYSTIMER_UNIT0_OP_REG, SYSTIMER_TIMER_UNIT0_UPDATE);
-  while ((mmio::read(SYSTIMER_UNIT0_OP_REG) &
-          SYSTIMER_TIMER_UNIT0_VALUE_VALID) == 0U) {
-  }
-  const uint32_t hi = mmio::read(SYSTIMER_UNIT0_VALUE_HI_REG) & 0xFFFFFU;
-  const uint32_t lo = mmio::read(SYSTIMER_UNIT0_VALUE_LO_REG);
-  return (static_cast<uint64_t>(hi) << 32) | lo;
+  uint64_t ticks = 0ULL;
+  // Serialize the shared SYSTIMER_UNIT0 latch-and-read sequence against any
+  // preempting ISR (scheduler tick, TWAI, Wi-Fi) so HI and LO always belong
+  // to the same snapshot.
+  irq::with_ceiling(0U, [&]() {
+    mmio::write(SYSTIMER_UNIT0_OP_REG, SYSTIMER_TIMER_UNIT0_UPDATE);
+    while ((mmio::read(SYSTIMER_UNIT0_OP_REG) &
+            SYSTIMER_TIMER_UNIT0_VALUE_VALID) == 0U) {
+    }
+    const uint32_t hi = mmio::read(SYSTIMER_UNIT0_VALUE_HI_REG) & 0xFFFFFU;
+    const uint32_t lo = mmio::read(SYSTIMER_UNIT0_VALUE_LO_REG);
+    ticks = (static_cast<uint64_t>(hi) << 32) | lo;
+  });
+  return ticks;
 }
 
 void tick_isr() {

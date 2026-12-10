@@ -65,5 +65,19 @@ if(MUCORE_HAS_WIFI)
     set(MUCORE_FLOAT_IGNORE_ARCHIVES "${_esp_libphy}")
 endif()
 
+if(NOT MUCORE_MEMORY_INCLUDE)
+    set(_esp_mem_ld "${CMAKE_BINARY_DIR}/memory.ld")
+    file(WRITE "${_esp_mem_ld}"
+        "MEMORY\n{\n"
+        "    IROM     (rx)  : ORIGIN = 0x42000000, LENGTH = ${MUCORE_FLASH_SIZE}\n"
+        "    DROM     (r)   : ORIGIN = 0x3C000000, LENGTH = ${MUCORE_FLASH_SIZE}\n"
+        "    IRAM     (rwx) : ORIGIN = 0x40380000, LENGTH = ${MUCORE_IRAM_SIZE}\n"
+        "    DRAM     (rw)  : ORIGIN = 0x3FC80000 + ${MUCORE_IRAM_SIZE}, LENGTH = 0x5C000 - ${MUCORE_IRAM_SIZE}\n"
+        "    RTC_FAST (rw)  : ORIGIN = 0x50000000, LENGTH = 8K\n"
+        "}\n"
+        "_min_stack = ${MUCORE_MIN_STACK};\n")
+    set(MUCORE_MEMORY_INCLUDE "INCLUDE \"${_esp_mem_ld}\"")
+endif()
+
 configure_file("${MUCORE_ROOT}/src/mucore/chip/esp32c3/esp32c3.ld.in" "${CMAKE_BINARY_DIR}/mucore.ld" @ONLY)
 set(MUCORE_LINKER_SCRIPT "${CMAKE_BINARY_DIR}/mucore.ld")

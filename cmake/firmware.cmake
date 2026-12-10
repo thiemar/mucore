@@ -133,10 +133,11 @@ function(mucore_add_firmware)
         endif()
     endif()
 
-    # Generate memory.ld for chips whose linker script includes it (STM32F3, STM32G4).
+    # Generate memory.ld for chips whose linker script includes it (STM32F3, STM32G4, ESP32-C3).
     set(_memory_ld "${CMAKE_BINARY_DIR}/memory.ld")
     set(_use_memory_ld FALSE)
     set(_need_memory_ld_dep FALSE)
+    set(MUCORE_MEMORY_INCLUDE "")
     if(FW_CHIP STREQUAL "stm32f3" OR FW_CHIP STREQUAL "stm32g4")
         set(_use_memory_ld TRUE)
         if(FW_BOOTLOADER STREQUAL "mubl" AND _has_mubl_board_h AND NOT FW_FLASH_ORIGIN)
@@ -165,6 +166,28 @@ function(mucore_add_firmware)
                 "}\n")
         endif()
         set(MUCORE_MEMORY_INCLUDE "INCLUDE \"${_memory_ld}\"")
+    elseif(FW_CHIP STREQUAL "esp32c3")
+        set(_use_memory_ld TRUE)
+        if(_has_mubl_board_h AND NOT FW_FLASH_SIZE AND NOT FW_IRAM_SIZE)
+            set(_esp_wifi_int 0)
+            if(MUCORE_HAS_WIFI)
+                set(_esp_wifi_int 1)
+            endif()
+            add_custom_command(OUTPUT "${_memory_ld}"
+                COMMAND ${CMAKE_C_COMPILER} -E -P -x c
+                        -DMUCORE_HAS_WIFI=${_esp_wifi_int}
+                        -I "${_mubl_board_dir}"
+                        "${MUCORE_ROOT}/src/mucore/chip/esp32c3/memory.ld.S"
+                        -o "${_memory_ld}"
+                DEPENDS "${MUCORE_ROOT}/src/mucore/chip/esp32c3/memory.ld.S"
+                        "${_mubl_board_dir}/board.h"
+                COMMENT "Generating memory.ld from ${FW_BOARD}/mubl/board.h"
+                VERBATIM
+            )
+            add_custom_target(${FW_TARGET}_memory_ld DEPENDS "${_memory_ld}")
+            set(_need_memory_ld_dep TRUE)
+            set(MUCORE_MEMORY_INCLUDE "INCLUDE \"${_memory_ld}\"")
+        endif()
     endif()
 
     include("${MUCORE_ROOT}/src/mucore/chip/${FW_CHIP}/chip.cmake")
@@ -322,12 +345,16 @@ function(mucore_add_firmware)
     )
 
     if(FW_BOOTLOADER STREQUAL "esp")
+        set(_esp_min_stack_args "")
+        if(FW_MIN_STACK OR NOT _need_memory_ld_dep)
+            set(_esp_min_stack_args --min-stack "${MUCORE_MIN_STACK}")
+        endif()
         add_custom_command(TARGET ${FW_TARGET} POST_BUILD
             COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:${FW_TARGET}> "${_app_bin}"
             COMMAND ${Python3_EXECUTABLE} "${MUCORE_ROOT}/tools/check_firmware.py"
                     --arch "${MUCORE_ARCH}" --nm "${CMAKE_NM}" --elf $<TARGET_FILE:${FW_TARGET}>
                     --esp-direct-bin "${_app_bin}"
-                    --memory-ld "${_mem_check_ld}" --min-stack "${MUCORE_MIN_STACK}"
+                    --memory-ld "${_mem_check_ld}" ${_esp_min_stack_args}
             COMMAND ${CMAKE_SIZE} $<TARGET_FILE:${FW_TARGET}>
             BYPRODUCTS "${_app_bin}"
             COMMENT "${FW_OUTPUT_NAME}.bin (ESP32-C3 Direct Boot image for flash offset 0x0)"

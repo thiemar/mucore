@@ -99,11 +99,15 @@ bool busy(unsigned g) {
 }
 
 uint32_t cycles() {
-  mmio::write(SYSTIMER_UNIT0_OP_REG, SYSTIMER_TIMER_UNIT0_UPDATE);
-  while ((mmio::read(SYSTIMER_UNIT0_OP_REG) &
-          SYSTIMER_TIMER_UNIT0_VALUE_VALID) == 0U) {
-  }
-  return mmio::read(SYSTIMER_UNIT0_VALUE_LO_REG);
+  uint32_t lo = 0U;
+  irq::with_ceiling(0U, [&]() {
+    mmio::write(SYSTIMER_UNIT0_OP_REG, SYSTIMER_TIMER_UNIT0_UPDATE);
+    while ((mmio::read(SYSTIMER_UNIT0_OP_REG) &
+            SYSTIMER_TIMER_UNIT0_VALUE_VALID) == 0U) {
+    }
+    lo = mmio::read(SYSTIMER_UNIT0_VALUE_LO_REG);
+  });
+  return lo;
 }
 
 uint32_t cycles_per_us() { return 16U; }

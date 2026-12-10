@@ -43,6 +43,7 @@ struct StaStats {
   uint32_t replay_drop = 0;
   uint32_t disconnects = 0;
   uint32_t gtk_rotations = 0;
+  uint32_t ptk_rekeys = 0;
 };
 
 class WifiSta {
@@ -116,7 +117,7 @@ class WifiSta {
                          uint64_t now_us);
   void handle_eapol(const uint8_t* eapol, size_t eapol_len, uint64_t now_us);
   bool send_eapol_frame(const uint8_t* eapol, size_t eapol_len, bool encrypt);
-  void generate_snonce(uint64_t now_us);
+  void generate_snonce(uint64_t now_us, uint8_t out[32]);
 
   hal::WifiMac& mac_;
   crypto::Aes128BlockFn aes_fn_;
@@ -143,13 +144,18 @@ class WifiSta {
   uint16_t tx_seq_ = 0U;
 
   // WPA2 4-way & group handshake state.
-  uint8_t anonce_[32]{};
-  uint8_t snonce_[32]{};
+  // Active keys stay untouched during a connected-state pairwise rekey until
+  // the replacement M3 is verified and M4 is transmitted.
   uint8_t kck_[16]{};
   uint8_t kek_[16]{};
   uint8_t tk_[16]{};
-  bool ptk_derived_ = false;
   bool ptk_installed_ = false;
+  uint8_t pending_anonce_[32]{};
+  uint8_t pending_snonce_[32]{};
+  uint8_t pending_kck_[16]{};
+  uint8_t pending_kek_[16]{};
+  uint8_t pending_tk_[16]{};
+  bool pending_ptk_valid_ = false;
   uint8_t gtk_[4][16]{};
   bool gtk_valid_[4]{};
   uint64_t tx_pn_ = 1ULL;

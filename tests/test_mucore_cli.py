@@ -108,6 +108,21 @@ class MucoreCliTest(unittest.TestCase):
             self.assertEqual(res["chip"], "esp32c3")
             self.assertEqual(res["mcu_define"], "ESP32C3")
 
+            # Single source of truth for board metadata & memory map.
+            board_h = proj / "boards" / "xiao-c3" / "mubl" / "board.h"
+            self.assertTrue(board_h.exists())
+            board_h_txt = board_h.read_text(encoding="utf-8")
+            self.assertIn("#define MUBL_BOARD_ID 3204", board_h_txt)
+            self.assertIn("#define MUCORE_CONFIG_FLASH_ORIGIN 0x3F0000", board_h_txt)
+
+            board_cpp_txt = (proj / "boards" / "xiao-c3" / "board.cpp").read_text(encoding="utf-8")
+            self.assertIn("MUCORE_CONFIG_FLASH_ORIGIN", board_cpp_txt)
+            self.assertNotIn("0x3F0000", board_cpp_txt)
+
+            cmake_txt = (proj / "CMakeLists.txt").read_text(encoding="utf-8")
+            self.assertNotIn("BOARD_ID ", cmake_txt)
+            self.assertNotIn("BOARD_NAME ", cmake_txt)
+
             # Host tests always run.
             subprocess.run(["cmake", "--preset", "host"], cwd=str(proj), check=True)
             subprocess.run(["cmake", "--build", "--preset", "host"], cwd=str(proj), check=True)
@@ -120,6 +135,18 @@ class MucoreCliTest(unittest.TestCase):
                 esp_build = proj / "build" / "xiao-c3"
                 self.assertTrue((esp_build / "xiao_node.elf").exists())
                 self.assertTrue((esp_build / "xiao_node.bin").exists())
+                mem_ld = (esp_build / "memory.ld").read_text(encoding="utf-8")
+                self.assertIn("0x3F0000", mem_ld)
+
+                # Changing memory layout in boards/xiao-c3/mubl/board.h must propagate to memory.ld.
+                board_h.write_text(
+                    board_h_txt.replace("0x3F0000", "0x3E0000").replace("(8 * 1024)", "(12 * 1024)"),
+                    encoding="utf-8",
+                )
+                subprocess.run(["cmake", "--build", "--preset", "xiao-c3"], cwd=str(proj), check=True)
+                mem_ld_updated = (esp_build / "memory.ld").read_text(encoding="utf-8")
+                self.assertIn("0x3E0000", mem_ld_updated)
+                self.assertIn("(12 * 1024)", mem_ld_updated)
 
 
 if __name__ == "__main__":

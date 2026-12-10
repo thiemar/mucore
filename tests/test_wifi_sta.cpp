@@ -197,6 +197,35 @@ class SimAp {
     }
   }
 
+  // Initiate WPA2 Pairwise PTK rekey while already connected (encrypted under
+  // the currently active PTK until M4 completes).
+  void start_ptk_rekey(MockWifiMac& mac, const uint8_t sta_mac[6]) {
+    assert(ptk_ready_);
+    for (uint8_t i = 0; i < 32U; i++) {
+      pending_anonce_[i] = static_cast<uint8_t>(anonce_[i] ^ 0x5AU);
+    }
+    rekey_in_progress_ = true;
+    uint8_t m1[160]{};
+    const uint16_t ki = static_cast<uint16_t>(kKeyInfoVersionAes |
+                                              kKeyInfoPairwise | kKeyInfoAck);
+    const size_t m1_len =
+        build_eapol_key(m1, sizeof(m1), ki, 16U, ++replay_, pending_anonce_,
+                        nullptr, 0U, nullptr);
+    send_eapol(mac, sta_mac, m1, m1_len, true);
+  }
+
+  // Send a stale-replay M1 while connected (must be ignored by STA).
+  void send_stale_m1(MockWifiMac& mac, const uint8_t sta_mac[6]) {
+    uint8_t stale_anonce[32]{};
+    std::memset(stale_anonce, 0xEE, sizeof(stale_anonce));
+    uint8_t m1[160]{};
+    const uint16_t ki = static_cast<uint16_t>(kKeyInfoVersionAes |
+                                              kKeyInfoPairwise | kKeyInfoAck);
+    const size_t m1_len = build_eapol_key(m1, sizeof(m1), ki, 16U, replay_,
+                                          stale_anonce, nullptr, 0U, nullptr);
+    send_eapol(mac, sta_mac, m1, m1_len, true);
+  }
+
   // Initiate WPA2 Group Key Handshake (rotate GTK to a new key & key_id).
   void rotate_gtk(MockWifiMac& mac, const uint8_t sta_mac[6], uint8_t new_id,
                   const uint8_t new_gtk[16]) {
@@ -344,11 +373,15 @@ class SimAp {
     const bool secure = (kf.key_info & kKeyInfoSecure) != 0U;
 
     if (pairwise && !secure) {
-      // M2 from STA: derive PTK, verify MIC, send M3 with wrapped RSN + GTK.
-      crypto::derive_ptk_384(pmk_, bssid_, sta_mac, anonce_, kf.key_nonce,
-                             ptk_);
-      assert(verify_eapol_mic(ptk_, eapol, elen));
-      ptk_ready_ = true;
+      // M2 from STA: derive PTK (pending if rekeying), verify MIC, send M3.
+      const uint8_t* anonce = rekey_in_progress_ ? pending_anonce_ : anonce_;
+      uint8_t* target_ptk = rekey_in_progress_ ? pending_ptk_ : ptk_;
+      crypto::derive_ptk_384(pmk_, bssid_, sta_mac, anonce, kf.key_nonce,
+                             target_ptk);
+      assert(verify_eapol_mic(target_ptk, eapol, elen));
+      if (!rekey_in_progress_) {
+        ptk_ready_ = true;
+      }
 
       // Key Data = RSN IE (22 B) + GTK KDE (24 B) + 0xDD pad (2 B) = 48 B.
       uint8_t kd[48]{};
@@ -369,19 +402,27 @@ class SimAp {
 
       uint8_t wrapped[64]{};
       size_t wlen = 0U;
-      assert(crypto::aes_key_wrap(ptk_ + 16U, kd, pos, wrapped, sizeof(wrapped),
-                                  wlen));
+      assert(crypto::aes_key_wrap(target_ptk + 16U, kd, pos, wrapped,
+                                  sizeof(wrapped), wlen));
 
       uint8_t m3[256]{};
       const uint16_t ki = static_cast<uint16_t>(
           kKeyInfoVersionAes | kKeyInfoPairwise | kKeyInfoInstall |
           kKeyInfoAck | kKeyInfoMic | kKeyInfoSecure | kKeyInfoEncrypted);
       const size_t m3_len =
-          build_eapol_key(m3, sizeof(m3), ki, 16U, ++replay_, anonce_, wrapped,
-                          static_cast<uint16_t>(wlen), ptk_);
-      send_eapol(mac, sta_mac, m3, m3_len, false);
+          build_eapol_key(m3, sizeof(m3), ki, 16U, ++replay_, anonce, wrapped,
+                          static_cast<uint16_t>(wlen), target_ptk);
+      send_eapol(mac, sta_mac, m3, m3_len, rekey_in_progress_);
     } else if (pairwise && secure) {
-      assert(verify_eapol_mic(ptk_, eapol, elen));
+      if (rekey_in_progress_) {
+        assert(verify_eapol_mic(pending_ptk_, eapol, elen));
+        std::memcpy(ptk_, pending_ptk_, sizeof(ptk_));
+        std::memcpy(anonce_, pending_anonce_, sizeof(anonce_));
+        tx_pn_ptk_ = 1ULL;
+        rekey_in_progress_ = false;
+      } else {
+        assert(verify_eapol_mic(ptk_, eapol, elen));
+      }
       m4_count_++;
     } else if (!pairwise && secure) {
       assert(verify_eapol_mic(ptk_, eapol, elen));
@@ -396,6 +437,9 @@ class SimAp {
   uint8_t pmk_[32]{};
   uint8_t anonce_[32]{};
   uint8_t ptk_[48]{};
+  uint8_t pending_anonce_[32]{};
+  uint8_t pending_ptk_[48]{};
+  bool rekey_in_progress_ = false;
   uint8_t gtk_[16]{};
   uint8_t gtk_id_ = 1U;
   bool ptk_ready_ = false;
@@ -515,6 +559,72 @@ void test_wpa2_full_lifecycle() {
   sta.poll(now);
   assert(sta.recv_eth(eth_out, sizeof(eth_out)) == sizeof(bcast_eth));
 
+  // 6b. Invalid passphrase passed to connect() while connected must fail
+  // without resetting the active connection or installed keys.
+  {
+    StaConfig bad_short = cfg;
+    bad_short.passphrase = "short";  // < 8 bytes
+    assert(!sta.connect(bad_short, now));
+    assert(sta.is_connected());
+
+    StaConfig bad_long = cfg;
+    bad_long.passphrase =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    assert(!sta.connect(bad_long, now));
+    assert(sta.is_connected());
+
+    const uint32_t prev_tx = ap.rx_eth_count();
+    assert(sta.send_eth(eth_tx, sizeof(eth_tx)));
+    ap.step(mac);
+    assert(ap.rx_eth_count() == prev_tx + 1U);
+    ap.send_eth_to_sta(mac, eth_rx_in, sizeof(eth_rx_in));
+    sta.poll(now);
+    assert(sta.recv_eth(eth_out, sizeof(eth_out)) == sizeof(eth_rx_in));
+  }
+
+  // 6c. Connected-state pairwise PTK rekey (M1 -> M2 -> M3 -> M4):
+  // active PTK must remain usable between M1 and M3, then swap atomically at
+  // M4 without disconnecting.
+  {
+    // Stale replay M1 while connected must be ignored.
+    ap.send_stale_m1(mac, sta_mac);
+    sta.poll(now);
+    ap.step(mac);
+    assert(sta.stats().ptk_rekeys == 0U);
+    assert(ap.m4_count() == 1U);
+
+    // Start genuine pairwise rekey: AP sends encrypted M1, STA replies M2.
+    ap.start_ptk_rekey(mac, sta_mac);
+    sta.poll(now);
+    assert(sta.is_connected());
+
+    // Data frames exchanged mid-rekey (before M3/M4) still use the active PTK.
+    const uint32_t prev_tx = ap.rx_eth_count();
+    assert(sta.send_eth(eth_tx, sizeof(eth_tx)));
+    ap.send_eth_to_sta(mac, eth_rx_in, sizeof(eth_rx_in));
+    // AP processes STA's M2 (sends M3) and STA's mid-rekey data frame.
+    ap.step(mac);
+    assert(ap.rx_eth_count() == prev_tx + 1U);
+    // STA processes AP's mid-rekey data frame and M3 (sends M4, installs new
+    // PTK).
+    sta.poll(now);
+    assert(sta.recv_eth(eth_out, sizeof(eth_out)) == sizeof(eth_rx_in));
+    // AP processes STA's M4 (encrypted with old PTK) and switches to new PTK.
+    ap.step(mac);
+    assert(sta.is_connected());
+    assert(sta.stats().ptk_rekeys == 1U);
+    assert(ap.m4_count() == 2U);
+
+    // Bidirectional data frames now encrypt/decrypt cleanly under the new PTK.
+    assert(sta.send_eth(eth_tx, sizeof(eth_tx)));
+    ap.step(mac);
+    assert(ap.rx_eth_count() == prev_tx + 2U);
+    ap.send_eth_to_sta(mac, eth_rx_in, sizeof(eth_rx_in));
+    sta.poll(now);
+    assert(sta.recv_eth(eth_out, sizeof(eth_out)) == sizeof(eth_rx_in));
+    assert(std::memcmp(eth_out, eth_rx_in, sizeof(eth_rx_in)) == 0);
+  }
+
   // 7. Vendor Action (ESP-NOW) RX callback.
   const uint8_t oui[3] = {0x18, 0xFE, 0x34};
   uint8_t vbuf[64]{};
@@ -539,7 +649,7 @@ void test_wpa2_full_lifecycle() {
     sta.poll(now);
   }
   assert(sta.is_connected());
-  assert(ap.m4_count() == 2U);
+  assert(ap.m4_count() == 3U);
 
   // 9. Beacon timeout (5 s without beacons) triggers disconnect + reconnect.
   now += 5100000ULL;

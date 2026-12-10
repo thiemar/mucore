@@ -191,6 +191,13 @@ def parse_memory_ld(path: str) -> dict[str, tuple[int, int]]:
     return regions
 
 
+def parse_min_stack_ld(path: str) -> int | None:
+    text = pathlib.Path(path).read_text(encoding="utf-8")
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    m = re.search(r"^\s*_min_stack\s*=\s*([^;]+);", text, re.M)
+    return eval_ld_expr(m.group(1)) if m else None
+
+
 def load_symbols(nm: str, elf: str) -> dict[str, int]:
     out = subprocess.check_output([nm, "-n", elf], text=True)
     syms: dict[str, int] = {}
@@ -355,9 +362,15 @@ def main() -> int:
     ap.add_argument("--flash-size", type=eval_ld_expr)
     ap.add_argument("--ram-origin", type=eval_ld_expr)
     ap.add_argument("--ram-size", type=eval_ld_expr)
-    ap.add_argument("--min-stack", default="2048", type=eval_ld_expr)
+    ap.add_argument("--min-stack", default=None, type=eval_ld_expr)
     ap.add_argument("--board-id", type=int)
     args = ap.parse_args()
+
+    min_stack = args.min_stack
+    if min_stack is None and args.memory_ld:
+        min_stack = parse_min_stack_ld(args.memory_ld)
+    if min_stack is None:
+        min_stack = 2048
 
     if args.arch == "riscv32":
         if not args.memory_ld:
@@ -376,7 +389,7 @@ def main() -> int:
             irom_o, irom_o + irom_s,
             iram_o, iram_o + iram_s,
             dram_o, dram_o + dram_s,
-            args.min_stack,
+            min_stack,
         )
         if args.esp_direct_bin:
             errs += check_esp_direct_bin(args.esp_direct_bin, irom_s)
@@ -407,7 +420,7 @@ def main() -> int:
         args.nm, args.elf,
         flash_origin, flash_origin + flash_size,
         ram_origin, ram_origin + ram_size,
-        args.min_stack,
+        min_stack,
     )
     if args.bin and args.board_id is not None:
         errs += check_stamped_bin(

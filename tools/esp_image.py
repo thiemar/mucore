@@ -12,6 +12,14 @@ import sys
 DIRECT_BOOT_MAGIC = 0xAEDB041D
 ESP_IMAGE_MAGIC = 0xE9
 ESP32C3_CHIP_ID = 0x0005
+ESP_IMAGE_MAX_SEGMENTS = 16
+
+# ESP32-C3 flash cache (MMU) windows and 64 KiB page alignment.
+MMU_PAGE_SIZE = 0x10000
+ESP32C3_DROM_START = 0x3C000000
+ESP32C3_DROM_END = 0x3C800000
+ESP32C3_IROM_START = 0x42000000
+ESP32C3_IROM_END = 0x42800000
 
 FLASH_MODES = {"qio": 0, "qout": 1, "dio": 2, "dout": 3}
 FLASH_FREQS = {"40m": 0x0, "26m": 0x1, "20m": 0x2, "80m": 0xF}
@@ -21,6 +29,19 @@ FLASH_SIZES = {"1MB": 0x0, "2MB": 0x1, "4MB": 0x2, "8MB": 0x3, "16MB": 0x4}
 ELF_MAGIC = b"\x7fELF"
 PT_LOAD = 1
 SHT_NOBITS = 8
+
+
+def is_flash_mapped(load_addr: int) -> bool:
+    """Return True if load_addr resides in ESP32-C3 DROM or IROM flash cache windows."""
+    return (ESP32C3_DROM_START <= load_addr < ESP32C3_DROM_END) or (
+        ESP32C3_IROM_START <= load_addr < ESP32C3_IROM_END
+    )
+
+
+def _flash_window_end(load_addr: int) -> int:
+    if ESP32C3_DROM_START <= load_addr < ESP32C3_DROM_END:
+        return ESP32C3_DROM_END
+    return ESP32C3_IROM_END
 
 
 def verify_direct_boot_bin(bin_path: str, max_size: int = 4 * 1024 * 1024) -> list[str]:
@@ -78,14 +99,51 @@ def pack_e9_image(
     """Convert an ELF32 RISC-V executable into an Espressif ESP32-C3 0xE9 image."""
     elf_bytes = pathlib.Path(elf_path).read_bytes()
     entry, segs = _read_elf32_segments(elf_bytes)
-    if not segs or len(segs) > 16:
-        raise ValueError(f"Unsupported PT_LOAD segment count: {len(segs)}")
+    if not segs:
+        raise ValueError("ELF contains no loadable segments")
+
+    # Emit RAM segments first (no 64 KiB MMU page alignment required) so they can
+    # occupy the space before the first flash-mapped segment, then align every
+    # DROM/IROM segment with a zero-filled padding segment (load_addr=0) whenever
+    # its payload file offset would not match (load_addr % 64 KiB).
+    ram_segs = [s for s in segs if not is_flash_mapped(s[0])]
+    flash_segs = [s for s in segs if is_flash_mapped(s[0])]
+
+    packed_segs: list[tuple[int, bytes]] = []
+    cur_pos = 24  # 8-byte esp_image_header_t + 16-byte extended header
+    for load_addr, data in ram_segs:
+        packed_segs.append((load_addr, data))
+        cur_pos += 8 + len(data)
+
+    for load_addr, data in flash_segs:
+        if (load_addr & 3) != 0:
+            raise ValueError(f"Flash-mapped segment 0x{load_addr:08x} is not 4-byte aligned")
+        win_end = _flash_window_end(load_addr)
+        if load_addr + len(data) > win_end:
+            raise ValueError(
+                f"Flash-mapped segment 0x{load_addr:08x}+{len(data)} exceeds window end 0x{win_end:08x}"
+            )
+        data_pos = cur_pos + 8
+        if (data_pos % MMU_PAGE_SIZE) != (load_addr % MMU_PAGE_SIZE):
+            pad_len = (load_addr - (cur_pos + 16)) % MMU_PAGE_SIZE
+            packed_segs.append((0, b"\x00" * pad_len))
+            cur_pos += 8 + pad_len
+            data_pos = cur_pos + 8
+        assert (data_pos % MMU_PAGE_SIZE) == (load_addr % MMU_PAGE_SIZE)
+        packed_segs.append((load_addr, data))
+        cur_pos += 8 + len(data)
+
+    if len(packed_segs) > ESP_IMAGE_MAX_SEGMENTS:
+        raise ValueError(
+            f"Unsupported segment count after MMU alignment padding: {len(packed_segs)} "
+            f"(max {ESP_IMAGE_MAX_SEGMENTS})"
+        )
 
     spi_mode = FLASH_MODES[flash_mode]
     spi_speed_size = (FLASH_SIZES[flash_size] << 4) | FLASH_FREQS[flash_freq]
 
     # 8-byte esp_image_header_t + 16-byte extended header (24 bytes total).
-    hdr = struct.pack("<BBBBI", ESP_IMAGE_MAGIC, len(segs), spi_mode, spi_speed_size, entry)
+    hdr = struct.pack("<BBBBI", ESP_IMAGE_MAGIC, len(packed_segs), spi_mode, spi_speed_size, entry)
     ext = struct.pack(
         "<B3sHB8sB",
         0xEE,  # wp_pin disabled
@@ -99,7 +157,7 @@ def pack_e9_image(
     out = bytearray(hdr + ext)
 
     checksum = 0xEF
-    for load_addr, data in segs:
+    for load_addr, data in packed_segs:
         out += struct.pack("<II", load_addr, len(data))
         out += data
         for b in data:
@@ -118,7 +176,7 @@ def pack_e9_image(
 
 
 def verify_e9_image(bin_path: str) -> list[str]:
-    """Validate an Espressif ESP32-C3 0xE9 firmware image (header, segments, checksum, SHA-256)."""
+    """Validate an Espressif ESP32-C3 0xE9 firmware image (header, segments, MMU alignment, checksum, SHA-256)."""
     errs: list[str] = []
     data = pathlib.Path(bin_path).read_bytes()
     if len(data) < 32:
@@ -126,6 +184,8 @@ def verify_e9_image(bin_path: str) -> list[str]:
     magic, seg_count, _spi_mode, _spi_sf, _entry = struct.unpack_from("<BBBBI", data, 0)
     if magic != ESP_IMAGE_MAGIC:
         errs.append(f"bad ESP image magic 0x{magic:02x} (expected 0x{ESP_IMAGE_MAGIC:02x})")
+    if seg_count == 0 or seg_count > ESP_IMAGE_MAX_SEGMENTS:
+        errs.append(f"invalid segment count {seg_count} (expected 1..{ESP_IMAGE_MAX_SEGMENTS})")
     chip_id = struct.unpack_from("<H", data, 12)[0]
     if chip_id != ESP32C3_CHIP_ID:
         errs.append(f"unexpected chip_id 0x{chip_id:04x} (expected 0x{ESP32C3_CHIP_ID:04x})")
@@ -137,13 +197,27 @@ def verify_e9_image(bin_path: str) -> list[str]:
         if pos + 8 > len(data):
             errs.append(f"truncated segment header {idx}")
             return errs
-        _load_addr, seg_len = struct.unpack_from("<II", data, pos)
+        load_addr, seg_len = struct.unpack_from("<II", data, pos)
         pos += 8
         if (seg_len & 3) != 0:
             errs.append(f"segment {idx} length {seg_len} is not 4-byte aligned")
         if pos + seg_len > len(data):
             errs.append(f"truncated segment {idx} data")
             return errs
+        if is_flash_mapped(load_addr):
+            if (load_addr & 3) != 0:
+                errs.append(f"flash-mapped segment {idx} (0x{load_addr:08x}) is not 4-byte aligned")
+            elif (pos % MMU_PAGE_SIZE) != (load_addr % MMU_PAGE_SIZE):
+                errs.append(
+                    f"flash-mapped segment {idx} (0x{load_addr:08x}) payload at file offset 0x{pos:x} "
+                    f"is not MMU-aligned (offset mod 0x10000 = 0x{pos % MMU_PAGE_SIZE:x}, "
+                    f"expected 0x{load_addr % MMU_PAGE_SIZE:x})"
+                )
+            win_end = _flash_window_end(load_addr)
+            if load_addr + seg_len > win_end:
+                errs.append(
+                    f"flash-mapped segment {idx} (0x{load_addr:08x}+{seg_len}) exceeds window end 0x{win_end:08x}"
+                )
         for b in data[pos : pos + seg_len]:
             checksum ^= b
         pos += seg_len
