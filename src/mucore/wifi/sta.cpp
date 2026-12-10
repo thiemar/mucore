@@ -54,6 +54,7 @@ void WifiSta::shutdown() {
 
 void WifiSta::reset_connection_state() {
   std::memset(bssid_, 0, sizeof(bssid_));
+  std::memset(active_anonce_, 0, sizeof(active_anonce_));
   std::memset(kck_, 0, sizeof(kck_));
   std::memset(kek_, 0, sizeof(kek_));
   std::memset(tk_, 0, sizeof(tk_));
@@ -278,7 +279,7 @@ bool WifiSta::send_eapol_frame(const uint8_t* eapol, size_t eapol_len,
 }
 
 void WifiSta::handle_eapol(const uint8_t* eapol, size_t eapol_len,
-                           uint64_t now_us) {
+                           bool was_encrypted, uint64_t now_us) {
   EapolKeyFrame kf{};
   if (!parse_eapol_key(eapol, eapol_len, kf)) return;
   if (kf.descriptor_type != 0x02U) return;  // RSN only
@@ -335,60 +336,106 @@ void WifiSta::handle_eapol(const uint8_t* eapol, size_t eapol_len,
   }
 
   // Message 3 of 4-way handshake: Pairwise=1, Ack=1, Mic=1, Secure=1, Enc=1.
-  if (pairwise && ack && mic && secure && enc_kd && pending_ptk_valid_ &&
+  if (pairwise && ack && mic && secure && enc_kd &&
       (state_ == StaState::handshake_4way || state_ == StaState::connected)) {
-    if (!verify_eapol_mic(pending_kck_, eapol, eapol_len)) return;
-    if (!crypto::ct_equal(kf.key_nonce, pending_anonce_, 32U)) return;
+    // Path A: Pending initial handshake or pairwise rekey.
+    if (pending_ptk_valid_ &&
+        verify_eapol_mic(pending_kck_, eapol, eapol_len) &&
+        crypto::ct_equal(kf.key_nonce, pending_anonce_, 32U)) {
+      uint8_t unwrapped[256];
+      size_t unwrapped_len = 0U;
+      if (!crypto::aes_key_unwrap(pending_kek_, kf.key_data, kf.key_data_len,
+                                  unwrapped, sizeof(unwrapped),
+                                  unwrapped_len)) {
+        return;
+      }
 
-    uint8_t unwrapped[256];
-    size_t unwrapped_len = 0U;
-    if (!crypto::aes_key_unwrap(pending_kek_, kf.key_data, kf.key_data_len,
-                                unwrapped, sizeof(unwrapped), unwrapped_len)) {
+      GtkInfo gtk{};
+      if (extract_gtk_kde(unwrapped, unwrapped_len, gtk)) {
+        if (!gtk_valid_[gtk.key_id] ||
+            !crypto::ct_equal(gtk_[gtk.key_id], gtk.key, 16U)) {
+          std::memcpy(gtk_[gtk.key_id], gtk.key, 16U);
+          gtk_valid_[gtk.key_id] = true;
+          rx_pn_gtk_[gtk.key_id] = 0ULL;
+        }
+      }
+
+      last_eapol_replay_ = kf.replay_counter;
+      have_eapol_replay_ = true;
+
+      uint8_t m4[160];
+      const uint16_t m4_info = static_cast<uint16_t>(
+          kKeyInfoVersionAes | kKeyInfoPairwise | kKeyInfoMic | kKeyInfoSecure);
+      const size_t m4_len =
+          build_eapol_key(m4, sizeof(m4), m4_info, 0U, kf.replay_counter,
+                          nullptr, nullptr, 0U, pending_kck_);
+      if (m4_len > 0U) {
+        // M4 is sent unencrypted before installing PTK on the initial
+        // handshake, or encrypted under the active old PTK during a rekey.
+        (void)send_eapol_frame(m4, m4_len, ptk_installed_);
+      }
+
+      if (install) {
+        const bool was_rekey =
+            (state_ == StaState::connected && ptk_installed_);
+        std::memcpy(active_anonce_, pending_anonce_, 32U);
+        std::memcpy(kck_, pending_kck_, 16U);
+        std::memcpy(kek_, pending_kek_, 16U);
+        std::memcpy(tk_, pending_tk_, 16U);
+        std::memset(pending_anonce_, 0, sizeof(pending_anonce_));
+        std::memset(pending_snonce_, 0, sizeof(pending_snonce_));
+        std::memset(pending_kck_, 0, sizeof(pending_kck_));
+        std::memset(pending_kek_, 0, sizeof(pending_kek_));
+        std::memset(pending_tk_, 0, sizeof(pending_tk_));
+        pending_ptk_valid_ = false;
+        ptk_installed_ = true;
+        tx_pn_ = 1ULL;
+        rx_pn_ptk_ = 0ULL;
+        if (was_rekey) {
+          stats_.ptk_rekeys++;
+        } else {
+          state_ = StaState::connected;
+          state_enter_us_ = now_us;
+          last_beacon_us_ = now_us;
+        }
+      }
       return;
     }
 
-    GtkInfo gtk{};
-    if (extract_gtk_kde(unwrapped, unwrapped_len, gtk)) {
-      std::memcpy(gtk_[gtk.key_id], gtk.key, 16U);
-      gtk_valid_[gtk.key_id] = true;
-      rx_pn_gtk_[gtk.key_id] = 0ULL;
-    }
+    // Path B: Authenticated M3 retransmission after PTK installation (e.g.
+    // prior M4 was lost). Re-acknowledge with M4 matching the AP's protection
+    // mode without reinstalling keys or resetting packet numbers (KRACK-safe).
+    if (ptk_installed_ && state_ == StaState::connected &&
+        verify_eapol_mic(kck_, eapol, eapol_len) &&
+        crypto::ct_equal(kf.key_nonce, active_anonce_, 32U)) {
+      uint8_t unwrapped[256];
+      size_t unwrapped_len = 0U;
+      if (!crypto::aes_key_unwrap(kek_, kf.key_data, kf.key_data_len, unwrapped,
+                                  sizeof(unwrapped), unwrapped_len)) {
+        return;
+      }
 
-    last_eapol_replay_ = kf.replay_counter;
-    have_eapol_replay_ = true;
+      GtkInfo gtk{};
+      if (extract_gtk_kde(unwrapped, unwrapped_len, gtk)) {
+        if (!gtk_valid_[gtk.key_id] ||
+            !crypto::ct_equal(gtk_[gtk.key_id], gtk.key, 16U)) {
+          std::memcpy(gtk_[gtk.key_id], gtk.key, 16U);
+          gtk_valid_[gtk.key_id] = true;
+          rx_pn_gtk_[gtk.key_id] = 0ULL;
+        }
+      }
 
-    uint8_t m4[160];
-    const uint16_t m4_info = static_cast<uint16_t>(
-        kKeyInfoVersionAes | kKeyInfoPairwise | kKeyInfoMic | kKeyInfoSecure);
-    const size_t m4_len =
-        build_eapol_key(m4, sizeof(m4), m4_info, 0U, kf.replay_counter, nullptr,
-                        nullptr, 0U, pending_kck_);
-    if (m4_len > 0U) {
-      // M4 is sent unencrypted before installing PTK on the initial handshake,
-      // or encrypted under the active old PTK during a pairwise rekey.
-      (void)send_eapol_frame(m4, m4_len, ptk_installed_);
-    }
+      last_eapol_replay_ = kf.replay_counter;
+      have_eapol_replay_ = true;
 
-    if (install) {
-      const bool was_rekey = (state_ == StaState::connected && ptk_installed_);
-      std::memcpy(kck_, pending_kck_, 16U);
-      std::memcpy(kek_, pending_kek_, 16U);
-      std::memcpy(tk_, pending_tk_, 16U);
-      std::memset(pending_anonce_, 0, sizeof(pending_anonce_));
-      std::memset(pending_snonce_, 0, sizeof(pending_snonce_));
-      std::memset(pending_kck_, 0, sizeof(pending_kck_));
-      std::memset(pending_kek_, 0, sizeof(pending_kek_));
-      std::memset(pending_tk_, 0, sizeof(pending_tk_));
-      pending_ptk_valid_ = false;
-      ptk_installed_ = true;
-      tx_pn_ = 1ULL;
-      rx_pn_ptk_ = 0ULL;
-      if (was_rekey) {
-        stats_.ptk_rekeys++;
-      } else {
-        state_ = StaState::connected;
-        state_enter_us_ = now_us;
-        last_beacon_us_ = now_us;
+      uint8_t m4[160];
+      const uint16_t m4_info = static_cast<uint16_t>(
+          kKeyInfoVersionAes | kKeyInfoPairwise | kKeyInfoMic | kKeyInfoSecure);
+      const size_t m4_len =
+          build_eapol_key(m4, sizeof(m4), m4_info, 0U, kf.replay_counter,
+                          nullptr, nullptr, 0U, kck_);
+      if (m4_len > 0U) {
+        (void)send_eapol_frame(m4, m4_len, was_encrypted);
       }
     }
     return;
@@ -590,7 +637,7 @@ void WifiSta::handle_data_frame(const MacHeader& hdr, const uint8_t* mpdu,
   }
 
   if (ethertype == kEtherTypeEapol) {
-    if (!mcast) handle_eapol(payload, payload_len, now_us);
+    if (!mcast) handle_eapol(payload, payload_len, hdr.protected_frame, now_us);
     return;
   }
 

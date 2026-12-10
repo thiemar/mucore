@@ -115,7 +115,8 @@ class WifiSta {
                          const hal::WifiRxMeta& meta, uint64_t now_us);
   void handle_data_frame(const MacHeader& hdr, const uint8_t* mpdu, size_t len,
                          uint64_t now_us);
-  void handle_eapol(const uint8_t* eapol, size_t eapol_len, uint64_t now_us);
+  void handle_eapol(const uint8_t* eapol, size_t eapol_len, bool was_encrypted,
+                    uint64_t now_us);
   bool send_eapol_frame(const uint8_t* eapol, size_t eapol_len, bool encrypt);
   void generate_snonce(uint64_t now_us, uint8_t out[32]);
 
@@ -146,6 +147,7 @@ class WifiSta {
   // WPA2 4-way & group handshake state.
   // Active keys stay untouched during a connected-state pairwise rekey until
   // the replacement M3 is verified and M4 is transmitted.
+  uint8_t active_anonce_[32]{};
   uint8_t kck_[16]{};
   uint8_t kek_[16]{};
   uint8_t tk_[16]{};

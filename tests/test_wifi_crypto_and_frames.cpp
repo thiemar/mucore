@@ -239,6 +239,46 @@ void test_ethernet_llc_and_vendor_action() {
   assert(out_body_len == 5U && std::memcmp(out_body, body, 5U) == 0);
 }
 
+void test_beacon_rsn_group_cipher_validation() {
+  static constexpr uint8_t kBcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  static constexpr uint8_t kBssid[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+  auto build_beacon = [&](uint8_t group_cipher, uint8_t* buf, size_t cap) {
+    std::memset(buf, 0, cap);
+    buf[0] = static_cast<uint8_t>(kMgmtBeacon << 4);
+    std::memcpy(buf + 4U, kBcast, 6U);
+    std::memcpy(buf + 10U, kBssid, 6U);
+    std::memcpy(buf + 16U, kBssid, 6U);
+    buf[32] = 0x64U;
+    buf[34] = 0x11U;
+    size_t pos = 36U;
+    buf[pos++] = 0U;  // SSID
+    buf[pos++] = 4U;
+    std::memcpy(buf + pos, "Test", 4U);
+    pos += 4U;
+    buf[pos++] = 3U;  // DS Param
+    buf[pos++] = 1U;
+    buf[pos++] = 6U;
+    pos += build_wpa2_rsn_ie(buf + pos, cap - pos, group_cipher);
+    return pos;
+  };
+
+  uint8_t buf[128]{};
+  BeaconInfo info{};
+
+  // CCMP-128 group cipher (4) with CCMP pairwise + PSK is supported.
+  const size_t ccmp_len = build_beacon(4U, buf, sizeof(buf));
+  assert(parse_beacon_or_probe_resp(buf, ccmp_len, -45, info));
+  assert(info.rsn_group_cipher == 4U);
+  assert(info.has_wpa2_ccmp_psk);
+
+  // TKIP group cipher (2) with CCMP pairwise + PSK must NOT be marked
+  // supported because the STA receive path only decrypts CCMP-128.
+  const size_t tkip_len = build_beacon(2U, buf, sizeof(buf));
+  assert(parse_beacon_or_probe_resp(buf, tkip_len, -45, info));
+  assert(info.rsn_group_cipher == 2U);
+  assert(!info.has_wpa2_ccmp_psk);
+}
+
 }  // namespace
 
 int main() {
@@ -247,6 +287,7 @@ int main() {
   test_prf384_and_aes_kw();
   test_ccmp_encrypt_decrypt_and_aad();
   test_ethernet_llc_and_vendor_action();
+  test_beacon_rsn_group_cipher_validation();
   std::printf("test_wifi_crypto_and_frames: OK\n");
   return 0;
 }

@@ -173,7 +173,9 @@ bool parse_beacon_or_probe_resp(const uint8_t* mpdu, size_t len,
               }
               rpos += 4U;
             }
-            if (has_ccmp && has_psk) {
+            // Only CCMP-128 (suite type 4) is supported for both pairwise and
+            // group encryption in our receive path.
+            if (out.rsn_group_cipher == 4U && has_ccmp && has_psk) {
               out.has_wpa2_ccmp_psk = true;
             }
           }
@@ -476,9 +478,9 @@ bool extract_gtk_kde(const uint8_t* key_data, size_t key_data_len,
     if (tag == 0xDDU && len == 0U) break;  // RFC 3394 padding sentinel
     pos += 2U;
     if (pos + len > key_data_len) break;
-    // IEEE 802.11i GTK KDE: tag=0xDD, OUI=00:0F:AC, type=0x01, flags(1),
-    // rsv(1), GTK(16 for CCMP-128) -> len >= 22.
-    if (tag == 0xDDU && len >= 22U &&
+    // IEEE 802.11i GTK KDE for CCMP-128: tag=0xDD, OUI=00:0F:AC, type=0x01,
+    // flags(1), rsv(1), GTK(16) -> exact len == 22.
+    if (tag == 0xDDU && len == 22U &&
         std::memcmp(key_data + pos, kOuiRsn, 3U) == 0 &&
         key_data[pos + 3U] == 0x01U) {
       out.key_id = static_cast<uint8_t>(key_data[pos + 4U] & 0x03U);

@@ -214,6 +214,40 @@ class SimAp {
     send_eapol(mac, sta_mac, m1, m1_len, true);
   }
 
+  // Retransmit M3 for the currently installed PTK (e.g. simulating a lost M4).
+  void retransmit_m3(MockWifiMac& mac, const uint8_t sta_mac[6],
+                     bool encrypted) {
+    assert(ptk_ready_);
+    uint8_t kd[48]{};
+    size_t pos = build_wpa2_rsn_ie(kd, sizeof(kd), 4U);
+    kd[pos++] = 0xDDU;
+    kd[pos++] = 22U;
+    kd[pos++] = 0x00U;
+    kd[pos++] = 0x0FU;
+    kd[pos++] = 0xACU;
+    kd[pos++] = 0x01U;
+    kd[pos++] = gtk_id_;
+    kd[pos++] = 0x00U;
+    std::memcpy(kd + pos, gtk_, 16U);
+    pos += 16U;
+    kd[pos++] = 0xDDU;
+    kd[pos++] = 0x00U;
+    assert(pos == 48U);
+
+    uint8_t wrapped[64]{};
+    size_t wlen = 0U;
+    assert(crypto::aes_key_wrap(ptk_ + 16U, kd, pos, wrapped, sizeof(wrapped),
+                                wlen));
+    uint8_t m3[256]{};
+    const uint16_t ki = static_cast<uint16_t>(
+        kKeyInfoVersionAes | kKeyInfoPairwise | kKeyInfoInstall | kKeyInfoAck |
+        kKeyInfoMic | kKeyInfoSecure | kKeyInfoEncrypted);
+    const size_t m3_len =
+        build_eapol_key(m3, sizeof(m3), ki, 16U, ++replay_, anonce_, wrapped,
+                        static_cast<uint16_t>(wlen), ptk_);
+    send_eapol(mac, sta_mac, m3, m3_len, encrypted);
+  }
+
   // Send a stale-replay M1 while connected (must be ignored by STA).
   void send_stale_m1(MockWifiMac& mac, const uint8_t sta_mac[6]) {
     uint8_t stale_anonce[32]{};
@@ -623,6 +657,32 @@ void test_wpa2_full_lifecycle() {
     sta.poll(now);
     assert(sta.recv_eth(eth_out, sizeof(eth_out)) == sizeof(eth_rx_in));
     assert(std::memcmp(eth_out, eth_rx_in, sizeof(eth_rx_in)) == 0);
+
+    // 6d. Retransmitted M3 after PTK installation (e.g. lost M4) must produce
+    // a new M4 without reinstalling keys or resetting RX/TX packet numbers.
+    const uint32_t m4_before = ap.m4_count();
+    const uint32_t rekeys_before = sta.stats().ptk_rekeys;
+    const uint32_t replay_drops_before = sta.stats().replay_drop;
+    ap.retransmit_m3(mac, sta_mac, false);
+    sta.poll(now);
+    ap.step(mac);
+    assert(ap.m4_count() == m4_before + 1U);
+    assert(sta.stats().ptk_rekeys == rekeys_before);
+
+    ap.retransmit_m3(mac, sta_mac, true);
+    sta.poll(now);
+    ap.step(mac);
+    assert(ap.m4_count() == m4_before + 2U);
+    assert(sta.stats().ptk_rekeys == rekeys_before);
+    // Replay of PN=1 must STILL be dropped (rx_pn_ptk_ was NOT reset!).
+    ap.send_eth_to_sta(mac, eth_rx_in, sizeof(eth_rx_in), false, 1ULL);
+    sta.poll(now);
+    assert(sta.recv_eth(eth_out, sizeof(eth_out)) == 0U);
+    assert(sta.stats().replay_drop == replay_drops_before + 1U);
+    // Normal traffic continues seamlessly.
+    assert(sta.send_eth(eth_tx, sizeof(eth_tx)));
+    ap.step(mac);
+    assert(ap.rx_eth_count() == prev_tx + 3U);
   }
 
   // 7. Vendor Action (ESP-NOW) RX callback.
@@ -649,7 +709,7 @@ void test_wpa2_full_lifecycle() {
     sta.poll(now);
   }
   assert(sta.is_connected());
-  assert(ap.m4_count() == 3U);
+  assert(ap.m4_count() == 5U);
 
   // 9. Beacon timeout (5 s without beacons) triggers disconnect + reconnect.
   now += 5100000ULL;
