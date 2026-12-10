@@ -61,8 +61,8 @@ def verify_direct_boot_bin(bin_path: str, max_size: int = 4 * 1024 * 1024) -> li
     return errs
 
 
-def _read_elf32_segments(elf_bytes: bytes) -> tuple[int, list[tuple[int, bytes]]]:
-    """Parse an ELF32 little-endian executable and return (entry_addr, [(vaddr, data), ...])."""
+def _read_elf32_segments(elf_bytes: bytes) -> tuple[int, list[tuple[int, int, bytes]]]:
+    """Parse an ELF32 little-endian executable and return (entry_addr, [(vaddr, paddr, data), ...])."""
     if len(elf_bytes) < 52 or elf_bytes[:4] != ELF_MAGIC:
         raise ValueError("Not an ELF file")
     if elf_bytes[4] != 1 or elf_bytes[5] != 1:
@@ -70,10 +70,10 @@ def _read_elf32_segments(elf_bytes: bytes) -> tuple[int, list[tuple[int, bytes]]
     (e_entry, e_phoff, _e_shoff, _e_flags, _e_ehsize, e_phentsize, e_phnum) = struct.unpack_from(
         "<IIIIHHH", elf_bytes, 24
     )
-    segs: list[tuple[int, bytes]] = []
+    segs: list[tuple[int, int, bytes]] = []
     for i in range(e_phnum):
         off = e_phoff + i * e_phentsize
-        p_type, p_offset, p_vaddr, _p_paddr, p_filesz, _p_memsz, _p_flags, _p_align = (
+        p_type, p_offset, p_vaddr, p_paddr, p_filesz, _p_memsz, _p_flags, _p_align = (
             struct.unpack_from("<IIIIIIII", elf_bytes, off)
         )
         if p_type != PT_LOAD or p_filesz == 0:
@@ -83,7 +83,7 @@ def _read_elf32_segments(elf_bytes: bytes) -> tuple[int, list[tuple[int, bytes]]
         pad = (-len(payload)) & 3
         if pad:
             payload += b"\x00" * pad
-        segs.append((p_vaddr, payload))
+        segs.append((p_vaddr, p_paddr, payload))
     segs.sort(key=lambda s: s[0])
     return e_entry, segs
 
@@ -96,18 +96,37 @@ def pack_e9_image(
     flash_size: str = "4MB",
     append_sha256: bool = True,
 ) -> int:
-    """Convert an ELF32 RISC-V executable into an Espressif ESP32-C3 0xE9 image."""
+    """Convert an ELF32 RISC-V executable into an Espressif ESP32-C3 0xE9 image.
+
+    Rejects ESP32-C3 Direct Boot ELFs (0xaedb041d header at 0x42000000) and any
+    RAM segment with a relocated flash LMA (p_paddr != p_vaddr), since the 0xE9
+    loader populates RAM segments directly and does not preserve flat-image
+    DROM copy sources expected by Direct Boot startup code.
+    """
     elf_bytes = pathlib.Path(elf_path).read_bytes()
     entry, segs = _read_elf32_segments(elf_bytes)
     if not segs:
         raise ValueError("ELF contains no loadable segments")
 
-    # Emit RAM segments first (no 64 KiB MMU page alignment required) so they can
-    # occupy the space before the first flash-mapped segment, then align every
-    # DROM/IROM segment with a zero-filled padding segment (load_addr=0) whenever
-    # its payload file offset would not match (load_addr % 64 KiB).
-    ram_segs = [s for s in segs if not is_flash_mapped(s[0])]
-    flash_segs = [s for s in segs if is_flash_mapped(s[0])]
+    ram_segs: list[tuple[int, bytes]] = []
+    flash_segs: list[tuple[int, bytes]] = []
+    for vaddr, paddr, data in segs:
+        if vaddr == ESP32C3_IROM_START and len(data) >= 8:
+            m0, m1 = struct.unpack_from("<II", data, 0)
+            if m0 == DIRECT_BOOT_MAGIC and m1 == DIRECT_BOOT_MAGIC:
+                raise ValueError(
+                    "ELF is linked for ESP32-C3 Direct Boot (0xaedb041d magic at 0x42000000); "
+                    "flash the flat .bin from objcopy -O binary at offset 0x0 instead of packing 0xE9"
+                )
+        if is_flash_mapped(vaddr):
+            flash_segs.append((vaddr, data))
+        else:
+            if paddr != vaddr:
+                raise ValueError(
+                    f"RAM segment 0x{vaddr:08x} has relocated LMA 0x{paddr:08x}; "
+                    "0xE9 packing requires RAM segments linked with p_paddr == p_vaddr"
+                )
+            ram_segs.append((vaddr, data))
 
     packed_segs: list[tuple[int, bytes]] = []
     cur_pos = 24  # 8-byte esp_image_header_t + 16-byte extended header
@@ -266,14 +285,18 @@ def main() -> int:
     if args.cmd == "verify-direct":
         errs = verify_direct_boot_bin(args.bin, args.max_size)
     elif args.cmd == "pack":
-        pack_e9_image(
-            args.elf,
-            args.output,
-            flash_mode=args.flash_mode,
-            flash_freq=args.flash_freq,
-            flash_size=args.flash_size,
-            append_sha256=not args.no_sha256,
-        )
+        try:
+            pack_e9_image(
+                args.elf,
+                args.output,
+                flash_mode=args.flash_mode,
+                flash_freq=args.flash_freq,
+                flash_size=args.flash_size,
+                append_sha256=not args.no_sha256,
+            )
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
         errs = verify_e9_image(args.output)
     else:
         errs = verify_e9_image(args.bin)

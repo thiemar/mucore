@@ -75,19 +75,30 @@ def main() -> int:
 
             elf = bdir / "xiao_bringup.elf"
             direct_bin = bdir / "xiao_bringup.bin"
+            mem_ld = bdir / "memory.ld"
             e9_bin = bdir / "xiao_bringup_e9.bin"
-            assert elf.is_file() and direct_bin.is_file()
+            assert elf.is_file() and direct_bin.is_file() and mem_ld.is_file()
 
-            # Also verify 0xE9 packing and validation round-trip.
+            # Verify memory.ld was derived from tests/esp32c3_xiao/mubl/board.h.
+            mem_ld_txt = mem_ld.read_text(encoding="utf-8")
+            assert "0x3F0000" in mem_ld_txt
+            assert ("(64 * 1024)" if wifi_opt == "ON" else "(32 * 1024)") in mem_ld_txt
+
+            # Verify Direct Boot image via esp_image.py.
             subprocess.run(
+                [sys.executable, str(TOOLS_DIR / "esp_image.py"), "verify-direct", str(direct_bin)],
+                check=True,
+            )
+
+            # Packing a Direct Boot ELF into 0xE9 must be rejected because
+            # Direct Boot startup copies .iram.text/.data from DROM LMAs.
+            pack_res = subprocess.run(
                 [sys.executable, str(TOOLS_DIR / "esp_image.py"), "pack", str(elf), "-o", str(e9_bin)],
-                check=True,
+                capture_output=True,
+                text=True,
             )
-            subprocess.run(
-                [sys.executable, str(TOOLS_DIR / "esp_image.py"), "verify-e9", str(e9_bin)],
-                check=True,
-            )
-            print(f"ESP32-C3 {label}: OK (direct={direct_bin.stat().st_size} B, e9={e9_bin.stat().st_size} B)")
+            assert pack_res.returncode != 0, "expected esp_image.py pack to reject Direct Boot ELF"
+            print(f"ESP32-C3 {label}: OK (direct={direct_bin.stat().st_size} B)")
 
     return 0
 

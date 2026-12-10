@@ -25,8 +25,6 @@ mucore_add_firmware(
     BOOTLOADER "esp"
     CHIP "esp32c3"
     DEVICE "ESP32C3"
-    BOARD_NAME "com.thiemar.xiao-esp32c3-bringup"
-    BOARD_ID 3203
     VERSION_MAJOR 1
     VERSION_MINOR 0
     GIT_SHORT "00000000"

@@ -237,7 +237,10 @@ class Esp32c3ToolsTest(unittest.TestCase):
             self.assertTrue(any("sha-256" in e.lower() for e in errs))
 
     @staticmethod
-    def _build_elf32(entry: int, segs: list[tuple[int, bytes]]) -> bytes:
+    def _build_elf32(
+        entry: int,
+        segs: list[tuple[int, bytes]] | list[tuple[int, int, bytes]],
+    ) -> bytes:
         e_ehsize = 52
         e_phentsize = 32
         ehdr = struct.pack(
@@ -249,10 +252,15 @@ class Esp32c3ToolsTest(unittest.TestCase):
         phdrs = bytearray()
         payloads = bytearray()
         data_off = e_ehsize + e_phentsize * len(segs)
-        for vaddr, data in segs:
+        for seg in segs:
+            if len(seg) == 2:
+                vaddr, data = seg
+                paddr = vaddr
+            else:
+                vaddr, paddr, data = seg
             phdrs += struct.pack(
                 "<IIIIIIII",
-                1, data_off + len(payloads), vaddr, vaddr, len(data), len(data), 5, 4,
+                1, data_off + len(payloads), vaddr, paddr, len(data), len(data), 5, 4,
             )
             payloads += data
         return bytes(ehdr + phdrs + payloads)
@@ -346,6 +354,24 @@ class Esp32c3ToolsTest(unittest.TestCase):
             unaligned.write_bytes(raw)
             errs = esp_image.verify_e9_image(str(unaligned))
             self.assertTrue(any("mmu-aligned" in e.lower() for e in errs), msg=f"got {errs}")
+
+            # 6. Direct Boot ELF (0xaedb041d x2 at 0x42000000) and RAM segment
+            # with relocated flash LMA (p_paddr != p_vaddr) must be rejected.
+            db_payload = struct.pack("<II", 0xAEDB041D, 0xAEDB041D) + dummy
+            elf_db = t / "direct_boot.elf"
+            elf_db.write_bytes(self._build_elf32(0x42000008, [(0x42000000, 0x42000000, db_payload)]))
+            with self.assertRaises(ValueError):
+                esp_image.pack_e9_image(str(elf_db), str(t / "db_out.bin"))
+
+            elf_lma = t / "reloc_ram.elf"
+            elf_lma.write_bytes(
+                self._build_elf32(
+                    0x40380000,
+                    [(0x40380000, 0x42004000, dummy)],
+                )
+            )
+            with self.assertRaises(ValueError):
+                esp_image.pack_e9_image(str(elf_lma), str(t / "lma_out.bin"))
 
     def test_riscv_double_regex(self) -> None:
         rx = check_float_only.DOUBLE_INSN

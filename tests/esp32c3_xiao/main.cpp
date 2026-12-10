@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "mubl/board.h"
 #include "mucore/arch/cpu.hpp"
 #include "mucore/arch/fault.hpp"
 #include "mucore/arch/irq.hpp"
@@ -28,14 +29,18 @@ namespace {
 
 using namespace mucore::esp32c3;
 
-constexpr Pin kCanTxPin{6U};      // XIAO D4
-constexpr Pin kCanRxPin{7U};      // XIAO D5
-constexpr Pin kCanSilentPin{5U};  // XIAO D3 (TJA1051 S, active-HIGH)
+constexpr Pin kCanTxPin{MUCORE_PIN_CAN_TX};          // XIAO D4
+constexpr Pin kCanRxPin{MUCORE_PIN_CAN_RX};          // XIAO D5
+constexpr Pin kCanSilentPin{MUCORE_PIN_CAN_SILENT};  // XIAO D3 (TJA1051 S)
 
-// Reserve two 4 KiB sectors near top of 4 MiB flash (0x3F0000..0x3F1FFF) for
-// ping-pong config persistence, plus 0x3F2000 for PHY RF calibration cache.
-constexpr uint32_t kConfigFlashOffset = 0x3F0000U;
-constexpr uint32_t kPhyCalFlashOffset = 0x3F2000U;
+// Flash partition offsets and sector counts live in mubl/board.h alongside the
+// linker memory map.
+constexpr uint32_t kConfigFlashOffset = MUCORE_CONFIG_FLASH_ORIGIN;
+constexpr uint32_t kConfigFlashSectors = MUCORE_CONFIG_FLASH_SECTORS;
+#if defined(MUCORE_HAS_WIFI)
+constexpr uint32_t kPhyCalFlashOffset = MUCORE_PHY_CAL_FLASH_ORIGIN;
+constexpr uint32_t kPhyCalFlashSectors = MUCORE_PHY_CAL_FLASH_SECTORS;
+#endif
 
 struct BringupConfig {
   uint32_t magic = 0x5849414FU;  // 'XIAO'
@@ -69,9 +74,9 @@ struct BringupConfig {
 
 UsbSerialJtag g_usb;
 TwaiCan g_can(kCanRxPin, kCanTxPin, kCanSilentPin, true);
-SpiFlashStorage g_flash(kConfigFlashOffset, 2U);
+SpiFlashStorage g_flash(kConfigFlashOffset, kConfigFlashSectors);
 #if defined(MUCORE_HAS_WIFI)
-SpiFlashStorage g_phy_cal_flash(kPhyCalFlashOffset, 1U);
+SpiFlashStorage g_phy_cal_flash(kPhyCalFlashOffset, kPhyCalFlashSectors);
 WifiMac g_wifi_mac(&g_phy_cal_flash, 72);  // 18 dBm safe default on XIAO USB
 mucore::wifi::WifiSta g_wifi_sta(g_wifi_mac);
 #endif
