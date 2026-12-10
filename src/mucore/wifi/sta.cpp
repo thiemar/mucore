@@ -76,6 +76,19 @@ void WifiSta::reset_connection_state() {
   have_eapol_replay_ = false;
   aid_ = 0U;
   retry_count_ = 0U;
+  eth_rx_.clear();
+}
+
+bool WifiSta::install_gtk_if_changed(const GtkInfo& gtk) {
+  if (gtk.key_id >= 4U) return false;
+  if (gtk_valid_[gtk.key_id] &&
+      crypto::ct_equal(gtk_[gtk.key_id], gtk.key, 16U)) {
+    return false;
+  }
+  std::memcpy(gtk_[gtk.key_id], gtk.key, 16U);
+  gtk_valid_[gtk.key_id] = true;
+  rx_pn_gtk_[gtk.key_id] = 0ULL;
+  return true;
 }
 
 void WifiSta::generate_snonce(uint64_t now_us, uint8_t out[32]) {
@@ -352,12 +365,7 @@ void WifiSta::handle_eapol(const uint8_t* eapol, size_t eapol_len,
 
       GtkInfo gtk{};
       if (extract_gtk_kde(unwrapped, unwrapped_len, gtk)) {
-        if (!gtk_valid_[gtk.key_id] ||
-            !crypto::ct_equal(gtk_[gtk.key_id], gtk.key, 16U)) {
-          std::memcpy(gtk_[gtk.key_id], gtk.key, 16U);
-          gtk_valid_[gtk.key_id] = true;
-          rx_pn_gtk_[gtk.key_id] = 0ULL;
-        }
+        (void)install_gtk_if_changed(gtk);
       }
 
       last_eapol_replay_ = kf.replay_counter;
@@ -417,12 +425,7 @@ void WifiSta::handle_eapol(const uint8_t* eapol, size_t eapol_len,
 
       GtkInfo gtk{};
       if (extract_gtk_kde(unwrapped, unwrapped_len, gtk)) {
-        if (!gtk_valid_[gtk.key_id] ||
-            !crypto::ct_equal(gtk_[gtk.key_id], gtk.key, 16U)) {
-          std::memcpy(gtk_[gtk.key_id], gtk.key, 16U);
-          gtk_valid_[gtk.key_id] = true;
-          rx_pn_gtk_[gtk.key_id] = 0ULL;
-        }
+        (void)install_gtk_if_changed(gtk);
       }
 
       last_eapol_replay_ = kf.replay_counter;
@@ -456,10 +459,11 @@ void WifiSta::handle_eapol(const uint8_t* eapol, size_t eapol_len,
     GtkInfo gtk{};
     if (!extract_gtk_kde(unwrapped, unwrapped_len, gtk)) return;
 
-    std::memcpy(gtk_[gtk.key_id], gtk.key, 16U);
-    gtk_valid_[gtk.key_id] = true;
-    rx_pn_gtk_[gtk.key_id] = 0ULL;
-    stats_.gtk_rotations++;
+    // Preserve the GTK receive replay watermark when acknowledging a Group M1
+    // retry carrying an already-installed GTK (KRACK-safe).
+    if (install_gtk_if_changed(gtk)) {
+      stats_.gtk_rotations++;
+    }
     last_eapol_replay_ = kf.replay_counter;
     have_eapol_replay_ = true;
 
@@ -487,7 +491,8 @@ void WifiSta::handle_mgmt_frame(const MacHeader& hdr, const uint8_t* mpdu,
       record_scan_result(info);
       if (connect_requested_ && info.ssid_len == target_ssid_len_ &&
           std::memcmp(info.ssid, target_ssid_, target_ssid_len_) == 0) {
-        if (!use_wpa2_ || info.has_wpa2_ccmp_psk) {
+        const bool ap_privacy = (info.capability & 0x0010U) != 0U;
+        if (use_wpa2_ ? info.has_wpa2_ccmp_psk : !ap_privacy) {
           enter_auth(info, now_us);
         }
       }
@@ -512,7 +517,9 @@ void WifiSta::handle_mgmt_frame(const MacHeader& hdr, const uint8_t* mpdu,
     return;
   }
 
-  // Remaining management frames must come from our target BSSID and address us.
+  // Remaining management frames require an active BSS context and must come
+  // from our target BSSID and address us.
+  if (state_ == StaState::idle || state_ == StaState::scanning) return;
   if (!mac_equal(hdr.addr3, bssid_) || !mac_equal(hdr.addr1, sta_mac_)) {
     return;
   }
@@ -561,6 +568,8 @@ void WifiSta::handle_mgmt_frame(const MacHeader& hdr, const uint8_t* mpdu,
       mac_.set_scan_filter(true, false);
       send_probe_on_channel(scan_channel_);
     } else {
+      mac_.set_bssid_filter(nullptr, false);
+      mac_.set_scan_filter(false, false);
       state_ = StaState::idle;
     }
   }
@@ -599,7 +608,7 @@ void WifiSta::handle_data_frame(const MacHeader& hdr, const uint8_t* mpdu,
       key = gtk_[key_id];
       last_pn = &rx_pn_gtk_[key_id];
     } else {
-      if (!ptk_installed_) {
+      if (!ptk_installed_ || key_id != 0U) {
         stats_.decrypt_fail++;
         return;
       }

@@ -593,6 +593,24 @@ void test_wpa2_full_lifecycle() {
   sta.poll(now);
   assert(sta.recv_eth(eth_out, sizeof(eth_out)) == sizeof(bcast_eth));
 
+  // 6a. Retransmitted Group M1 with the same GTK (newer EAPOL replay counter)
+  // must acknowledge with Group M2 WITHOUT resetting rx_pn_gtk_ or double-
+  // counting gtk_rotations (KRACK-safe).
+  {
+    const uint32_t replay_before = sta.stats().replay_drop;
+    ap.rotate_gtk(mac, sta_mac, 2U, new_gtk);
+    sta.poll(now);
+    ap.step(mac);
+    assert(ap.group_m2_count() == 2U);
+    assert(sta.stats().gtk_rotations == 1U);
+
+    // Replaying broadcast PN=1 must STILL be dropped!
+    ap.send_eth_to_sta(mac, bcast_eth, sizeof(bcast_eth), false, 1ULL);
+    sta.poll(now);
+    assert(sta.recv_eth(eth_out, sizeof(eth_out)) == 0U);
+    assert(sta.stats().replay_drop == replay_before + 1U);
+  }
+
   // 6b. Invalid passphrase passed to connect() while connected must fail
   // without resetting the active connection or installed keys.
   {
@@ -695,11 +713,16 @@ void test_wpa2_full_lifecycle() {
   sta.poll(now);
   assert(g_vendor_rx_count == 1);
 
-  // 8. Deauth triggers automatic reconnect.
+  // 8. Unread Ethernet frames must be flushed when connection resets (deauth /
+  // disconnect / reconnect) so old network traffic cannot leak into a new
+  // session.
+  ap.send_eth_to_sta(mac, eth_rx_in, sizeof(eth_rx_in));
+  sta.poll(now);  // Frame is now queued unread in eth_rx_.
   ap.send_deauth(mac, sta_mac);
   sta.poll(now);
   assert(!sta.is_connected());
   assert(sta.stats().disconnects == 1U);
+  assert(sta.recv_eth(eth_out, sizeof(eth_out)) == 0U);
 
   for (int step = 0; step < 30 && !sta.is_connected(); step++) {
     ap.step(mac);

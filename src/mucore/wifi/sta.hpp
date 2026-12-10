@@ -117,6 +117,7 @@ class WifiSta {
                          uint64_t now_us);
   void handle_eapol(const uint8_t* eapol, size_t eapol_len, bool was_encrypted,
                     uint64_t now_us);
+  bool install_gtk_if_changed(const GtkInfo& gtk);
   bool send_eapol_frame(const uint8_t* eapol, size_t eapol_len, bool encrypt);
   void generate_snonce(uint64_t now_us, uint8_t out[32]);
 
