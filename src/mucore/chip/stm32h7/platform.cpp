@@ -118,7 +118,48 @@ bool reset_was_abnormal() {
                  RCC_RSR_SFTRSTF)) != 0U;
 }
 
-void watchdog_start(uint32_t) {}
-void watchdog_kick() {}
+void watchdog_start(uint32_t timeout_ms) {
+  // If the bootloader or IWDG1_SW=0 option byte already started IWDG1,
+  // refresh immediately before reconfiguring so an inherited short timeout
+  // cannot fire while waiting for register sync.
+  IWDG1->KR = 0xAAAAU;
+
+  // Freeze IWDG1 when a debugger halts the Cortex-M7 core.
+  DBGMCU->APB4FZ1 |= DBGMCU_APB4FZ1_DBG_IWDG1;
+
+  // LSI ~32 kHz, prescaler /64 -> ~500 Hz tick (2 ms/count, up to 8.19 s).
+  uint32_t reload = (timeout_ms + 1U) / 2U;
+  if (reload == 0U) reload = 1U;
+  if (reload > 4095U) reload = 4095U;
+
+  // Start IWDG1 first so LSI is running before syncing PR/RLR (benign if
+  // already running from bootloader / hardware option bytes).
+  IWDG1->KR = 0xCCCCU;
+
+  auto wait_sync = []() {
+    constexpr uint32_t kSyncFlags = IWDG_SR_PVU | IWDG_SR_RVU | IWDG_SR_WVU;
+    for (uint32_t wait = 0U; wait < 2000000U && (IWDG1->SR & kSyncFlags) != 0U;
+         wait++) {
+    }
+  };
+  wait_sync();
+
+  IWDG1->KR = 0x5555U;
+  IWDG1->PR = 4U;  // /64
+  IWDG1->RLR = reload;
+  wait_sync();
+
+  // If an inherited bootloader configuration narrowed the window register,
+  // re-open it so arbitrary-interval kicks cannot trigger a window reset.
+  if (IWDG1->WINR != 0x0FFFU) {
+    IWDG1->KR = 0x5555U;
+    IWDG1->WINR = 0x0FFFU;
+    wait_sync();
+  }
+
+  IWDG1->KR = 0xAAAAU;
+}
+
+void watchdog_kick() { IWDG1->KR = 0xAAAAU; }
 
 }  // namespace mucore::platform

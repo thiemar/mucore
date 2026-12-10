@@ -146,6 +146,7 @@ class Fdcan final : public hal::CanBus {
   bool receive(hal::CanFrame& frame) override;
   uint8_t status(bool clear) override;
   bool tx_idle() const override;
+  void abort_tx() override;
   uint32_t rx_dropped() const override { return rx_dropped_; }
   bool error_warning() const override;
   uint32_t bitrate() const override { return bitrate_; }

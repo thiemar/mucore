@@ -11,8 +11,8 @@
 function(mucore_add_firmware)
     cmake_parse_arguments(FW
         "COMBINED_IMAGE;DRONECAN_IMAGE;HAS_USB;HAS_WIFI;NO_MUBL_BUILD"
-        "TARGET;OUTPUT_NAME;BOARD;BOARD_DIR;BOOTLOADER;CHIP;DEVICE;VERSION_MAJOR;VERSION_MINOR;GIT_SHORT;BOOTLOADER_NAME;BOOTLOADER_MAX_SIZE;COMBINED_APP_OFFSET;BOARD_ID;BOARD_NAME;HW_VERSION_MAJOR;HW_VERSION_MINOR;MUBL_HANDOFF_ADDR;FLASH_ORIGIN;FLASH_SIZE;FLASH_SIZE_NO_BL;CONFIG_ORIGIN;CONFIG_SIZE;RAM_SIZE;RAM_RESERVED;IRAM_SIZE;AXI_SIZE;DMA_SIZE;MIN_STACK;TINYUSB_DIR;TINYUSB_CONFIG_DIR"
-        "SOURCES;LIBRARIES;INCLUDE_DIRS;DEFINES;EXTRA_FLOAT_CHECK_OBJECTS;EXTRA_DEPENDENCIES"
+        "TARGET;OUTPUT_NAME;BOARD;BOARD_DIR;BOOTLOADER;CHIP;DEVICE;VERSION_MAJOR;VERSION_MINOR;GIT_SHORT;BOOTLOADER_NAME;BOOTLOADER_MAX_SIZE;COMBINED_APP_OFFSET;BOARD_ID;BOARD_NAME;HW_VERSION_MAJOR;HW_VERSION_MINOR;MUBL_HANDOFF_ADDR;FLASH_ORIGIN;FLASH_SIZE;FLASH_ORIGIN_NO_BL;FLASH_SIZE_NO_BL;FLASH_VECTORS_ORIGIN_NO_BL;FLASH_VECTORS_SIZE_NO_BL;CONFIG_ORIGIN;CONFIG_SIZE;RAM_SIZE;RAM_RESERVED;IRAM_SIZE;AXI_SIZE;DMA_SIZE;MIN_STACK;TINYUSB_DIR;TINYUSB_CONFIG_DIR"
+        "SOURCES;LIBRARIES;INCLUDE_DIRS;DEFINES;EXTRA_FLOAT_CHECK_OBJECTS;EXTRA_DEPENDENCIES;REQUIRE_SYMBOL_REGIONS;AXI_BSS_FILES"
         ${ARGN}
     )
 
@@ -105,14 +105,20 @@ function(mucore_add_firmware)
     set(MUCORE_IRAM_SIZE "${FW_IRAM_SIZE}")
     set(MUCORE_AXI_SIZE "${FW_AXI_SIZE}")
     set(MUCORE_DMA_SIZE "${FW_DMA_SIZE}")
+    set(MUCORE_AXI_BSS_FILES "${FW_AXI_BSS_FILES}")
     if(FW_TINYUSB_DIR)
         set(FW_HAS_USB TRUE)
     endif()
     set(MUCORE_HAS_USB ${FW_HAS_USB})
     set(MUCORE_HAS_WIFI ${FW_HAS_WIFI})
 
+    set(MUCORE_FLASH_VECTORS_LINE "")
+    set(MUCORE_VECTORS_REGION "FLASH")
+    set(_split_no_bl FALSE)
     if(FW_BOOTLOADER STREQUAL "none" OR FW_BOOTLOADER STREQUAL "esp")
-        if(FW_FLASH_ORIGIN)
+        if(FW_FLASH_ORIGIN_NO_BL)
+            set(MUCORE_FLASH_ORIGIN "${FW_FLASH_ORIGIN_NO_BL}")
+        elseif(FW_FLASH_ORIGIN)
             set(MUCORE_FLASH_ORIGIN "${FW_FLASH_ORIGIN}")
         elseif(NOT FW_CHIP STREQUAL "esp32c3")
             set(MUCORE_FLASH_ORIGIN "0x08000000")
@@ -121,6 +127,12 @@ function(mucore_add_firmware)
             set(MUCORE_FLASH_SIZE "${FW_FLASH_SIZE_NO_BL}")
         else()
             set(MUCORE_FLASH_SIZE "${FW_FLASH_SIZE}")
+        endif()
+        if(FW_BOOTLOADER STREQUAL "none" AND FW_FLASH_VECTORS_ORIGIN_NO_BL AND FW_FLASH_VECTORS_SIZE_NO_BL)
+            set(MUCORE_FLASH_VECTORS_LINE
+                "FLASH_VECTORS (rx) : ORIGIN = ${FW_FLASH_VECTORS_ORIGIN_NO_BL}, LENGTH = ${FW_FLASH_VECTORS_SIZE_NO_BL}")
+            set(MUCORE_VECTORS_REGION "FLASH_VECTORS")
+            set(_split_no_bl TRUE)
         endif()
         set(MUCORE_RAM_RESERVED 0)
     else()
@@ -344,6 +356,20 @@ function(mucore_add_firmware)
         VERBATIM
     )
 
+    set(_noload_check_inputs $<TARGET_OBJECTS:${FW_TARGET}>)
+    foreach(_lib IN LISTS FW_LIBRARIES)
+        if(TARGET ${_lib})
+            get_target_property(_lib_type ${_lib} TYPE)
+            if(_lib_type STREQUAL "STATIC_LIBRARY")
+                list(APPEND _noload_check_inputs $<TARGET_FILE:${_lib}>)
+            endif()
+        endif()
+    endforeach()
+    set(_region_check_args "")
+    foreach(_rule IN LISTS FW_REQUIRE_SYMBOL_REGIONS)
+        list(APPEND _region_check_args --require-region-if-present "${_rule}")
+    endforeach()
+
     if(FW_BOOTLOADER STREQUAL "esp")
         set(_esp_min_stack_args "")
         if(FW_MIN_STACK OR NOT _need_memory_ld_dep)
@@ -352,28 +378,63 @@ function(mucore_add_firmware)
         add_custom_command(TARGET ${FW_TARGET} POST_BUILD
             COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:${FW_TARGET}> "${_app_bin}"
             COMMAND ${Python3_EXECUTABLE} "${MUCORE_ROOT}/tools/check_firmware.py"
-                    --arch "${MUCORE_ARCH}" --nm "${CMAKE_NM}" --elf $<TARGET_FILE:${FW_TARGET}>
+                    --arch "${MUCORE_ARCH}" --nm "${CMAKE_NM}" --objdump "${CMAKE_OBJDUMP}"
+                    --elf $<TARGET_FILE:${FW_TARGET}>
                     --esp-direct-bin "${_app_bin}"
                     --memory-ld "${_mem_check_ld}" ${_esp_min_stack_args}
+                    --noload-check-obj ${_noload_check_inputs}
+                    ${_region_check_args}
             COMMAND ${CMAKE_SIZE} $<TARGET_FILE:${FW_TARGET}>
             BYPRODUCTS "${_app_bin}"
             COMMENT "${FW_OUTPUT_NAME}.bin (ESP32-C3 Direct Boot image for flash offset 0x0)"
+            COMMAND_EXPAND_LISTS
             VERBATIM
         )
         return()
     endif()
 
     if(FW_BOOTLOADER STREQUAL "none")
-        add_custom_command(TARGET ${FW_TARGET} POST_BUILD
-            COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:${FW_TARGET}> "${_app_bin}"
-            COMMAND ${Python3_EXECUTABLE} "${MUCORE_ROOT}/tools/check_firmware.py"
-                    --arch "${MUCORE_ARCH}" --nm "${CMAKE_NM}" --elf $<TARGET_FILE:${FW_TARGET}>
-                    --memory-ld "${_mem_check_ld}" --min-stack "${MUCORE_MIN_STACK}"
-            COMMAND ${CMAKE_SIZE} $<TARGET_FILE:${FW_TARGET}>
-            BYPRODUCTS "${_app_bin}"
-            COMMENT "${FW_OUTPUT_NAME}.bin (no bootloader)"
-            VERBATIM
-        )
+        set(_app_hex "${CMAKE_BINARY_DIR}/${FW_OUTPUT_NAME}.hex")
+        if(_split_no_bl)
+            # Split layout straddles reserved persistent-config flash sectors:
+            # emit a sparse Intel HEX (skipping the reserved gap completely)
+            # plus non-overlapping vector/app binary segments instead of a
+            # gap-filled monolithic .bin that could erase config sectors.
+            set(_vec_bin "${CMAKE_BINARY_DIR}/${FW_OUTPUT_NAME}-vectors.bin")
+            set(_seg_app_bin "${CMAKE_BINARY_DIR}/${FW_OUTPUT_NAME}-app.bin")
+            add_custom_command(TARGET ${FW_TARGET} POST_BUILD
+                COMMAND ${CMAKE_OBJCOPY} -O ihex $<TARGET_FILE:${FW_TARGET}> "${_app_hex}"
+                COMMAND ${CMAKE_OBJCOPY} -O binary -j .isr_vector -j .app_descriptor $<TARGET_FILE:${FW_TARGET}> "${_vec_bin}"
+                COMMAND ${CMAKE_OBJCOPY} -O binary -R .isr_vector -R .app_descriptor $<TARGET_FILE:${FW_TARGET}> "${_seg_app_bin}"
+                COMMAND ${Python3_EXECUTABLE} "${MUCORE_ROOT}/tools/check_firmware.py"
+                        --arch "${MUCORE_ARCH}" --nm "${CMAKE_NM}" --objdump "${CMAKE_OBJDUMP}" --elf $<TARGET_FILE:${FW_TARGET}>
+                        --memory-ld "${_mem_check_ld}" --min-stack "${MUCORE_MIN_STACK}"
+                        --hex "${_app_hex}"
+                        --forbid-hex-range "${FW_FLASH_VECTORS_ORIGIN_NO_BL}+${FW_FLASH_VECTORS_SIZE_NO_BL}:${MUCORE_FLASH_ORIGIN}"
+                        --noload-check-obj ${_noload_check_inputs}
+                        ${_region_check_args}
+                COMMAND ${CMAKE_SIZE} $<TARGET_FILE:${FW_TARGET}>
+                BYPRODUCTS "${_app_hex}" "${_vec_bin}" "${_seg_app_bin}"
+                COMMENT "${FW_OUTPUT_NAME}.hex and split -vectors/-app .bin (preserving reserved config sectors)"
+                COMMAND_EXPAND_LISTS
+                VERBATIM
+            )
+        else()
+            add_custom_command(TARGET ${FW_TARGET} POST_BUILD
+                COMMAND ${CMAKE_OBJCOPY} -O binary --gap-fill 0xFF $<TARGET_FILE:${FW_TARGET}> "${_app_bin}"
+                COMMAND ${CMAKE_OBJCOPY} -O ihex $<TARGET_FILE:${FW_TARGET}> "${_app_hex}"
+                COMMAND ${Python3_EXECUTABLE} "${MUCORE_ROOT}/tools/check_firmware.py"
+                        --arch "${MUCORE_ARCH}" --nm "${CMAKE_NM}" --objdump "${CMAKE_OBJDUMP}" --elf $<TARGET_FILE:${FW_TARGET}>
+                        --memory-ld "${_mem_check_ld}" --min-stack "${MUCORE_MIN_STACK}"
+                        --noload-check-obj ${_noload_check_inputs}
+                        ${_region_check_args}
+                COMMAND ${CMAKE_SIZE} $<TARGET_FILE:${FW_TARGET}>
+                BYPRODUCTS "${_app_bin}" "${_app_hex}"
+                COMMENT "${FW_OUTPUT_NAME}.bin/.hex for 0x08000000 (no bootloader)"
+                COMMAND_EXPAND_LISTS
+                VERBATIM
+            )
+        endif()
         return()
     endif()
 
@@ -391,15 +452,18 @@ function(mucore_add_firmware)
         COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:${FW_TARGET}> "${_app_bin}"
         COMMAND ${Python3_EXECUTABLE} "${_mubl_image}" stamp "${_app_bin}"
         COMMAND ${Python3_EXECUTABLE} "${MUCORE_ROOT}/tools/check_firmware.py"
-                --nm "${CMAKE_NM}" --elf $<TARGET_FILE:${FW_TARGET}>
+                --arch "${MUCORE_ARCH}" --nm "${CMAKE_NM}" --objdump "${CMAKE_OBJDUMP}" --elf $<TARGET_FILE:${FW_TARGET}>
                 --bin "${_app_bin}" --memory-ld "${_mem_check_ld}"
                 --min-stack "${MUCORE_MIN_STACK}" --board-id ${_fw_MUBL_BOARD_ID}
+                --noload-check-obj ${_noload_check_inputs}
+                ${_region_check_args}
         COMMAND ${Python3_EXECUTABLE} "${_mubl_image}" apj "${_app_bin}"
                 --board-id ${_fw_MUBL_BOARD_ID} -o "${_app_apj}"
         ${_extra_cmds}
         COMMAND ${CMAKE_SIZE} $<TARGET_FILE:${FW_TARGET}>
         BYPRODUCTS ${_post_byproducts}
         COMMENT "Stamping ${FW_OUTPUT_NAME}.bin for µBL and packaging ${FW_OUTPUT_NAME}.apj"
+        COMMAND_EXPAND_LISTS
         VERBATIM
     )
 

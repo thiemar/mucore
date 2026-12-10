@@ -186,6 +186,15 @@ bool Fdcan::tx_idle() const {
   return regs()->TXBRP == 0U;
 }
 
+void Fdcan::abort_tx() {
+  if (!open_) return;
+  FDCAN_GlobalTypeDef* c = regs();
+  const uint32_t pending = c->TXBRP;
+  if (pending != 0U) {
+    c->TXBCR = pending;
+  }
+}
+
 bool Fdcan::error_warning() const {
   if (!open_) return false;
   return (regs()->PSR & (FDCAN_PSR_EW | FDCAN_PSR_EP | FDCAN_PSR_BO)) != 0U;

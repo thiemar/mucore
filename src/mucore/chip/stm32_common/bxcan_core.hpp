@@ -267,6 +267,11 @@ class BxCanCore : public hal::CanBus {
     return (hw_.regs->TSR & all_empty) == all_empty;
   }
 
+  void abort_tx() override {
+    if (!open_) return;
+    hw_.regs->TSR = CAN_TSR_ABRQ0 | CAN_TSR_ABRQ1 | CAN_TSR_ABRQ2;
+  }
+
   bool take_tx_timestamp(uint64_t& ts_us) override {
     if (!tx_ts_ready_.load(std::memory_order_acquire)) return false;
     ts_us = last_tx_ts_us_;

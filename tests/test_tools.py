@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import shutil
 import struct
 import subprocess
 import sys
@@ -380,6 +381,182 @@ class Esp32c3ToolsTest(unittest.TestCase):
         self.assertIsNotNone(rx.search("  42001008:  call <__floatsidf>"))
         self.assertIsNone(rx.search("  4200100c:  fadd.s fa0,fa0,fa1"))
         self.assertIsNone(rx.search("  42001010:  jal ra,42010000 <__divsf3>"))
+
+
+class CheckFloatOnlyTest(unittest.TestCase):
+    def test_regex_catches_all_double_helpers_and_vfp_f64(self) -> None:
+        pat = check_float_only.DOUBLE_INSN
+        must_match = [
+            "   10: ee30 0b01   vadd.f64 d0, d0, d1",
+            "   14: eeb7 0bc0   vcvt.f64.f32 d0, s0",
+            "   18: eeb7 0bc0   vcvt.f32.f64 s0, d0",
+            "   1c: eebd 0bc0   vcvt.s32.f64 s0, d0",
+            "   20: f7ff fffe   bl 0 <__aeabi_dadd>",
+            "   24: R_ARM_THM_CALL __aeabi_f2d",
+            "   28: R_ARM_THM_CALL __aeabi_i2d",
+            "   2c: R_ARM_THM_CALL __aeabi_ui2d",
+            "   30: R_ARM_THM_CALL __aeabi_l2d",
+            "   34: R_ARM_THM_CALL __aeabi_ul2d",
+            "   38: R_ARM_THM_CALL __aeabi_d2f",
+            "   3c: R_ARM_THM_CALL __aeabi_d2iz",
+            "   40: R_ARM_THM_CALL __aeabi_cdcmpeq",
+            "   44: R_ARM_THM_CALL __aeabi_cdcmple",
+            "   48: R_ARM_THM_CALL __aeabi_cdrcmple",
+        ]
+        for line in must_match:
+            self.assertIsNotNone(pat.search(line), f"expected match on: {line}")
+
+        must_not_match = [
+            "   10: ee30 0a01   vadd.f32 s0, s0, s1",
+            "   14: eeb8 0ac0   vcvt.f32.s32 s0, s0",
+            "   18: R_ARM_THM_CALL __aeabi_fadd",
+            "   1c: R_ARM_THM_CALL __aeabi_i2f",
+            "   20: R_ARM_THM_CALL __aeabi_cfcmpeq",
+            "   24: R_ARM_THM_CALL __aeabi_cfcmple",
+            "   28: R_ARM_THM_CALL __aeabi_cfrcmple",
+        ]
+        for line in must_not_match:
+            self.assertIsNone(pat.search(line), f"unexpected match on: {line}")
+
+    def test_unlinked_arm_objects_detected_via_relocations(self) -> None:
+        gcc = shutil.which("arm-none-eabi-gcc")
+        objdump = shutil.which("arm-none-eabi-objdump")
+        if not gcc or not objdump:
+            self.skipTest("arm-none-eabi-gcc/objdump not on PATH")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            # Single-precision object passes.
+            ok_c = t / "ok.c"
+            ok_o = t / "ok.o"
+            ok_c.write_text("float f(float x, int n) { return x * 1.5f + (float)n; }\n", encoding="utf-8")
+            subprocess.run(
+                [gcc, "-mcpu=cortex-m4", "-mthumb", "-mfpu=fpv4-sp-d16", "-mfloat-abi=hard", "-O2", "-c", str(ok_c), "-o", str(ok_o)],
+                check=True,
+            )
+            self.assertEqual(check_float_only.check_file(objdump, str(ok_o)), [])
+
+            # Unlinked object that only converts float->double (__aeabi_f2d) MUST fail!
+            bad_c = t / "bad_conv.c"
+            bad_o = t / "bad_conv.o"
+            bad_c.write_text("void sink(double); void g(float x) { sink((double)x); }\n", encoding="utf-8")
+            subprocess.run(
+                [gcc, "-mcpu=cortex-m4", "-mthumb", "-mfpu=fpv4-sp-d16", "-mfloat-abi=hard", "-O2", "-c", str(bad_c), "-o", str(bad_o)],
+                check=True,
+            )
+            hits = check_float_only.check_file(objdump, str(bad_o))
+            self.assertTrue(len(hits) > 0, "check_float_only missed __aeabi_f2d relocation in unlinked .o")
+            self.assertTrue(any("__aeabi_f2d" in line for _, line in hits), f"unexpected hits: {hits}")
+
+            # Cortex-M7 FPv5-D16 object emitting vcvt.f64.f32 / vadd.f64 MUST fail!
+            m7_c = t / "bad_m7.c"
+            m7_o = t / "bad_m7.o"
+            m7_c.write_text("double h(float x) { return (double)x + 1.0; }\n", encoding="utf-8")
+            subprocess.run(
+                [gcc, "-mcpu=cortex-m7", "-mthumb", "-mfpu=fpv5-d16", "-mfloat-abi=hard", "-O2", "-c", str(m7_c), "-o", str(m7_o)],
+                check=True,
+            )
+            m7_hits = check_float_only.check_file(objdump, str(m7_o))
+            self.assertTrue(len(m7_hits) > 0, "check_float_only missed FPv5 .f64 instruction")
+
+            # Cortex-M4 Thumb object referencing RTABI32 double comparison
+            # helpers (__aeabi_cdcmpeq, __aeabi_cdcmple, __aeabi_cdrcmple) MUST
+            # fail for every helper!
+            for helper in ("__aeabi_cdcmpeq", "__aeabi_cdcmple", "__aeabi_cdrcmple"):
+                cmp_s = t / f"{helper}.s"
+                cmp_o = t / f"{helper}.o"
+                cmp_s.write_text(
+                    f".syntax unified\n.thumb\n.global f_{helper}\n"
+                    f".type f_{helper}, %function\n"
+                    f"f_{helper}:\n  bl {helper}\n  bx lr\n",
+                    encoding="utf-8",
+                )
+                subprocess.run(
+                    [gcc, "-mcpu=cortex-m4", "-mthumb", "-c", str(cmp_s), "-o", str(cmp_o)],
+                    check=True,
+                )
+                chits = check_float_only.check_file(objdump, str(cmp_o))
+                self.assertTrue(
+                    any(helper in line for _, line in chits),
+                    f"check_float_only missed {helper} in Thumb object: {chits}",
+                )
+
+
+class CheckIhexForbiddenRangesTest(unittest.TestCase):
+    @staticmethod
+    def _ihex_line(addr16: int, rtype: int, data: bytes) -> str:
+        rec = bytes([len(data), (addr16 >> 8) & 0xFF, addr16 & 0xFF, rtype]) + data
+        cksum = (-sum(rec)) & 0xFF
+        return ":" + (rec + bytes([cksum])).hex().upper()
+
+    def test_sparse_split_hex_skips_reserved_config_sectors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            good_hex = t / "good.hex"
+            good_hex.write_text(
+                "\n".join([
+                    self._ihex_line(0x0000, 0x04, bytes([0x08, 0x00])),
+                    self._ihex_line(0x0000, 0x00, b"\x00\x00\x02\x20"),  # 0x08000000
+                    self._ihex_line(0xC000, 0x00, b"\x01\x02\x03\x04"),  # 0x0800C000
+                    self._ihex_line(0x0000, 0x01, b""),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                check_firmware.check_ihex_forbidden_ranges(
+                    str(good_hex), [(0x08004000, 0x0800C000)]
+                ),
+                [],
+            )
+
+            bad_hex = t / "bad.hex"
+            bad_hex.write_text(
+                "\n".join([
+                    self._ihex_line(0x0000, 0x04, bytes([0x08, 0x00])),
+                    self._ihex_line(0x0000, 0x00, b"\x00\x00\x02\x20"),
+                    self._ihex_line(0x4000, 0x00, b"\xFF\xFF\xFF\xFF"),  # overlaps Sector 1!
+                    self._ihex_line(0xC000, 0x00, b"\x01\x02\x03\x04"),
+                    self._ihex_line(0x0000, 0x01, b""),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            errs = check_firmware.check_ihex_forbidden_ranges(
+                str(bad_hex), [(0x08004000, 0x0800C000)]
+            )
+            self.assertTrue(len(errs) > 0 and "forbidden reserved range" in errs[0])
+
+
+class CheckNoloadSectionsTest(unittest.TestCase):
+    def test_noload_axi_bss_initializer_and_reloc_detection(self) -> None:
+        gcc = shutil.which("arm-none-eabi-gcc")
+        objdump = shutil.which("arm-none-eabi-objdump")
+        if not gcc or not objdump:
+            self.skipTest("arm-none-eabi-gcc/objdump not on PATH")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            # Zeroed .axi_bss passes.
+            ok_c = t / "ok_axi.c"
+            ok_o = t / "ok_axi.o"
+            ok_c.write_text('__attribute__((section(".axi_bss.buf"))) unsigned char buf[64];\n', encoding="utf-8")
+            subprocess.run([gcc, "-mcpu=cortex-m7", "-mthumb", "-O2", "-c", str(ok_c), "-o", str(ok_o)], check=True)
+            self.assertEqual(check_firmware.check_noload_sections(objdump, str(ok_o), check_relocs=True), [])
+
+            # Non-zero static initializer in .axi_bss MUST fail!
+            nz_c = t / "nz_axi.c"
+            nz_o = t / "nz_axi.o"
+            nz_c.write_text('__attribute__((section(".axi_bss.bad"))) unsigned int bad = 1U;\n', encoding="utf-8")
+            subprocess.run([gcc, "-mcpu=cortex-m7", "-mthumb", "-O2", "-c", str(nz_c), "-o", str(nz_o)], check=True)
+            errs = check_firmware.check_noload_sections(objdump, str(nz_o), check_relocs=True)
+            self.assertTrue(any("non-zero" in e for e in errs), f"expected non-zero error, got: {errs}")
+
+            # Static pointer relocation in .axi_bss MUST fail!
+            rel_c = t / "rel_axi.c"
+            rel_o = t / "rel_axi.o"
+            rel_c.write_text('extern int x; __attribute__((section(".axi_bss.ptr"))) int* p = &x;\n', encoding="utf-8")
+            subprocess.run([gcc, "-mcpu=cortex-m7", "-mthumb", "-O2", "-c", str(rel_c), "-o", str(rel_o)], check=True)
+            rerrs = check_firmware.check_noload_sections(objdump, str(rel_o), check_relocs=True)
+            self.assertTrue(any("relocations" in e for e in rerrs), f"expected relocations error, got: {rerrs}")
 
 
 if __name__ == "__main__":

@@ -11,24 +11,32 @@ import sys
 # ARM VFP .f64 / EABI soft-double helpers AND RISC-V f*.d / GCC libgcc soft-double helpers.
 DOUBLE_INSN = re.compile(
     r"\b(?:"
-    r"v\w+\.f64\b"
-    r"|__aeabi_d(?:add|sub|mul|div|cmpeq|cmplt|cmple|cmpge|cmpgt|"
-    r"cdcmpeq|cdcmple|cdrcmple|2iz|2uiz|2lz|2ulz|2f|f2d|i2d|ui2d|l2d|ul2d)\b"
-    r"|f(?:add|sub|mul|div|sqrt|min|max|madd|msub|nmadd|nmsub|cvt|eq|lt|le|sgnj\w*|mv|class)\.d\b"
-    r"|__(?:add|sub|mul|div|neg|eq|ne|lt|le|gt|ge|unord)df[23]\b"
-    r"|__(?:extendsfdf2|truncdfsf2|floatsidf|floatunsidf|floatdidf|floatundidf|"
-    r"fixdfsi|fixunsdfsi|fixdfdi|fixunsdfdi)\b"
-    r")"
+    r"v\w+(?:\.\w+)*\.f64(?:\.\w+)*|"
+    r"__aeabi_d(?:add|sub|mul|div|rsub|neg|"
+    r"cmpeq|cmplt|cmple|cmpge|cmpgt|cmpun|"
+    r"2iz|2uiz|2lz|2ulz|2f|2h)|"
+    r"__aeabi_cd(?:cmpeq|cmple|rcmple)|"
+    r"__aeabi_(?:f|h|i|ui|l|ul)2d|"
+    r"f(?:add|sub|mul|div|sqrt|min|max|madd|msub|nmadd|nmsub|cvt|eq|lt|le|sgnj\w*|mv|class)\.d|"
+    r"__(?:add|sub|mul|div|neg|eq|ne|lt|le|gt|ge|unord)df[23]|"
+    r"__(?:extendsfdf2|truncdfsf2|floatsidf|floatunsidf|floatdidf|floatundidf|"
+    r"fixdfsi|fixunsdfsi|fixdfdi|fixunsdfdi)"
+    r")\b"
 )
 FUNC_HEADER = re.compile(r"^[0-9a-f]+\s+<([^>]+)>:")
 
 
 SOFT_DOUBLE_HELPER = re.compile(
-    r"^(?:__aeabi_d(?:add|sub|mul|div|cmpeq|cmplt|cmple|cmpge|cmpgt|"
-    r"cdcmpeq|cdcmple|cdrcmple|2iz|2uiz|2lz|2ulz|2f|f2d|i2d|ui2d|l2d|ul2d)"
-    r"|__(?:add|sub|mul|div|neg|eq|ne|lt|le|gt|ge|unord)df[23]"
-    r"|__(?:extendsfdf2|truncdfsf2|floatsidf|floatunsidf|floatdidf|floatundidf|"
-    r"fixdfsi|fixunsdfsi|fixdfdi|fixunsdfdi))$"
+    r"^(?:"
+    r"__aeabi_d(?:add|sub|mul|div|rsub|neg|"
+    r"cmpeq|cmplt|cmple|cmpge|cmpgt|cmpun|"
+    r"2iz|2uiz|2lz|2ulz|2f|2h)|"
+    r"__aeabi_cd(?:cmpeq|cmple|rcmple)|"
+    r"__aeabi_(?:f|h|i|ui|l|ul)2d|"
+    r"__(?:add|sub|mul|div|neg|eq|ne|lt|le|gt|ge|unord)df[23]|"
+    r"__(?:extendsfdf2|truncdfsf2|floatsidf|floatunsidf|floatdidf|floatundidf|"
+    r"fixdfsi|fixunsdfsi|fixdfdi|fixunsdfdi)"
+    r")$"
 )
 
 
@@ -52,7 +60,7 @@ def archive_defined_symbols(nm: str, archives: list[str]) -> set[str]:
 
 
 def check_file(objdump: str, path: str, allowed_funcs: set[str] | None = None) -> list[tuple[str, str]]:
-    out = subprocess.check_output([objdump, "-d", "-C", path], text=True)
+    out = subprocess.check_output([objdump, "-d", "-r", "-C", path], text=True)
     hits: list[tuple[str, str]] = []
     func = "<unknown>"
     skip = allowed_funcs or set()

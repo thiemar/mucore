@@ -22,6 +22,13 @@ struct Record {
 void check_previous();
 const Record* last();
 
+// Perform a guarded 32-bit read that traps a synchronous/precise BusFault
+// (including BusFault escalated to HardFault when PRIMASK=1, e.g. STM32H743
+// double-bit flash ECC read error) without invoking mucore_on_fault() or
+// resetting the MCU. Returns true and stores the read word in `out` on
+// success, or false and zeroes `out` if a BusFault occurred on the access.
+bool guarded_read_u32(const volatile uint32_t* addr, uint32_t& out);
+
 extern "C" {
 // Optional application hook invoked at the start of every Cortex-M fault or
 // unhandled core exception (interrupts masked, valid stack guaranteed) before

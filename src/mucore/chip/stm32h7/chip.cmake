@@ -44,5 +44,10 @@ if(MUCORE_HAS_USB)
     list(APPEND MUCORE_CHIP_SOURCES "${MUCORE_ROOT}/src/mucore/chip/stm32h7/usb.cpp")
 endif()
 
+set(MUCORE_AXI_BSS_EXTRA "")
+foreach(_axi_pat IN LISTS MUCORE_AXI_BSS_FILES)
+    string(APPEND MUCORE_AXI_BSS_EXTRA "        ${_axi_pat}(.bss .bss.* COMMON)\n")
+endforeach()
+
 configure_file("${MUCORE_ROOT}/src/mucore/chip/stm32h7/stm32h7.ld.in" "${CMAKE_BINARY_DIR}/mucore.ld" @ONLY)
 set(MUCORE_LINKER_SCRIPT "${CMAKE_BINARY_DIR}/mucore.ld")

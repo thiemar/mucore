@@ -59,6 +59,9 @@ class UartPort {
     (void)baud;
     return true;
   }
+  // True once all previously queued TX bytes have physically left the port
+  // (software TX ring empty and UART shift-register transmission complete).
+  virtual bool tx_idle() const { return true; }
   virtual uint32_t rx_overruns() const { return 0; }
 };
 
@@ -164,6 +167,10 @@ class CanBus {
     return 0;
   }
   virtual bool tx_idle() const { return true; }
+  // Cancel any pending unsent frames in hardware TX mailboxes/FIFO (used on
+  // emergency kill / inhibit transitions so pre-kill actuator commands cannot
+  // transmit after bus congestion clears).
+  virtual void abort_tx() {}
   virtual bool take_tx_timestamp(uint64_t& ts_us) {
     (void)ts_us;
     return false;

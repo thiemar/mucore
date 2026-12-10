@@ -73,19 +73,6 @@ SECTIONS
     /* The end of the image µBL measures and checks. */
     _image_end = LOADADDR(.data) + SIZEOF(.data);
 
-    .bss (NOLOAD) : ALIGN(4)
-    {
-        _sbss = .;
-        *(.bss .bss.*)
-        *(COMMON)
-        . = ALIGN(4);
-        _ebss = .;
-    } > DTCM
-
-    _end_ram = .;
-
-    ASSERT(_estack - _end_ram >= _min_stack, "not enough DTCM left for the stack")
-
     .dma (NOLOAD) : ALIGN(@MUCORE_DMA_SIZE@)
     {
         _sdma = .;
@@ -103,11 +90,26 @@ SECTIONS
         . = ALIGN(32);
     } > AXI
 
+    /* Placed ahead of .bss so optional library patterns in AXI_BSS_FILES claim
+     * their zeroed state into AXI before .bss catches remaining DTCM state. */
     .axi_bss (NOLOAD) : ALIGN(32)
     {
         _sbss_axi = .;
         *(.axi_bss .axi_bss.*)
-        . = ALIGN(4);
+@MUCORE_AXI_BSS_EXTRA@        . = ALIGN(4);
         _ebss_axi = .;
     } > AXI
+
+    .bss (NOLOAD) : ALIGN(4)
+    {
+        _sbss = .;
+        *(.bss .bss.*)
+        *(COMMON)
+        . = ALIGN(4);
+        _ebss = .;
+    } > DTCM
+
+    _end_ram = .;
+
+    ASSERT(_estack - _end_ram >= _min_stack, "not enough DTCM left for the stack")
 }
