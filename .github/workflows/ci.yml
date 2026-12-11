@@ -53,7 +53,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib
 
       - name: Configure
-        run: cmake -S . -B build/host -DCMAKE_BUILD_TYPE=Debug -DMUCORE_RUN_QEMU_TESTS=OFF
+        run: cmake -S . -B build/host -DCMAKE_BUILD_TYPE=Debug -DMUCORE_RUN_QEMU_TESTS=OFF -DMUCORE_RUN_ESP32C3_BUILD_TESTS=OFF
 
       - name: Build
         run: cmake --build build/host -j4
@@ -75,3 +75,22 @@ jobs:
 
       - name: Build, verify ELF/descriptor, and run Cortex-M4F tests under QEMU
         run: python3 tests/qemu/run_qemu.py
+
+  esp32c3-build:
+    name: Bare-metal ESP32-C3 (RISC-V RV32IMC) non-Wi-Fi & Wi-Fi build checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Espressif riscv32-esp-elf GCC toolchain
+        run: |
+          mkdir -p toolchains
+          curl -fsSL https://github.com/espressif/crosstool-NG/releases/download/esp-15.2.0_20251204/riscv32-esp-elf-15.2.0_20251204-x86_64-linux-gnu.tar.xz \
+            | tar -xJ -C toolchains
+          echo "$PWD/toolchains/riscv32-esp-elf/bin" >> "$GITHUB_PATH"
+
+      - name: Build and verify XIAO ESP32-C3 (non-Wi-Fi and Wi-Fi + libphy.a)
+        run: python3 tests/run_esp32c3_build.py --require-toolchain

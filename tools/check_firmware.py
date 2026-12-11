@@ -191,6 +191,13 @@ def parse_memory_ld(path: str) -> dict[str, tuple[int, int]]:
     return regions
 
 
+def parse_min_stack_ld(path: str) -> int | None:
+    text = pathlib.Path(path).read_text(encoding="utf-8")
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    m = re.search(r"^\s*_min_stack\s*=\s*([^;]+);", text, re.M)
+    return eval_ld_expr(m.group(1)) if m else None
+
+
 def load_symbols(nm: str, elf: str) -> dict[str, int]:
     out = subprocess.check_output([nm, "-n", elf], text=True)
     syms: dict[str, int] = {}
@@ -374,6 +381,82 @@ def check_stamped_bin(bin_path: str, flash_origin: int, flash_end: int,
     return errs
 
 
+def check_riscv_boundaries(
+    nm: str,
+    elf: str,
+    irom_origin: int,
+    irom_end: int,
+    iram_origin: int,
+    iram_end: int,
+    dram_origin: int,
+    dram_end: int,
+    min_stack: int,
+) -> list[str]:
+    errs: list[str] = []
+    s = load_symbols(nm, elf)
+    required = [
+        "_siram_text",
+        "_eiram_text",
+        "_sdata",
+        "_edata",
+        "_sbss",
+        "_ebss",
+        "_estack",
+        "Reset_Handler",
+    ]
+    for name in required:
+        if name not in s:
+            errs.append(f"missing symbol {name}")
+    if errs:
+        return errs
+
+    for name in ("_siram_text", "_eiram_text", "_sdata", "_edata", "_sbss", "_ebss"):
+        if s[name] % 4 != 0:
+            errs.append(f"{name}=0x{s[name]:08x} is not 4-byte aligned")
+
+    in_irom = irom_origin <= s["Reset_Handler"] < irom_end
+    in_iram = iram_origin <= s["Reset_Handler"] < iram_end
+    if not (in_irom or in_iram):
+        errs.append(
+            f"Reset_Handler=0x{s['Reset_Handler']:08x} outside IROM [0x{irom_origin:08x}, 0x{irom_end:08x}) "
+            f"and IRAM [0x{iram_origin:08x}, 0x{iram_end:08x})"
+        )
+    if not (iram_origin <= s["_siram_text"] <= s["_eiram_text"] <= iram_end):
+        errs.append(
+            f"IRAM layout invalid: siram=0x{s['_siram_text']:08x} eiram=0x{s['_eiram_text']:08x} "
+            f"(expected IRAM [0x{iram_origin:08x}, 0x{iram_end:08x}])"
+        )
+    if not (dram_origin <= s["_sdata"] <= s["_edata"] <= s["_sbss"] <= s["_ebss"] <= s["_estack"] == dram_end):
+        errs.append(
+            f"DRAM layout invalid: sdata=0x{s['_sdata']:08x} edata=0x{s['_edata']:08x} "
+            f"sbss=0x{s['_sbss']:08x} ebss=0x{s['_ebss']:08x} estack=0x{s['_estack']:08x} "
+            f"(expected DRAM [0x{dram_origin:08x}, 0x{dram_end:08x}])"
+        )
+    # ESP32-C3 IRAM (0x4037C000+) and DRAM (0x3FC80000+) alias the same physical SRAM
+    # (DRAM offset = IRAM - 0x40380000 + 0x3FC80000 after the 16 KiB ICache region).
+    iram_phys_end = s["_eiram_text"] - 0x40380000 + 0x3FC80000
+    if iram_phys_end > s["_sdata"]:
+        errs.append(
+            f"IRAM/DRAM physical SRAM overlap: _eiram_text maps to DRAM 0x{iram_phys_end:08x} > _sdata 0x{s['_sdata']:08x}"
+        )
+    if s["_estack"] - s["_ebss"] < min_stack:
+        errs.append(f"free stack {s['_estack'] - s['_ebss']} B < min_stack {min_stack} B")
+    return errs
+
+
+def check_esp_direct_bin(bin_path: str, max_size: int) -> list[str]:
+    errs: list[str] = []
+    data = pathlib.Path(bin_path).read_bytes()
+    if len(data) < 16:
+        return [f"ESP32-C3 direct-boot binary too small ({len(data)} B)"]
+    if len(data) > max_size:
+        errs.append(f"ESP32-C3 binary size {len(data)} B exceeds IROM length {max_size} B")
+    m0, m1 = struct.unpack_from("<II", data, 0)
+    if m0 != 0xAEDB041D or m1 != 0xAEDB041D:
+        errs.append(f"missing ESP32-C3 Direct Boot magic (got 0x{m0:08x}, 0x{m1:08x})")
+    return errs
+
+
 def check_ihex_forbidden_ranges(hex_path: str,
                                 ranges: list[tuple[int, int]]) -> list[str]:
     """Verify an Intel HEX image emits zero bytes inside any forbidden [lo, hi) range."""
@@ -411,23 +494,64 @@ def check_ihex_forbidden_ranges(hex_path: str,
 
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--arch", default="cortex_m", choices=["cortex_m", "riscv32"])
     ap.add_argument("--nm", default="arm-none-eabi-nm")
     ap.add_argument("--objdump", default="")
     ap.add_argument("--elf", required=True)
     ap.add_argument("--bin")
+    ap.add_argument("--esp-direct-bin", help="Verify ESP32-C3 Direct Boot binary header and size")
     ap.add_argument("--hex", help="Optional Intel HEX output to inspect")
     ap.add_argument("--forbid-hex-range", action="append", default=[],
                     help="Reserved START:END range that --hex must not emit data into")
     ap.add_argument("--noload-check-obj", nargs="*", default=[])
     ap.add_argument("--require-region-if-present", action="append", default=[])
-    ap.add_argument("--memory-ld", help="Parse FLASH and RAM regions directly from generated memory.ld")
+    ap.add_argument("--memory-ld", help="Parse FLASH/IROM and RAM/DRAM regions from linker script")
     ap.add_argument("--flash-origin", type=eval_ld_expr)
     ap.add_argument("--flash-size", type=eval_ld_expr)
     ap.add_argument("--ram-origin", type=eval_ld_expr)
     ap.add_argument("--ram-size", type=eval_ld_expr)
-    ap.add_argument("--min-stack", default="2048", type=eval_ld_expr)
+    ap.add_argument("--min-stack", default=None, type=eval_ld_expr)
     ap.add_argument("--board-id", type=int)
     args = ap.parse_args()
+
+    min_stack = args.min_stack
+    if min_stack is None and args.memory_ld:
+        min_stack = parse_min_stack_ld(args.memory_ld)
+    if min_stack is None:
+        min_stack = 2048
+
+    if args.arch == "riscv32":
+        if not args.memory_ld:
+            print("ERROR: --memory-ld is required for --arch riscv32", file=sys.stderr)
+            return 1
+        regions = parse_memory_ld(args.memory_ld)
+        for req in ("IROM", "IRAM", "DRAM"):
+            if req not in regions:
+                print(f"ERROR: {req} region not found in {args.memory_ld}", file=sys.stderr)
+                return 1
+        irom_o, irom_s = regions["IROM"]
+        iram_o, iram_s = regions["IRAM"]
+        dram_o, dram_s = regions["DRAM"]
+        errs = check_riscv_boundaries(
+            args.nm, args.elf,
+            irom_o, irom_o + irom_s,
+            iram_o, iram_o + iram_s,
+            dram_o, dram_o + dram_s,
+            min_stack,
+        )
+        if args.objdump:
+            errs += check_noload_sections(args.objdump, args.elf, check_relocs=False)
+            for obj in args.noload_check_obj:
+                errs += check_noload_sections(args.objdump, obj, check_relocs=True)
+        if args.require_region_if_present:
+            errs += check_symbol_regions(args.nm, args.elf, regions, args.require_region_if_present)
+        if args.esp_direct_bin:
+            errs += check_esp_direct_bin(args.esp_direct_bin, irom_s)
+        if errs:
+            for e in errs:
+                print(f"ERROR: {e}", file=sys.stderr)
+            return 1
+        return 0
 
     flash_origin = args.flash_origin
     flash_size = args.flash_size
@@ -451,7 +575,7 @@ def main() -> int:
         args.nm, args.elf,
         flash_origin, flash_origin + flash_size,
         ram_origin, ram_origin + ram_size,
-        args.min_stack,
+        min_stack,
     )
     if args.objdump:
         errs += check_noload_sections(args.objdump, args.elf, check_relocs=False)

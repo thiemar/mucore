@@ -1,6 +1,6 @@
 # µcore (`thiemar/mucore`)
 
-Shared Cortex-M embedded firmware platform, HAL, build system, verification tooling, and project scaffolding for Thiemar and SFWA bare-metal boards.
+Shared Cortex-M (STM32) and RISC-V (ESP32-C3) embedded firmware platform, HAL, build system, verification tooling, and project scaffolding for Thiemar and SFWA bare-metal boards.
 
 ## What µcore Provides
 
@@ -11,18 +11,25 @@ Shared Cortex-M embedded firmware platform, HAL, build system, verification tool
   - `mucore/core/flash_store.hpp`: power-fail-safe CRC-32 ping-pong flash record persistence
   - `mucore/core/can_timing.hpp`: exact CAN nominal bit-timing solver (bxCAN and FDCAN)
 - **Hardware abstraction (`mucore::hal`, `mucore::platform`)**:
-  - Canonical interfaces (`CanBus`, `CanFrame`, `CanMode`, `can_status`, `CanFilter`, `CanErrorTracker`, `SpiDevice`, `I2cDevice`, `BlockDevice`, `UartPort`, `GpioOut`, `GpioIn`, `PpsCapture`, `FlashStorage`)
+  - Canonical interfaces (`CanBus`, `CanFrame`, `CanMode`, `can_status`, `CanFilter`, `CanErrorTracker`, `SpiDevice`, `I2cDevice`, `BlockDevice`, `UartPort`, `GpioOut`, `GpioIn`, `PpsCapture`, `FlashStorage`, `WifiMac`)
   - Deterministic host stand-in (`mucore::host`) with `MemoryFlash` and simulated clock/scheduler for ASan+UBSan unit tests
-- **Cortex-M architecture & STM32 chip drivers (`mucore::arch`, `mucore::stm32f3`, `mucore::stm32f4`, `mucore::stm32g4`, `mucore::stm32h7`)**:
+- **Cortex-M & RISC-V architecture runtime (`mucore::arch`)**:
+  - Architecture facade (`mucore/arch/{cpu,irq,fault}.hpp`) dispatching cleanly between Cortex-M4F/M7 (`mucore/arch/cortex_m/*`) and ESP32-C3 RISC-V RV32IMC (`mucore/arch/riscv32/*`)
   - Cortex-M4F and Cortex-M7 startup (incl. M7 MPU non-cacheable DMA region, ITCM/AXI init, I/D-Cache enable), RAM vector table (`mucore::irq`, `with_ceiling`), `.noinit` fault capture (`mucore::fault`), `_sbrk` heap guard
+  - ESP32-C3 RV32IMC startup (Direct Boot `0xaedb041d` × 2 header, boot WDT disarm, `.iram.text`/`.data`/`.bss` init, `__getreent()` static reent, `_sbrk` heap guard), vectored `mtvec` preemptive nested IRQ trampoline + priority-ceiling `with_ceiling()` via `CPU_INT_THRESH`, `.rtc_noinit` fault capture + reset, IRAM `__atomic_*` builtins, and 5-group `FROM_CPU_INTR0..3` + `SYSTIMER_TARGET2` scheduler backend
+- **STM32 chip drivers (`mucore::stm32f3`, `mucore::stm32f4`, `mucore::stm32g4`, `mucore::stm32h7`)**:
   - Shared bxCAN core (`mucore/chip/stm32_common/bxcan_core.hpp`) used by both `stm32f3` and `stm32f4` (hardware acceptance filters, standard+extended+remote frames, normal/listen-only/loopback modes, optional transceiver silent pin, TX timestamps, `ABOM`, `TXFP`, status flags)
   - Full bare-metal drivers for STM32F3 (`CAN`, `SPI`, `USART`, `TIM2`+1PPS, `TIM6`, `IWDG`, flash), STM32F4 (`CAN1`, `SPI`, `TIM7`, `IWDG`, flash), STM32G4 (`SPI`, `USART`/`LPUART`, `USB FS` TinyUSB, `EXTI`, `TIM7`, `IWDG`, flash), and STM32H7 (`FDCAN` with bus-off recovery, `SPI`, `I2C`, `SDMMC` IDMA, `USB OTG` TinyUSB, debug `USART`, `TIM7`)
-- **µBL bootloader integration (`mucore::mubl`)**:
-  - Wraps `third_party/mubl/app/mubl_app.h`, using `MUBL_DEFINE_APP_DESCRIPTOR` and `const volatile` `mubl_app_image_crc()` so post-link CRCs are never constant-folded
-  - Builds µBL, derives `memory.ld` from `boards/<board>/mubl/board.h`, stamps `.bin`, generates `.apj`, optional DroneCAN-named `.bin`, and combined factory image
+- **ESP32-C3 bare-metal drivers & zero-heap Wi-Fi (`mucore::esp32c3`, `mucore::wifi`)**:
+  - Core drivers: 40 MHz XTAL + 480 MHz BBPLL -> 160 MHz CPU / 80 MHz APB clock, GPIO/IO_MUX with flash-pin guards (`GPIO12..17`), 16 MHz `SYSTIMER` timebase + 1 kHz tick, `TIMG0` MWDT, eFuse MAC `unique_id`, `UsbSerialJtag` (`hal::UartPort`), `TwaiCan` (`hal::CanBus` + optional TJA1051 silent pin + 13-bit BRP), IRAM-safe `SpiFlashStorage` (`hal::FlashStorage`), and HW AES-128 block accelerator
+  - Zero-RTOS, zero-heap Wi-Fi stack (`HAS_WIFI`): bare-metal `libphy.a` glue (`third_party/esp-phy-lib`), static-memory open Wi-Fi MAC DMA driver (`mucore::esp32c3::WifiMac`), and portable zero-heap 802.11g/n WPA2-PSK STA (`mucore::wifi::WifiSta`) with IEEE 802.11i PBKDF2-SHA1, PRF-384, RFC 3394 AES-KW, HW-accelerated AES-128-CCMP, GTK rotation, Vendor Action (ESP-NOW), and L2 Ethernet II framing
+  - Bring-up target for **Seeed Studio XIAO ESP32-C3 + TJA1051** in `tests/esp32c3_xiao/` (`TWAI_TX=D4/GPIO6`, `TWAI_RX=D5/GPIO7`, `CAN_SILENT=D3/GPIO5`)
+- **Bootloader & image packaging (`mucore::mubl`, `tools/esp_image.py`)**:
+  - STM32 µBL: wraps `third_party/mubl/app/mubl_app.h`, builds µBL, derives `memory.ld` from `boards/<board>/mubl/board.h`, stamps `.bin`, generates `.apj`, optional DroneCAN-named `.bin`, and combined factory image
+  - ESP32-C3 Direct Boot (`BOOTLOADER=esp`): flat `.bin` for flash offset `0x0` on Rev 3+ silicon, plus `tools/esp_image.py` for Direct Boot verification and `0xE9` image packing/verification
 - **Post-build verification & project init tooling (`tools/`)**:
-  - `tools/mucore.py init | sync-agents | doctor`
-  - `tools/check_float_only.py`, `tools/check_fault_vectors.py`, `tools/check_firmware.py`, `tools/combine_images.py`
+  - `tools/mucore.py init | sync-agents | doctor` (supports `stm32f3/f4/g4/h7` and `esp32c3`)
+  - `tools/check_float_only.py`, `tools/check_fault_vectors.py`, `tools/check_firmware.py`, `tools/combine_images.py`, `tools/esp_image.py`
   - Canonical agent rules & skills in `agents/` synced to `.agents/` (Antigravity) and `.claude/` (Claude Code)
 
 ## Quick Start
@@ -64,7 +71,20 @@ cmake -B build/sns001-r1 \
 cmake --build build/sns001-r1
 ```
 
-### 3. Sync agent rules & skills into a consumer repo
+### 3. Build the Seeed Studio XIAO ESP32-C3 bring-up target
+
+```bash
+# Non-Wi-Fi (~21 KB Direct Boot image) or with bare-metal libphy.a + WPA2-PSK STA (~92 KB):
+cmake -S tests/esp32c3_xiao -B build/xiao \
+    -DCMAKE_TOOLCHAIN_FILE=cmake/riscv32-esp-elf.cmake \
+    -DXIAO_ENABLE_WIFI=ON
+cmake --build build/xiao -j4
+
+# Flash flat Direct Boot image at offset 0x0 on ESP32-C3 Rev 3+:
+esptool.py --chip esp32c3 --port /dev/cu.usbmodem* write_flash 0x0 build/xiao/xiao_bringup.bin
+```
+
+### 4. Sync agent rules & skills into a consumer repo
 
 ```bash
 python3 third_party/mucore/tools/mucore.py sync-agents --target .

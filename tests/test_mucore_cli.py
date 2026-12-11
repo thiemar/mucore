@@ -75,6 +75,79 @@ class MucoreCliTest(unittest.TestCase):
             subprocess.run(["cmake", "--build", "--preset", "demo001-r1-swd"], cwd=str(proj), check=True)
             self.assertTrue((proj / "build" / "demo001-r1-swd" / "demo_sensor.elf").exists())
 
+    def test_init_esp32c3_builds(self) -> None:
+        doc = json.loads(
+            subprocess.check_output(
+                [sys.executable, str(MUCORE_CLI), "doctor", "--json-out"],
+                text=True,
+            )
+        )
+        with tempfile.TemporaryDirectory(prefix="mucore-init-esp32c3-") as tmp:
+            proj = Path(tmp) / "xiao-node"
+            res_out = subprocess.check_output(
+                [
+                    sys.executable,
+                    str(MUCORE_CLI),
+                    "init",
+                    str(proj),
+                    "--name",
+                    "xiao-node",
+                    "--board",
+                    "xiao-c3",
+                    "--chip",
+                    "esp32c3",
+                    "--board-id",
+                    "3204",
+                    "--mucore-path",
+                    str(MUCORE_ROOT),
+                    "--no-git",
+                ],
+                text=True,
+            )
+            res = json.loads(res_out)
+            self.assertEqual(res["chip"], "esp32c3")
+            self.assertEqual(res["mcu_define"], "ESP32C3")
+
+            # Single source of truth for board metadata & memory map.
+            board_h = proj / "boards" / "xiao-c3" / "mubl" / "board.h"
+            self.assertTrue(board_h.exists())
+            board_h_txt = board_h.read_text(encoding="utf-8")
+            self.assertIn("#define MUBL_BOARD_ID 3204", board_h_txt)
+            self.assertIn("#define MUCORE_CONFIG_FLASH_ORIGIN 0x3F0000", board_h_txt)
+
+            board_cpp_txt = (proj / "boards" / "xiao-c3" / "board.cpp").read_text(encoding="utf-8")
+            self.assertIn("MUCORE_CONFIG_FLASH_ORIGIN", board_cpp_txt)
+            self.assertNotIn("0x3F0000", board_cpp_txt)
+
+            cmake_txt = (proj / "CMakeLists.txt").read_text(encoding="utf-8")
+            self.assertNotIn("BOARD_ID ", cmake_txt)
+            self.assertNotIn("BOARD_NAME ", cmake_txt)
+
+            # Host tests always run.
+            subprocess.run(["cmake", "--preset", "host"], cwd=str(proj), check=True)
+            subprocess.run(["cmake", "--build", "--preset", "host"], cwd=str(proj), check=True)
+            subprocess.run(["ctest", "--preset", "host"], cwd=str(proj), check=True)
+
+            # Target ESP32-C3 build runs whenever riscv32-esp-elf is installed.
+            if doc.get("riscv_toolchain_dir"):
+                subprocess.run(["cmake", "--preset", "xiao-c3"], cwd=str(proj), check=True)
+                subprocess.run(["cmake", "--build", "--preset", "xiao-c3"], cwd=str(proj), check=True)
+                esp_build = proj / "build" / "xiao-c3"
+                self.assertTrue((esp_build / "xiao_node.elf").exists())
+                self.assertTrue((esp_build / "xiao_node.bin").exists())
+                mem_ld = (esp_build / "memory.ld").read_text(encoding="utf-8")
+                self.assertIn("0x3F0000", mem_ld)
+
+                # Changing memory layout in boards/xiao-c3/mubl/board.h must propagate to memory.ld.
+                board_h.write_text(
+                    board_h_txt.replace("0x3F0000", "0x3E0000").replace("(8 * 1024)", "(12 * 1024)"),
+                    encoding="utf-8",
+                )
+                subprocess.run(["cmake", "--build", "--preset", "xiao-c3"], cwd=str(proj), check=True)
+                mem_ld_updated = (esp_build / "memory.ld").read_text(encoding="utf-8")
+                self.assertIn("0x3E0000", mem_ld_updated)
+                self.assertIn("(12 * 1024)", mem_ld_updated)
+
 
 if __name__ == "__main__":
     unittest.main()
