@@ -47,6 +47,6 @@ Before scaffolding, confirm with the user:
        -D<PROJECT_UPPER>_BOARD=<board-slug>
    cmake --build build/<board-slug>
    ```
-   For a generic GD32E230, the standalone board preset produces ELF, BIN and Intel HEX. Select `--chip gd32e230 --board mtf-02p` for the 8 KiB UART µBL profile and its additional standalone SWD preset.
+   GD32E230 projects start with a standalone preset. A firmware project can add its own µBL board definition and select the `mubl` layout in a project preset.
    For µBL boards, confirm `check_float_only.py`, `check_fault_vectors.py`, `check_firmware.py`, and µBL size limits all pass.
 6. **Add domain logic** using the `add-board-and-driver` and `dronecan-node` skills.

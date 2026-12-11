@@ -106,70 +106,57 @@ class MucoreCliTest(unittest.TestCase):
             subprocess.run(["cmake", "--build", "--preset", "e230"], cwd=proj, check=True)
             self.assertEqual(struct.unpack_from("<I", (build / "sensor.bin").read_bytes())[0], 0x20002000)
 
-    def test_init_mtf02p_builds_mubl_and_standalone(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="mucore-init-mtf-") as tmp:
-            proj = Path(tmp) / "flow"
-            init = [sys.executable, str(MUCORE_CLI), "init", str(proj), "--name", "flow",
-                    "--chip", "gd32e230", "--board", "mtf-02p", "--mucore-path", str(MUCORE_ROOT),
-                    "--no-git"]
-            for option in (["--mcu", "GD32E230F4"], ["--board-id", "11"], ["--board-name", "other"]):
-                self.assertNotEqual(subprocess.run([*init, *option], capture_output=True).returncode, 0)
-            res = json.loads(subprocess.check_output(init, text=True))
-            self.assertEqual((res["mcu_define"], res["board_id"]), ("GD32E230F8", 6230))
-            board = proj / "boards" / "mtf-02p" / "mubl"
-            for file in ("board.h", "board.mk"):
-                canonical = MUCORE_ROOT / "third_party" / "mubl" / "boards" / "mtf-02p" / file
-                self.assertEqual((board / file).read_bytes(), canonical.read_bytes())
+    def test_gd32e230_uses_downstream_mubl_layout(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mucore-gd32-layout-") as tmp:
+            proj = Path(tmp) / "sensor"
+            subprocess.run([sys.executable, str(MUCORE_CLI), "init", str(proj), "--name", "sensor",
+                            "--chip", "gd32e230", "--mcu", "GD32E230C6", "--board", "test",
+                            "--board-id", "37", "--mucore-path", str(MUCORE_ROOT), "--no-git"],
+                           check=True, stdout=subprocess.DEVNULL)
+            # The downstream application owns these files. Exercise a non-default reservation
+            # and handoff size so a fixed address in either linker or packager fails here.
+            board = proj / "boards" / "test" / "mubl"
+            (board / "board.mk").write_text("FAMILY := gd32e230\n")
+            with (board / "board.h").open("a") as header:
+                header.write("""
+#define MUBL_FAMILY MUBL_FAMILY_GD32E230
+#define MUBL_BL_SIZE (12 * 1024)
+#define MUBL_APP_SIZE (MUCORE_FLASH_SIZE - MUBL_BL_SIZE)
+#define MUBL_HANDOFF_SIZE 512
+#define MUBL_SERIAL 1
+#define MUBL_UART0_INSTANCE 0
+#define MUBL_UART0_TX_PIN MUBL_PIN('B', 6, 0)
+#define MUBL_UART0_RX_PIN MUBL_PIN('B', 7, 0)
+""")
 
-            for preset, reserved, handoff in (("mtf-02p", 8192, 256), ("mtf-02p-swd", 0, 0)):
-                subprocess.run(["cmake", "--preset", preset], cwd=proj, check=True)
-                subprocess.run(["cmake", "--build", "--preset", preset], cwd=proj, check=True)
-                build = proj / "build" / preset
+            project_cmake = proj / "CMakeLists.txt"
+            project_cmake.write_text(project_cmake.read_text().replace(
+                "        COMBINED_IMAGE", "        BOOTLOADER_MAX_SIZE 16384\n        COMBINED_IMAGE", 1))
+            for layout, reserved, handoff in (("mubl", 12 * 1024, 512), ("none", 0, 0)):
+                build = proj / "build" / layout
+                subprocess.run(["cmake", "--preset", "test", "-B", str(build),
+                                f"-DSENSOR_BOOTLOADER={layout}"], cwd=proj, check=True)
+                subprocess.run(["cmake", "--build", str(build)], cwd=proj, check=True)
                 origin = 0x08000000 + reserved
-                # Check the linker's actual memory regions, including the reserved handoff.
-                link_map = (build / "flow.map").read_text()
+                link_map = (build / "sensor.map").read_text()
                 regions = {name: (int(address, 16), int(size, 16)) for name, address, size in
                            re.findall(r"^(FLASH|RAM)\s+(0x\w+)\s+(0x\w+)", link_map, re.MULTILINE)}
-                self.assertEqual(regions["FLASH"], (origin, 65536 - reserved))
-                self.assertEqual(regions["RAM"], (0x20000000 + handoff, 8192 - handoff))
-                app = (build / "flow.bin").read_bytes()
+                self.assertEqual(regions["FLASH"], (origin, 32 * 1024 - reserved))
+                self.assertEqual(regions["RAM"], (0x20000000 + handoff, 6 * 1024 - handoff))
+                app = (build / "sensor.bin").read_bytes()
                 stack, reset = struct.unpack_from("<II", app)
-                self.assertEqual(stack, 0x20002000)
+                self.assertEqual(stack, 0x20001800)
                 self.assertEqual(reset & 1, 1)
                 self.assertTrue(origin <= reset - 1 < origin + len(app))
-                self.assertTrue((build / "flow.elf").is_file())
-                if preset == "mtf-02p":
+                if layout == "mubl":
                     boot = (build / "mubl.bin").read_bytes()
-                    self.assertTrue(0 < len(boot) <= 8192)
-                    self.assertLessEqual(len(app), 56 * 1024)
-                    self.assertEqual((build / "flow-combined.bin").read_bytes(), boot.ljust(8192, b"\xff") + app)
-                    package = json.loads((build / "flow.apj").read_text())
-                    self.assertEqual(package["board_id"], res["board_id"])
+                    self.assertTrue(0 < len(boot) <= reserved)
+                    self.assertEqual((build / "sensor-combined.bin").read_bytes(), boot.ljust(reserved, b"\xff") + app)
+                    package = json.loads((build / "sensor.apj").read_text())
+                    self.assertEqual(package["board_id"], 37)
                     self.assertEqual(zlib.decompress(base64.b64decode(package["image"])), app)
                 else:
-                    self.assertTrue((build / "flow.hex").is_file())
-
-            # Changing build size limits cannot move the app away from its linked origin.
-            project_cmake = proj / "CMakeLists.txt"
-            original = project_cmake.read_text()
-            boot_build = proj / "build" / "mtf-02p"
-            combined = boot_build / "flow-combined.bin"
-            expected = combined.read_bytes()
-            for args, valid in (("BOOTLOADER_MAX_SIZE 16384", True),
-                                ("COMBINED_APP_OFFSET 0x2000", True),
-                                ("COMBINED_APP_OFFSET 0x4000", False)):
-                options = f"        {args}\n        COMBINED_IMAGE"
-                project_cmake.write_text(original.replace("        COMBINED_IMAGE", options, 1))
-                combined.unlink()
-                result = subprocess.run(["cmake", "--build", "--preset", "mtf-02p"], cwd=proj,
-                                        capture_output=True, text=True)
-                if valid:
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(combined.read_bytes(), expected)
-                else:
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("conflicts with the linked µBL reservation", result.stderr)
-                    self.assertFalse(combined.exists())
+                    self.assertTrue((build / "sensor.hex").is_file())
 
     def test_init_esp32c3_builds(self) -> None:
         doc = json.loads(

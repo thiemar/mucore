@@ -84,17 +84,9 @@ cmake --build --preset e230
 
 The preset emits a standalone ELF, BIN and Intel HEX linked at `0x08000000` with `BOOTLOADER none`. The scaffold defaults to GD32E230F4 (16 KiB flash, 4 KiB SRAM). Selecting an x6 or x8 part generates the corresponding memory sizes in `boards/e230/mubl/board.h`. The scaffold leaves application pins unconfigured.
 
-The `mtf-02p` board profile builds a UART-updatable application for the MicoAir MTF-02P.
+To build a UART-updatable GD32E230 application, add the µBL configuration to the firmware project's `boards/<board>/mubl/` directory. Set `FAMILY := gd32e230` in `board.mk`. In `board.h`, define the board identity, flash reservation and application size, RAM base and size, and the USART0 pins.
 
-```bash
-python3 tools/mucore.py init ../mtf-node --name mtf-node --chip gd32e230 --board mtf-02p --submodule
-cd ../mtf-node
-git submodule update --init --recursive
-cmake --preset mtf-02p
-cmake --build --preset mtf-02p
-```
-
-This copies the pinned µBL board definition into `boards/mtf-02p/mubl/`. µBL occupies the first 8 KiB of flash. The application starts at `0x08002000`, has 56 KiB for code, and leaves the first 256 bytes of SRAM for the handoff. The x8 layout reflects measured 8 KiB SRAM and inferred 64 KiB flash on the tested board. The build produces a stamped application BIN and APJ for UART updates and a combined BIN for initial installation. The separate `mtf-02p-swd` preset builds a standalone image at `0x08000000`.
+Select `<PROJECT>_BOOTLOADER=mubl` in a project preset or pass `BOOTLOADER mubl` to `mucore_add_firmware()`. The build derives the application origin and reserved handoff RAM from that board header and produces the bootloader, stamped application BIN and UART-update APJ. `COMBINED_IMAGE` also produces a combined image padded to the bootloader reservation. Use `BOOTLOADER none` for a standalone build.
 
 The Cortex-M23 uses a soft-float ABI and four hardware interrupt priorities. Priority ceilings mask configurable interrupts for the duration of the critical section. Lower-rate scheduler groups share the lowest hardware priority by default. Groups 1 through 5 reserve the LVD, RTC, FMC, RCU and ADC/CMP interrupt lines respectively when attached. See the [GD32E23x user manual](https://www.gd32mcu.com/data/documents/userManual/GD32E23x_User_Manual_Rev2.6.pdf).
 
