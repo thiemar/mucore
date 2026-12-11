@@ -2,6 +2,7 @@
 #include "chip_defs.hpp"
 #include "mucore/arch/cortex_m/irq.hpp"
 #include "mucore/core/scheduler.hpp"
+#include "mucore/hal/platform.hpp"
 
 namespace mucore::sched::backend {
 
@@ -17,17 +18,21 @@ constexpr irq::Handler handlers[max_groups] = {
     group_isr<3>, group_isr<4>, group_isr<5>,
 };
 
+#if (__CORTEX_M != 23)
 uint32_t cycles_us = 1;
+#endif
 
 }  // namespace
 
 void attach(unsigned g, uint8_t priority) {
+#if (__CORTEX_M != 23)
   CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
 #if (__CORTEX_M == 7)
   DWT->LAR = 0xC5ACCE55U;
 #endif
   DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
   cycles_us = SystemCoreClock / 1000000U;
+#endif
   irq::attach(chip::sched_irqs[g - 1U], handlers[g], priority);
 }
 
@@ -40,7 +45,13 @@ bool busy(unsigned g) {
   return NVIC_GetPendingIRQ(n) != 0 || NVIC_GetActive(n) != 0;
 }
 
+#if (__CORTEX_M == 23)
+// The M23 has no DWT cycle counter. Scheduler intervals use microseconds.
+uint32_t cycles() { return static_cast<uint32_t>(platform::time_us()); }
+uint32_t cycles_per_us() { return 1U; }
+#else
 uint32_t cycles() { return DWT->CYCCNT; }
 uint32_t cycles_per_us() { return cycles_us; }
+#endif
 
 }  // namespace mucore::sched::backend

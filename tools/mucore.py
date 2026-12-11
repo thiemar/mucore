@@ -190,12 +190,22 @@ def sync_agents(target_dir: Path | None = None, mucore_root: Path | None = None)
     }
 
 
+DEFAULT_MCUS = {
+    "stm32f3": "STM32F302x8",
+    "stm32f4": "STM32F446xx",
+    "stm32g4": "STM32G431xx",
+    "stm32h7": "STM32H743xx",
+    "esp32c3": "ESP32C3",
+    "gd32e230": "GD32E230F4",
+}
+
+
 def init_firmware_repo(
     target_dir: Path,
     project_name: str,
     board_slug: str,
     chip: str = "stm32f3",
-    mcu_define: str = "STM32F302x8",
+    mcu_define: str | None = None,
     board_name: str | None = None,
     board_id: int = 3099,
     mucore_root: Path | None = None,
@@ -204,7 +214,7 @@ def init_firmware_repo(
     mucore_path_override: str | None = None,
     init_git: bool = True,
 ) -> dict[str, Any]:
-    """Scaffold a new µcore firmware repository wired for host tests and µBL/STM32 builds."""
+    """Scaffold a new µcore firmware repository wired for host tests and target builds."""
     root = (mucore_root or repo_root()).resolve()
     target = target_dir.expanduser().resolve()
     proj_slug = _slugify(project_name)
@@ -228,6 +238,7 @@ def init_firmware_repo(
 
     mucore_rel = _posix_relpath(root, target, fallback="../mucore")
 
+    mcu_define = mcu_define or DEFAULT_MCUS[chip]
     mubl_family_lower = chip.removeprefix("stm32") if chip.startswith("stm32") else chip
 
     replacements = {
@@ -237,7 +248,8 @@ def init_firmware_repo(
         "{{PROJECT_UPPER}}": proj_upper,
         "{{BOARD_SLUG}}": b_slug,
         "{{CHIP}}": chip,
-        "{{DEFAULT_BOOTLOADER}}": "esp" if chip == "esp32c3" else "mubl",
+        "{{DEFAULT_BOOTLOADER}}": {"esp32c3": "esp", "gd32e230": "none"}.get(chip, "mubl"),
+        "{{FIRMWARE_PRESETS}}": b_slug if chip == "gd32e230" else f"{b_slug}, {b_slug}-swd",
         "{{MUBL_FAMILY_LOWER}}": mubl_family_lower,
         "{{MCU_DEFINE}}": mcu_define,
         "{{BOARD_NAME}}": dc_board_name,
@@ -250,16 +262,31 @@ def init_firmware_repo(
         "{{MUCORE_URL}}": mucore_url,
     }
 
+    if chip == "gd32e230":
+        # Density digit in the GD32E230xx datasheet ordering code, e.g. F8 or F8P6.
+        part = re.fullmatch(r"GD32E230[CFGK]([468])(?:[PTUV][67](?:TR)?)?", mcu_define)
+        if not part:
+            raise ValueError(f"Unrecognized GD32E230 part {mcu_define!r}; specify a part such as GD32E230F8P6")
+        flash_kib, ram_kib = {"4": (16, 4), "6": (32, 6), "8": (64, 8)}[part[1]]
+        replacements.update({"{{FLASH_KIB}}": str(flash_kib), "{{RAM_KIB}}": str(ram_kib)})
+
     template_dir = root / "templates" / "firmware"
     target.mkdir(parents=True, exist_ok=True)
     created_files: list[str] = []
 
     for src in sorted(template_dir.rglob("*")):
         rel_raw = str(src.relative_to(template_dir))
-        if chip == "esp32c3" and (
+        if chip in ("esp32c3", "gd32e230") and (
             rel_raw.endswith("board.mk.tmpl") or rel_raw.endswith("openocd.cfg.tmpl")
         ):
             continue
+        if chip == "gd32e230":
+            if rel_raw in ("src/app/app.hpp.tmpl", "src/app/can_task.cpp.tmpl",
+                           "src/app/status_task.cpp.tmpl", "tools/gen_dronecan.sh.tmpl"):
+                continue
+            override = root / "templates" / "gd32e230" / rel_raw
+            if override.is_file():
+                src = override
         rel_str = rel_raw
         for k, v in replacements.items():
             rel_str = rel_str.replace(k, v)
@@ -448,7 +475,7 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument(
         "--chip",
         default="stm32f3",
-        choices=["stm32f3", "stm32f4", "stm32g4", "stm32h7", "esp32c3"],
+        choices=DEFAULT_MCUS,
         help="MCU family (default: stm32f3)",
     )
     p_init.add_argument(
@@ -488,27 +515,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "init":
-        default_mcus = {
-            "stm32f3": "STM32F302x8",
-            "stm32f4": "STM32F446xx",
-            "stm32g4": "STM32G431xx",
-            "stm32h7": "STM32H743xx",
-            "esp32c3": "ESP32C3",
-        }
-        mcu_define = args.mcu or default_mcus[args.chip]
-        res = init_firmware_repo(
-            target_dir=args.target_dir,
-            project_name=args.name,
-            board_slug=args.board,
-            chip=args.chip,
-            mcu_define=mcu_define,
-            board_name=args.board_name,
-            board_id=args.board_id,
-            mucore_url=args.mucore_url,
-            add_submodule=args.submodule,
-            mucore_path_override=args.mucore_path,
-            init_git=not args.no_git,
-        )
+        try:
+            res = init_firmware_repo(
+                target_dir=args.target_dir,
+                project_name=args.name,
+                board_slug=args.board,
+                chip=args.chip,
+                mcu_define=args.mcu,
+                board_name=args.board_name,
+                board_id=args.board_id,
+                mucore_url=args.mucore_url,
+                add_submodule=args.submodule,
+                mucore_path_override=args.mucore_path,
+                init_git=not args.no_git,
+            )
+        except ValueError as error:
+            p_init.error(str(error))
         print(json.dumps(res, indent=2))
         return 0
 

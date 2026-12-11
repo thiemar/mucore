@@ -7,11 +7,13 @@ namespace mucore::fault {
 
 struct Record {
   uint32_t magic;
-  uint32_t type;  // 3=HardFault, 4=MemManage, 5=BusFault, 6=UsageFault
+  uint32_t type;  // Architectural exception number (e.g. 3 = HardFault).
   uint32_t pc;
   uint32_t lr;
   uint32_t psr;
   uint32_t sp;
+  // Cortex-M23 has no configurable fault status/address registers. These four
+  // fields are zero in its retained records.
   uint32_t cfsr;
   uint32_t hfsr;
   uint32_t mmfar;
@@ -26,7 +28,8 @@ const Record* last();
 // (including BusFault escalated to HardFault when PRIMASK=1, e.g. STM32H743
 // double-bit flash ECC read error) without invoking mucore_on_fault() or
 // resetting the MCU. Returns true and stores the read word in `out` on
-// success, or false and zeroes `out` if a BusFault occurred on the access.
+// success, or false and zeroes `out` if the access faults. Cortex-M23 can
+// recover only when the HardFault frame identifies the load instruction.
 bool guarded_read_u32(const volatile uint32_t* addr, uint32_t& out);
 
 extern "C" {

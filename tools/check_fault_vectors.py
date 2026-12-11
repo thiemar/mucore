@@ -145,16 +145,25 @@ def main() -> int:
         print(f"ERROR: .isr_vector has only {len(vectors)} entries", file=sys.stderr)
         return 1
 
+    header = subprocess.check_output([args.objdump, "-f", args.elf], text=True)
+    baseline = re.search(r"architecture:\s*armv8-m\.base\b", header) is not None
+    faults = {3: EXPECTED_FAULTS[3]} if baseline else EXPECTED_FAULTS
+    # The GD32E230 has no Security Extension or DebugMonitor.
+    reserved = {4, 5, 6, 7, 8, 9, 10, 12, 13} if baseline else set()
     errors: list[str] = []
     for idx, entry in enumerate(vectors[2:], start=2):
+        if idx in reserved and entry != 0:
+            errors.append(f"reserved vector {idx} must be zero")
         if entry == 0:
+            if idx in faults:
+                errors.append(f"vector {idx} is zero, expected {faults[idx]}")
             continue
         target = entry & ~1
         name = by_addr.get(target, f"0x{target:08x}")
-        if idx in EXPECTED_FAULTS:
-            expected_addr = by_name.get(EXPECTED_FAULTS[idx])
-            if expected_addr is None or target != expected_addr:
-                errors.append(f"vector {idx} -> {name}, expected {EXPECTED_FAULTS[idx]}")
+        if idx in faults:
+            expected_addr = by_name.get(faults[idx])
+            if expected_addr is None or target != expected_addr or (entry & 1) == 0:
+                errors.append(f"vector {idx} -> {name}, expected Thumb handler {faults[idx]}")
         if target in loops:
             errors.append(f"vector {idx} -> {name}, which spins in a self-loop")
 

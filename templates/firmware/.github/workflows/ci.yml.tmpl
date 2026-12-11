@@ -66,7 +66,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        preset: [{{BOARD_SLUG}}, {{BOARD_SLUG}}-swd]
+        preset: [{{FIRMWARE_PRESETS}}]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -78,5 +78,5 @@ jobs:
       - name: Configure
         run: cmake --preset ${{ matrix.preset }}
 
-      - name: Build firmware and bootloader
+      - name: Build firmware
         run: cmake --build --preset ${{ matrix.preset }} -j4

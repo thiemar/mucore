@@ -1,4 +1,4 @@
-# Reusable firmware image builder for µcore projects (STM32F3/F4/G4/H7 and ESP32-C3):
+# Reusable firmware image builder for µcore projects (STM32F3/F4/G4/H7, GD32E230, and ESP32-C3):
 #   - Supports boards with local boards/<board>/mubl/board.h (generating memory.ld and optionally
 #     building µBL + combined factory image), external µBL metadata in board.cmake, and ESP32-C3
 #     mask-ROM Direct Boot / 0xE9 builds.
@@ -28,12 +28,17 @@ function(mucore_add_firmware)
     if(NOT FW_BOOTLOADER)
         if(FW_CHIP STREQUAL "esp32c3")
             set(FW_BOOTLOADER "esp")
+        elseif(FW_CHIP STREQUAL "gd32e230")
+            set(FW_BOOTLOADER "none")
         else()
             set(FW_BOOTLOADER "mubl")
         endif()
     endif()
     if(NOT FW_BOOTLOADER STREQUAL "mubl" AND NOT FW_BOOTLOADER STREQUAL "none" AND NOT FW_BOOTLOADER STREQUAL "esp")
         message(FATAL_ERROR "mucore_add_firmware: BOOTLOADER must be mubl, none, or esp (got '${FW_BOOTLOADER}')")
+    endif()
+    if(FW_CHIP STREQUAL "gd32e230" AND NOT FW_BOOTLOADER STREQUAL "none")
+        message(FATAL_ERROR "GD32E230 supports only the standalone layout (BOOTLOADER none)")
     endif()
     if(NOT FW_DEVICE)
         set(FW_DEVICE "${MUCORE_DEVICE}")
@@ -145,7 +150,7 @@ function(mucore_add_firmware)
         endif()
     endif()
 
-    # Generate memory.ld for chips whose linker script includes it (STM32F3, STM32G4, ESP32-C3).
+    # Generate memory.ld for chips whose linker script includes it.
     set(_memory_ld "${CMAKE_BINARY_DIR}/memory.ld")
     set(_use_memory_ld FALSE)
     set(_need_memory_ld_dep FALSE)
@@ -178,21 +183,33 @@ function(mucore_add_firmware)
                 "}\n")
         endif()
         set(MUCORE_MEMORY_INCLUDE "INCLUDE \"${_memory_ld}\"")
-    elseif(FW_CHIP STREQUAL "esp32c3")
+    elseif(FW_CHIP STREQUAL "gd32e230" OR FW_CHIP STREQUAL "esp32c3")
         set(_use_memory_ld TRUE)
-        if(_has_mubl_board_h AND NOT FW_FLASH_SIZE AND NOT FW_IRAM_SIZE)
-            set(_esp_wifi_int 0)
-            if(MUCORE_HAS_WIFI)
-                set(_esp_wifi_int 1)
+        set(_memory_cpp_args "")
+        set(_memory_from_header FALSE)
+        if(FW_CHIP STREQUAL "esp32c3" AND _has_mubl_board_h AND NOT FW_FLASH_SIZE AND NOT FW_IRAM_SIZE)
+            set(_memory_from_header TRUE)
+            set(_memory_cpp_args -DMUCORE_HAS_WIFI=$<BOOL:${MUCORE_HAS_WIFI}>)
+        elseif(FW_CHIP STREQUAL "gd32e230")
+            if(MUCORE_FLASH_SIZE AND MUCORE_RAM_SIZE)
+                file(WRITE "${_memory_ld}"
+                    "MEMORY\n{\n"
+                    "    FLASH (rx) : ORIGIN = ${MUCORE_FLASH_ORIGIN}, LENGTH = ${MUCORE_FLASH_SIZE}\n"
+                    "    RAM   (rw) : ORIGIN = 0x20000000, LENGTH = ${MUCORE_RAM_SIZE}\n"
+                    "}\n")
+                set(MUCORE_MEMORY_INCLUDE "INCLUDE \"${_memory_ld}\"")
+            elseif(_has_mubl_board_h AND NOT MUCORE_FLASH_SIZE AND NOT MUCORE_RAM_SIZE)
+                set(_memory_from_header TRUE)
+            else()
+                message(FATAL_ERROR "GD32E230 needs boards/${FW_BOARD}/mubl/board.h or both FLASH_SIZE and RAM_SIZE")
             endif()
+        endif()
+        if(_memory_from_header)
+            set(_memory_source "${MUCORE_ROOT}/src/mucore/chip/${FW_CHIP}/memory.ld.S")
             add_custom_command(OUTPUT "${_memory_ld}"
-                COMMAND ${CMAKE_C_COMPILER} -E -P -x c
-                        -DMUCORE_HAS_WIFI=${_esp_wifi_int}
-                        -I "${_mubl_board_dir}"
-                        "${MUCORE_ROOT}/src/mucore/chip/esp32c3/memory.ld.S"
-                        -o "${_memory_ld}"
-                DEPENDS "${MUCORE_ROOT}/src/mucore/chip/esp32c3/memory.ld.S"
-                        "${_mubl_board_dir}/board.h"
+                COMMAND ${CMAKE_C_COMPILER} -E -P -x c ${_memory_cpp_args}
+                        -I "${_mubl_board_dir}" "${_memory_source}" -o "${_memory_ld}"
+                DEPENDS "${_memory_source}" "${_mubl_board_dir}/board.h"
                 COMMENT "Generating memory.ld from ${FW_BOARD}/mubl/board.h"
                 VERBATIM
             )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import struct
 import subprocess
 import sys
 import tempfile
@@ -74,6 +75,33 @@ class MucoreCliTest(unittest.TestCase):
             subprocess.run(["cmake", "--preset", "demo001-r1-swd"], cwd=str(proj), check=True)
             subprocess.run(["cmake", "--build", "--preset", "demo001-r1-swd"], cwd=str(proj), check=True)
             self.assertTrue((proj / "build" / "demo001-r1-swd" / "demo_sensor.elf").exists())
+
+    def test_init_gd32e230_builds_standalone(self) -> None:
+        # The smallest density exercises the RAM vector table and stack reservation.
+        with tempfile.TemporaryDirectory(prefix="mucore-init-gd32-") as tmp:
+            proj = Path(tmp) / "sensor"
+            init = [sys.executable, str(MUCORE_CLI), "init", str(proj), "--name", "sensor",
+                    "--board", "e230", "--chip", "gd32e230", "--mucore-path", str(MUCORE_ROOT),
+                    "--no-git"]
+            result = json.loads(subprocess.check_output(init, text=True))
+            self.assertEqual(result["mcu_define"], "GD32E230F4")
+            subprocess.run(["cmake", "--preset", "e230"], cwd=proj, check=True)
+            subprocess.run(["cmake", "--build", "--preset", "e230"], cwd=proj, check=True)
+            build = proj / "build" / "e230"
+            self.assertTrue((build / "sensor.elf").is_file())
+            self.assertTrue((build / "sensor.hex").is_file())
+            image = (build / "sensor.bin").read_bytes()
+            stack, reset = struct.unpack_from("<II", image)
+            self.assertEqual(stack, 0x20001000)
+            self.assertLessEqual(len(image), 16 * 1024)
+            self.assertEqual(reset & 1, 1)
+            self.assertLess(reset - 0x08000000, len(image))
+            self.assertGreaterEqual(reset, 0x08000000)
+
+            # Regenerating the board for a different density must also relink an existing build.
+            subprocess.run([*init, "--mcu", "GD32E230F8P6"], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["cmake", "--build", "--preset", "e230"], cwd=proj, check=True)
+            self.assertEqual(struct.unpack_from("<I", (build / "sensor.bin").read_bytes())[0], 0x20002000)
 
     def test_init_esp32c3_builds(self) -> None:
         doc = json.loads(

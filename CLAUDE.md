@@ -6,7 +6,7 @@ These rules apply across `thiemar/mucore` (**µcore**) and every firmware reposi
 
 ## Engineering Invariants
 
-1. **Single-precision float only on Cortex-M4F / Cortex-M7 / ESP32-C3.** Always use `float`, `f`-suffixed literals (`0.0f`, `1.0f`), and single-precision math (`std::fabs`, `std::sqrt` on `float`). Every firmware target runs `tools/check_float_only.py` post-build and fails if any `.f64`, `f*.d`, `__aeabi_d*`, or `__*df*` helper enters µcore or application code (precompiled vendor `libphy.a` internal helpers are exempted via `--ignore-archive`).
+1. **Single-precision float only on all embedded targets.** Always use `float`, `f`-suffixed literals (`0.0f`, `1.0f`), and single-precision math (`std::fabs`, `std::sqrt` on `float`). Every firmware target runs `tools/check_float_only.py` post-build and fails if any `.f64`, `f*.d`, `__aeabi_d*`, or `__*df*` helper enters µcore or application code (precompiled vendor `libphy.a` internal helpers are exempted via `--ignore-archive`).
 2. **No dynamic allocation, no exceptions, no RTTI.** `_sbrk` fails by design. Use static storage, `mucore::SpscRing<T, N>`, and `mucore::ByteRing<N>` across ISR and rate-group boundaries.
 3. **No infinite loops in fault or default vectors.** All fault/exception vectors must capture the fault record into `.noinit` (Cortex-M) or `.rtc_noinit` (ESP32-C3) RAM and trigger a hardware reset. Verified on every build by `tools/check_fault_vectors.py`.
 4. **Single source of truth for board identity and memory map.** Define `MUBL_BOARD_NAME`, `MUBL_BOARD_ID`, `MUBL_HW_VERSION_*`, flash partitions, and RAM sizes once in `boards/<board>/mubl/board.h`. Never hardcode duplicate flash origins in CMake or C++.

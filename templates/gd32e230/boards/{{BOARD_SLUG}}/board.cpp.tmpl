@@ -1,0 +1,14 @@
+#include "board/board.hpp"
+
+#include "mucore/chip/gd32e230/chip.hpp"
+
+namespace {{PROJECT_IDENT}}::board {
+
+void init() {
+  mucore::gd32e230::clock::init();
+  mucore::gd32e230::timebase::init();
+}
+
+void start_tick() { mucore::gd32e230::timebase::start_tick(); }
+
+}  // namespace {{PROJECT_IDENT}}::board
