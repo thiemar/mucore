@@ -1,6 +1,4 @@
-// Cortex-M startup and vector table (Cortex-M4F and Cortex-M7). µBL starts the
-// application as if from reset (VTOR at image base, clocks on HSI, all NVIC
-// interrupts disabled).
+// Cortex-M23, Cortex-M4F and Cortex-M7 reset startup and vector table.
 #include <cstdint>
 
 #include "cmsis_device.h"
@@ -74,12 +72,14 @@ extern "C" [[noreturn]] void Reset_Handler() {
   mucore::fault::check_previous();
   mucore::irq::init();
 
+#if (__CORTEX_M != 23)
   CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
 #if (__CORTEX_M == 7)
   DWT->LAR = 0xC5ACCE55U;
 #endif
   DWT->CYCCNT = 0U;
   DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+#endif
 
 #if (__CORTEX_M == 7)
   mpu_dma_region();
@@ -87,9 +87,11 @@ extern "C" [[noreturn]] void Reset_Handler() {
   SCB_EnableDCache();
 #endif
 
+#if (__CORTEX_M != 23)
   SCB->SHCSR |= SCB_SHCSR_MEMFAULTENA_Msk | SCB_SHCSR_BUSFAULTENA_Msk |
                 SCB_SHCSR_USGFAULTENA_Msk;
   SCB->CCR |= SCB_CCR_DIV_0_TRP_Msk;
+#endif
 
   for (auto f = __preinit_array_start; f < __preinit_array_end; f++) (*f)();
   for (auto f = __init_array_start; f < __init_array_end; f++) (*f)();
@@ -97,20 +99,28 @@ extern "C" [[noreturn]] void Reset_Handler() {
   NVIC_SystemReset();
 }
 
+#if (__CORTEX_M == 23)
+extern "C" __attribute__((naked)) void Default_Handler() {
+  __asm volatile("ldr r0, =hard_fault_entry\n bx r0");
+}
+#else
 extern "C" void Default_Handler() {
   __disable_irq();
   mucore::fault::mucore_on_fault();
   NVIC_SystemReset();
 }
+#endif
 
-extern "C" void NMI_Handler() __attribute__((weak, alias("Default_Handler")));
-extern "C" void SVC_Handler() __attribute__((weak, alias("Default_Handler")));
+extern "C" void NMI_Handler()
+    __attribute__((weak, nothrow, alias("Default_Handler")));
+extern "C" void SVC_Handler()
+    __attribute__((weak, nothrow, alias("Default_Handler")));
 extern "C" void DebugMon_Handler()
-    __attribute__((weak, alias("Default_Handler")));
+    __attribute__((weak, nothrow, alias("Default_Handler")));
 extern "C" void PendSV_Handler()
-    __attribute__((weak, alias("Default_Handler")));
+    __attribute__((weak, nothrow, alias("Default_Handler")));
 extern "C" void SysTick_Handler()
-    __attribute__((weak, alias("Default_Handler")));
+    __attribute__((weak, nothrow, alias("Default_Handler")));
 
 using Vector = void (*)();
 
@@ -120,15 +130,25 @@ const Vector vector_table[16] = {
     Reset_Handler,
     NMI_Handler,
     mucore::fault::hard_fault_entry,
+#if (__CORTEX_M == 23)
+    nullptr,
+    nullptr,
+    nullptr,
+#else
     mucore::fault::mem_manage_entry,
     mucore::fault::bus_fault_entry,
     mucore::fault::usage_fault_entry,
+#endif
     nullptr,
     nullptr,
     nullptr,
     nullptr,
     SVC_Handler,
+#if (__CORTEX_M == 23)
+    nullptr,
+#else
     DebugMon_Handler,
+#endif
     nullptr,
     PendSV_Handler,
     SysTick_Handler,

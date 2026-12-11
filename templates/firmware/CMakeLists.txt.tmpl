@@ -42,6 +42,22 @@ if({{PROJECT_UPPER}}_CHIP STREQUAL "host")
     target_compile_options({{PROJECT_IDENT}}_core PRIVATE ${MUCORE_HOST_SANITIZERS})
     enable_testing()
     add_subdirectory(tests)
+elseif({{PROJECT_UPPER}}_CHIP STREQUAL "gd32e230")
+    mucore_add_firmware(
+        TARGET {{PROJECT_IDENT}}
+        BOARD "${{{PROJECT_UPPER}}_BOARD}"
+        BOARD_DIR "${{{PROJECT_UPPER}}_BOARD_DIR}"
+        BOOTLOADER "${{{PROJECT_UPPER}}_BOOTLOADER}"
+        CHIP "${{{PROJECT_UPPER}}_CHIP}"
+        DEVICE "${{{PROJECT_UPPER}}_DEVICE}"
+        VERSION_MAJOR ${PROJECT_VERSION_MAJOR}
+        VERSION_MINOR ${PROJECT_VERSION_MINOR}
+        GIT_SHORT "${{{PROJECT_UPPER}}_GIT_SHORT}"
+        INCLUDE_DIRS "${{{PROJECT_UPPER}}_ROOT}/src"
+        LIBRARIES {{PROJECT_IDENT}}_core
+        SOURCES "${{{PROJECT_UPPER}}_BOARD_DIR}/board.cpp" src/app/main.cpp
+        COMBINED_IMAGE
+    )
 elseif({{PROJECT_UPPER}}_CHIP STREQUAL "esp32c3")
     set(_wifi_flag "")
     if({{PROJECT_UPPER}}_HAS_WIFI)

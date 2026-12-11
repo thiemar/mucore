@@ -119,6 +119,22 @@ class CheckFirmwareExprTest(unittest.TestCase):
 
 
 class CombineImagesTest(unittest.TestCase):
+    def test_offset_must_match_linked_reservation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bl.bin").write_bytes(b"BL")
+            (root / "app.bin").write_bytes(b"APP")
+            (root / "mubl.ld").write_text("FLASH (rx) : ORIGIN = 0x08000000, LENGTH = 3 * 16\n")
+            output = root / "image.bin"
+            command = [sys.executable, str(TOOLS_DIR / "combine_images.py"), "--bootloader", "bl.bin",
+                       "--app", "app.bin", "--bootloader-layout", "mubl.ld", "--output", str(output)]
+            result = subprocess.run([*command, "--app-offset", "32"], cwd=root, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("conflicts with the linked µBL reservation", result.stderr)
+            self.assertFalse(output.exists())
+            subprocess.run([*command, "--app-offset", "48"], cwd=root, check=True)
+            self.assertEqual(output.read_bytes(), b"BL".ljust(48, b"\xff") + b"APP")
+
     def test_combine_padding_and_overflow_rejection(self) -> None:
         script = TOOLS_DIR / "combine_images.py"
         with tempfile.TemporaryDirectory() as tmp:

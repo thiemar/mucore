@@ -43,6 +43,10 @@ void set_handler(int n, Handler handler) {
 }
 
 void enable(int n, uint8_t priority) {
+#if (__CORTEX_M == 23)
+  constexpr uint8_t lowest = (1U << __NVIC_PRIO_BITS) - 1U;
+  if (priority > lowest) priority = lowest;
+#endif
   NVIC_SetPriority(static_cast<IRQn_Type>(n), priority);
   NVIC_ClearPendingIRQ(static_cast<IRQn_Type>(n));
   NVIC_EnableIRQ(static_cast<IRQn_Type>(n));

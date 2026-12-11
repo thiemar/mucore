@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and execute µcore's bare-metal Cortex-M4F verification suite under QEMU."""
+"""Build and execute µcore's bare-metal Cortex-M verification suites under QEMU."""
 
 from __future__ import annotations
 
@@ -52,9 +52,50 @@ def _find_qemu() -> str | None:
     return None
 
 
+def run_m23(arm_bin: Path, qemu: str, timeout: int) -> int:
+    # AN505 supplies an M33 core that can execute Armv8-M Baseline binaries.
+    # Exercise only architectural features implemented on the M23.
+    chip = MUCORE_ROOT / "src/mucore/chip/gd32e230"
+    arch = MUCORE_ROOT / "src/mucore/arch/cortex_m"
+    with tempfile.TemporaryDirectory(prefix="mucore-qemu-m23-") as tmp:
+        elf = Path(tmp) / "m23.elf"
+        script = Path(tmp) / "m23.ld"
+        memory = """MEMORY {
+            FLASH (rx) : ORIGIN = 0x10000000, LENGTH = 64K
+            RAM (rwx) : ORIGIN = 0x30000000, LENGTH = 4K
+        }"""
+        template = (chip / "gd32e230.ld.in").read_text()
+        script.write_text(template.replace("@MUCORE_MEMORY_INCLUDE@", memory)
+                          .replace("@MUCORE_MIN_STACK@", "512"))
+        subprocess.run([
+            arm_bin / "arm-none-eabi-g++", "-mcpu=cortex-m23", "-mthumb",
+            "-mfloat-abi=soft", "-std=c++17", "-Os", "-ffunction-sections",
+            "-fdata-sections", "-fno-exceptions", "-fno-rtti", "-nostartfiles",
+            "--specs=nano.specs", "--specs=nosys.specs", "-Wl,--gc-sections",
+            "-Wall", "-Wextra", "-Werror", f"-I{chip}", f"-I{CMSIS_INC}",
+            f"-I{MUCORE_ROOT / 'src'}", f"-T{script}",
+            *(arch / f"{name}.cpp" for name in ("startup", "irq", "fault", "sched_backend")),
+            MUCORE_ROOT / "src/mucore/core/scheduler.cpp", QEMU_DIR / "m23.cpp", "-o", elf,
+        ], check=True)
+        for check in ("check_fault_vectors.py", "check_float_only.py"):
+            subprocess.run([
+                sys.executable, TOOLS_DIR / check, "--objdump", arm_bin / "arm-none-eabi-objdump",
+                "--nm", arm_bin / "arm-none-eabi-nm", elf,
+            ], check=True)
+        result = subprocess.run([
+            qemu, "-M", "mps2-an505", "-nographic", "-serial", "none", "-monitor", "none",
+            "-semihosting-config", "enable=on,target=native", "-kernel", elf,
+        ], timeout=timeout, capture_output=True, text=True)
+        output = result.stdout + result.stderr
+        sys.stdout.write(output)
+        return 0 if result.returncode == 0 and "CORTEX_M23_CORE_PASS" in output else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--timeout", type=int, default=20, help="QEMU execution timeout in seconds")
+    ap.add_argument("--m23", action="store_true",
+                    help="exercise the Cortex-M23 runtime on the compatible AN505 core")
     args = ap.parse_args()
 
     arm_bin = _find_arm_bin()
@@ -65,6 +106,9 @@ def main() -> int:
     if qemu is None:
         print("ERROR: qemu-system-arm not found", file=sys.stderr)
         return 1
+
+    if args.m23:
+        return run_m23(arm_bin, qemu, args.timeout)
 
     gxx = str(arm_bin / "arm-none-eabi-g++")
     objcopy = str(arm_bin / "arm-none-eabi-objcopy")

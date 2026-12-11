@@ -25,8 +25,12 @@ set_tests_properties(test_mucore_cli PROPERTIES
     ENVIRONMENT "PATH=${_cmake_bin_dir}:$ENV{PATH}"
 )
 
-option(MUCORE_RUN_QEMU_TESTS "Run bare-metal Cortex-M4F QEMU verification via ctest" ON)
+option(MUCORE_RUN_QEMU_TESTS "Run bare-metal Cortex-M QEMU verification via ctest" ON)
 if(MUCORE_RUN_QEMU_TESTS)
+    add_test(
+        NAME test_qemu_cortex_m23
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/qemu/run_qemu.py" --m23
+    )
     add_test(
         NAME test_qemu_cortex_m4
         COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/qemu/run_qemu.py"

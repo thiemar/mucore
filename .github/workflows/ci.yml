@@ -62,7 +62,7 @@ jobs:
         run: ctest --test-dir build/host --output-on-failure
 
   qemu-cortex-m4:
-    name: Bare-metal Cortex-M4F verification under QEMU
+    name: Bare-metal Cortex-M verification under QEMU
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -75,6 +75,9 @@ jobs:
 
       - name: Build, verify ELF/descriptor, and run Cortex-M4F tests under QEMU
         run: python3 tests/qemu/run_qemu.py
+
+      - name: Build and run the Cortex-M23 core tests on the AN505 model
+        run: python3 tests/qemu/run_qemu.py --m23
 
   esp32c3-build:
     name: Bare-metal ESP32-C3 (RISC-V RV32IMC) non-Wi-Fi & Wi-Fi build checks

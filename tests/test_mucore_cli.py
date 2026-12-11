@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import re
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 MUCORE_ROOT = Path(__file__).resolve().parent.parent
@@ -74,6 +78,85 @@ class MucoreCliTest(unittest.TestCase):
             subprocess.run(["cmake", "--preset", "demo001-r1-swd"], cwd=str(proj), check=True)
             subprocess.run(["cmake", "--build", "--preset", "demo001-r1-swd"], cwd=str(proj), check=True)
             self.assertTrue((proj / "build" / "demo001-r1-swd" / "demo_sensor.elf").exists())
+
+    def test_init_gd32e230_builds_standalone(self) -> None:
+        # The smallest density exercises the RAM vector table and stack reservation.
+        with tempfile.TemporaryDirectory(prefix="mucore-init-gd32-") as tmp:
+            proj = Path(tmp) / "sensor"
+            init = [sys.executable, str(MUCORE_CLI), "init", str(proj), "--name", "sensor",
+                    "--board", "e230", "--chip", "gd32e230", "--mucore-path", str(MUCORE_ROOT),
+                    "--no-git"]
+            result = json.loads(subprocess.check_output(init, text=True))
+            self.assertEqual(result["mcu_define"], "GD32E230F4")
+            subprocess.run(["cmake", "--preset", "e230"], cwd=proj, check=True)
+            subprocess.run(["cmake", "--build", "--preset", "e230"], cwd=proj, check=True)
+            build = proj / "build" / "e230"
+            self.assertTrue((build / "sensor.elf").is_file())
+            self.assertTrue((build / "sensor.hex").is_file())
+            image = (build / "sensor.bin").read_bytes()
+            stack, reset = struct.unpack_from("<II", image)
+            self.assertEqual(stack, 0x20001000)
+            self.assertLessEqual(len(image), 16 * 1024)
+            self.assertEqual(reset & 1, 1)
+            self.assertLess(reset - 0x08000000, len(image))
+            self.assertGreaterEqual(reset, 0x08000000)
+
+            # Regenerating the board for a different density must also relink an existing build.
+            subprocess.run([*init, "--mcu", "GD32E230F8P6"], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["cmake", "--build", "--preset", "e230"], cwd=proj, check=True)
+            self.assertEqual(struct.unpack_from("<I", (build / "sensor.bin").read_bytes())[0], 0x20002000)
+
+    def test_gd32e230_uses_downstream_mubl_layout(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mucore-gd32-layout-") as tmp:
+            proj = Path(tmp) / "sensor"
+            subprocess.run([sys.executable, str(MUCORE_CLI), "init", str(proj), "--name", "sensor",
+                            "--chip", "gd32e230", "--mcu", "GD32E230C6", "--board", "test",
+                            "--board-id", "37", "--mucore-path", str(MUCORE_ROOT), "--no-git"],
+                           check=True, stdout=subprocess.DEVNULL)
+            # The downstream application owns these files. Exercise a non-default reservation
+            # and handoff size so a fixed address in either linker or packager fails here.
+            board = proj / "boards" / "test" / "mubl"
+            (board / "board.mk").write_text("FAMILY := gd32e230\n")
+            with (board / "board.h").open("a") as header:
+                header.write("""
+#define MUBL_FAMILY MUBL_FAMILY_GD32E230
+#define MUBL_BL_SIZE (12 * 1024)
+#define MUBL_APP_SIZE (MUCORE_FLASH_SIZE - MUBL_BL_SIZE)
+#define MUBL_HANDOFF_SIZE 512
+#define MUBL_SERIAL 1
+#define MUBL_UART0_INSTANCE 0
+#define MUBL_UART0_TX_PIN MUBL_PIN('B', 6, 0)
+#define MUBL_UART0_RX_PIN MUBL_PIN('B', 7, 0)
+""")
+
+            project_cmake = proj / "CMakeLists.txt"
+            project_cmake.write_text(project_cmake.read_text().replace(
+                "        COMBINED_IMAGE", "        BOOTLOADER_MAX_SIZE 16384\n        COMBINED_IMAGE", 1))
+            for layout, reserved, handoff in (("mubl", 12 * 1024, 512), ("none", 0, 0)):
+                build = proj / "build" / layout
+                subprocess.run(["cmake", "--preset", "test", "-B", str(build),
+                                f"-DSENSOR_BOOTLOADER={layout}"], cwd=proj, check=True)
+                subprocess.run(["cmake", "--build", str(build)], cwd=proj, check=True)
+                origin = 0x08000000 + reserved
+                link_map = (build / "sensor.map").read_text()
+                regions = {name: (int(address, 16), int(size, 16)) for name, address, size in
+                           re.findall(r"^(FLASH|RAM)\s+(0x\w+)\s+(0x\w+)", link_map, re.MULTILINE)}
+                self.assertEqual(regions["FLASH"], (origin, 32 * 1024 - reserved))
+                self.assertEqual(regions["RAM"], (0x20000000 + handoff, 6 * 1024 - handoff))
+                app = (build / "sensor.bin").read_bytes()
+                stack, reset = struct.unpack_from("<II", app)
+                self.assertEqual(stack, 0x20001800)
+                self.assertEqual(reset & 1, 1)
+                self.assertTrue(origin <= reset - 1 < origin + len(app))
+                if layout == "mubl":
+                    boot = (build / "mubl.bin").read_bytes()
+                    self.assertTrue(0 < len(boot) <= reserved)
+                    self.assertEqual((build / "sensor-combined.bin").read_bytes(), boot.ljust(reserved, b"\xff") + app)
+                    package = json.loads((build / "sensor.apj").read_text())
+                    self.assertEqual(package["board_id"], 37)
+                    self.assertEqual(zlib.decompress(base64.b64decode(package["image"])), app)
+                else:
+                    self.assertTrue((build / "sensor.hex").is_file())
 
     def test_init_esp32c3_builds(self) -> None:
         doc = json.loads(

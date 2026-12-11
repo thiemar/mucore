@@ -1,0 +1,45 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "host",
+      "displayName": "Host unit tests (ASan + UBSan)",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/host",
+      "cacheVariables": {
+        "{{PROJECT_UPPER}}_BOARD": "host",
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "{{BOARD_SLUG}}",
+      "displayName": "{{PROJECT_NAME}} ({{BOARD_SLUG}}, {{MCU_DEFINE}}, standalone)",
+      "generator": "Unix Makefiles",
+      "toolchainFile": "{{MUCORE_TOOLCHAIN_FILE}}",
+      "binaryDir": "${sourceDir}/build/{{BOARD_SLUG}}",
+      "cacheVariables": {
+        "{{PROJECT_UPPER}}_BOARD": "{{BOARD_SLUG}}",
+        "CMAKE_BUILD_TYPE": "MinSizeRel"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "host",
+      "configurePreset": "host"
+    },
+    {
+      "name": "{{BOARD_SLUG}}",
+      "configurePreset": "{{BOARD_SLUG}}"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "host",
+      "configurePreset": "host",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

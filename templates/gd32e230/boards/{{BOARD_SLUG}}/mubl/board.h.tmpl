@@ -1,0 +1,12 @@
+/* Identity and memory map for {{BOARD_NAME}} ({{MCU_DEFINE}}). */
+#pragma once
+
+#define MUBL_BOARD_NAME "{{BOARD_NAME}}"
+#define MUBL_BOARD_ID {{BOARD_ID}}
+#define MUBL_HW_VERSION_MAJOR 1
+#define MUBL_HW_VERSION_MINOR 0
+
+#define MUCORE_FLASH_ORIGIN 0x08000000
+#define MUCORE_FLASH_SIZE ({{FLASH_KIB}} * 1024)
+#define MUBL_RAM_BASE 0x20000000
+#define MUBL_RAM_SIZE ({{RAM_KIB}} * 1024)
