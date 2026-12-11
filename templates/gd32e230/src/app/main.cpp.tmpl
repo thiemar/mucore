@@ -3,6 +3,7 @@
 #include "mucore/arch/irq.hpp"
 #include "mucore/core/scheduler.hpp"
 #include "mucore/hal/platform.hpp"
+#include "mucore/mubl/mubl.hpp"
 
 int main() {
   {{PROJECT_IDENT}}::board::init();
@@ -14,6 +15,7 @@ int main() {
   sched.start();
   mucore::platform::watchdog_start(1000);
   {{PROJECT_IDENT}}::board::start_tick();
+  mucore::mubl::confirm();
 
   for (;;) mucore::arch::wait_for_interrupt();
 }

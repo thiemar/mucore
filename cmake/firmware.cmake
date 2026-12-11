@@ -37,8 +37,8 @@ function(mucore_add_firmware)
     if(NOT FW_BOOTLOADER STREQUAL "mubl" AND NOT FW_BOOTLOADER STREQUAL "none" AND NOT FW_BOOTLOADER STREQUAL "esp")
         message(FATAL_ERROR "mucore_add_firmware: BOOTLOADER must be mubl, none, or esp (got '${FW_BOOTLOADER}')")
     endif()
-    if(FW_CHIP STREQUAL "gd32e230" AND NOT FW_BOOTLOADER STREQUAL "none")
-        message(FATAL_ERROR "GD32E230 supports only the standalone layout (BOOTLOADER none)")
+    if(FW_CHIP STREQUAL "gd32e230" AND FW_BOOTLOADER STREQUAL "esp")
+        message(FATAL_ERROR "GD32E230 supports BOOTLOADER none or mubl")
     endif()
     if(NOT FW_DEVICE)
         set(FW_DEVICE "${MUCORE_DEVICE}")
@@ -60,6 +60,7 @@ function(mucore_add_firmware)
     set(_has_mubl_board_h FALSE)
     if(EXISTS "${_mubl_board_dir}/board.h")
         set(_has_mubl_board_h TRUE)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_mubl_board_dir}/board.h")
         file(STRINGS "${_mubl_board_dir}/board.h" _mubl_lines
              REGEX "^#define MUBL_(BOARD_NAME|BOARD_ID|HW_VERSION_MAJOR|HW_VERSION_MINOR) ")
         foreach(_line IN LISTS _mubl_lines)
@@ -191,7 +192,13 @@ function(mucore_add_firmware)
             set(_memory_from_header TRUE)
             set(_memory_cpp_args -DMUCORE_HAS_WIFI=$<BOOL:${MUCORE_HAS_WIFI}>)
         elseif(FW_CHIP STREQUAL "gd32e230")
-            if(MUCORE_FLASH_SIZE AND MUCORE_RAM_SIZE)
+            if(FW_BOOTLOADER STREQUAL "mubl")
+                if(NOT _has_mubl_board_h OR MUCORE_FLASH_SIZE OR MUCORE_RAM_SIZE OR FW_FLASH_ORIGIN OR DEFINED FW_RAM_RESERVED)
+                    message(FATAL_ERROR "GD32E230 µBL layouts derive flash and RAM exclusively from boards/${FW_BOARD}/mubl/board.h")
+                endif()
+                set(_memory_from_header TRUE)
+                set(_memory_cpp_args -DMUCORE_WITH_MUBL=1)
+            elseif(MUCORE_FLASH_SIZE AND MUCORE_RAM_SIZE)
                 file(WRITE "${_memory_ld}"
                     "MEMORY\n{\n"
                     "    FLASH (rx) : ORIGIN = ${MUCORE_FLASH_ORIGIN}, LENGTH = ${MUCORE_FLASH_SIZE}\n"
@@ -203,13 +210,18 @@ function(mucore_add_firmware)
             else()
                 message(FATAL_ERROR "GD32E230 needs boards/${FW_BOARD}/mubl/board.h or both FLASH_SIZE and RAM_SIZE")
             endif()
+            if(_memory_from_header)
+                list(APPEND _memory_cpp_args -I "${_mubl_dir}/src")
+            endif()
         endif()
         if(_memory_from_header)
             set(_memory_source "${MUCORE_ROOT}/src/mucore/chip/${FW_CHIP}/memory.ld.S")
             add_custom_command(OUTPUT "${_memory_ld}"
                 COMMAND ${CMAKE_C_COMPILER} -E -P -x c ${_memory_cpp_args}
+                        -MMD -MF "${_memory_ld}.d" -MT "${_memory_ld}"
                         -I "${_mubl_board_dir}" "${_memory_source}" -o "${_memory_ld}"
                 DEPENDS "${_memory_source}" "${_mubl_board_dir}/board.h"
+                DEPFILE "${_memory_ld}.d"
                 COMMENT "Generating memory.ld from ${FW_BOARD}/mubl/board.h"
                 VERBATIM
             )
@@ -515,19 +527,27 @@ function(mucore_add_firmware)
         VERBATIM
     )
 
-    set(_combined_off 0)
-    if(DEFINED FW_COMBINED_APP_OFFSET)
-        set(_combined_off "${FW_COMBINED_APP_OFFSET}")
+    set(_combined_offset_args "")
+    if(FW_CHIP STREQUAL "gd32e230")
+        # The GD32 bootloader always jumps to the address defined by its board.
+        set(_combined_offset_args --bootloader-layout "${_mubl_build}/mubl.ld")
+        if(DEFINED FW_COMBINED_APP_OFFSET)
+            list(APPEND _combined_offset_args --app-offset "${FW_COMBINED_APP_OFFSET}")
+        endif()
+    elseif(DEFINED FW_COMBINED_APP_OFFSET)
+        if(FW_COMBINED_APP_OFFSET GREATER 0)
+            set(_combined_offset_args --app-offset "${FW_COMBINED_APP_OFFSET}")
+        endif()
     elseif(_bl_max GREATER 0)
-        set(_combined_off "${_bl_max}")
+        set(_combined_offset_args --app-offset "${_bl_max}")
     endif()
 
-    if(FW_COMBINED_IMAGE AND _combined_off GREATER 0)
+    if(FW_COMBINED_IMAGE AND _combined_offset_args)
         add_custom_target(${FW_TARGET}_combined ALL
             COMMAND ${Python3_EXECUTABLE} "${MUCORE_ROOT}/tools/combine_images.py"
                     --bootloader "${CMAKE_BINARY_DIR}/${FW_BOOTLOADER_NAME}.bin"
                     --app "${_app_bin}"
-                    --app-offset ${_combined_off}
+                    ${_combined_offset_args}
                     --output "${CMAKE_BINARY_DIR}/${FW_OUTPUT_NAME}-combined.bin"
             DEPENDS bootloader ${FW_TARGET}
             BYPRODUCTS "${CMAKE_BINARY_DIR}/${FW_OUTPUT_NAME}-combined.bin"

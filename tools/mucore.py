@@ -207,7 +207,7 @@ def init_firmware_repo(
     chip: str = "stm32f3",
     mcu_define: str | None = None,
     board_name: str | None = None,
-    board_id: int = 3099,
+    board_id: int | None = None,
     mucore_root: Path | None = None,
     mucore_url: str = "https://github.com/thiemar/mucore.git",
     add_submodule: bool = False,
@@ -221,7 +221,26 @@ def init_firmware_repo(
     proj_ident = _ident(project_name)
     proj_upper = proj_ident.upper()
     b_slug = _slugify(board_slug)
+    mtf_board = chip == "gd32e230" and b_slug == "mtf-02p"
+    if mtf_board:
+        mubl_board_dir = root / "third_party" / "mubl" / "boards" / "mtf-02p"
+        if not (mubl_board_dir / "board.h").is_file():
+            raise ValueError("MTF-02P board definition missing: initialize the pinned µBL submodule")
+        metadata = dict(re.findall(
+            r'^#define (MUBL_BOARD_NAME|MUBL_BOARD_ID) +("?[\w.-]+"?)',
+            (mubl_board_dir / "board.h").read_text(encoding="utf-8"), re.MULTILINE,
+        ))
+        profile_name = metadata["MUBL_BOARD_NAME"].strip('"')
+        profile_id = int(metadata["MUBL_BOARD_ID"], 0)
+        if board_name not in (None, profile_name) or board_id not in (None, profile_id):
+            raise ValueError(f"MTF-02P uses board name {profile_name} and ID {profile_id}")
+        board_name, board_id = profile_name, profile_id
+        mcu_define = mcu_define or "GD32E230F8"
+        if not mcu_define.startswith("GD32E230F8"):
+            raise ValueError("MTF-02P uses the GD32E230F8 memory layout")
+    default_bootloader = "mubl" if mtf_board else {"esp32c3": "esp", "gd32e230": "none"}.get(chip, "mubl")
     dc_board_name = board_name or f"com.thiemar.{proj_slug}-v1"
+    board_id = 3099 if board_id is None else board_id
     magic_chars = (proj_upper + "XXXX")[:4]
     config_magic_hex = "0x" + "".join(f"{ord(c):02X}" for c in magic_chars) + "U"
 
@@ -248,8 +267,8 @@ def init_firmware_repo(
         "{{PROJECT_UPPER}}": proj_upper,
         "{{BOARD_SLUG}}": b_slug,
         "{{CHIP}}": chip,
-        "{{DEFAULT_BOOTLOADER}}": {"esp32c3": "esp", "gd32e230": "none"}.get(chip, "mubl"),
-        "{{FIRMWARE_PRESETS}}": b_slug if chip == "gd32e230" else f"{b_slug}, {b_slug}-swd",
+        "{{DEFAULT_BOOTLOADER}}": default_bootloader,
+        "{{FIRMWARE_PRESETS}}": b_slug if chip == "gd32e230" and not mtf_board else f"{b_slug}, {b_slug}-swd",
         "{{MUBL_FAMILY_LOWER}}": mubl_family_lower,
         "{{MCU_DEFINE}}": mcu_define,
         "{{BOARD_NAME}}": dc_board_name,
@@ -276,16 +295,19 @@ def init_firmware_repo(
 
     for src in sorted(template_dir.rglob("*")):
         rel_raw = str(src.relative_to(template_dir))
-        if chip in ("esp32c3", "gd32e230") and (
-            rel_raw.endswith("board.mk.tmpl") or rel_raw.endswith("openocd.cfg.tmpl")
-        ):
+        if chip in ("esp32c3", "gd32e230") and rel_raw.endswith("openocd.cfg.tmpl"):
+            continue
+        if chip in ("esp32c3", "gd32e230") and not mtf_board and rel_raw.endswith("board.mk.tmpl"):
             continue
         if chip == "gd32e230":
             if rel_raw in ("src/app/app.hpp.tmpl", "src/app/can_task.cpp.tmpl",
                            "src/app/status_task.cpp.tmpl", "tools/gen_dronecan.sh.tmpl"):
                 continue
             override = root / "templates" / "gd32e230" / rel_raw
-            if override.is_file():
+            if mtf_board and rel_raw.endswith(("/mubl/board.h.tmpl", "/mubl/board.mk.tmpl")):
+                src = mubl_board_dir / src.name.removesuffix(".tmpl")
+            # The shared µBL quickstart and presets also cover the standalone SWD build.
+            elif override.is_file() and not (mtf_board and rel_raw in ("CMakePresets.json.tmpl", "README.md.tmpl")):
                 src = override
         rel_str = rel_raw
         for k, v in replacements.items():
@@ -484,7 +506,7 @@ def main(argv: list[str] | None = None) -> int:
         help="CMSIS device define (default derived from --chip)",
     )
     p_init.add_argument("--board-name", default=None, help="DroneCAN hardware name (default: com.thiemar.<slug>-v1)")
-    p_init.add_argument("--board-id", type=int, default=3099, help="Numeric µBL/ArduPilot board ID (default: 3099)")
+    p_init.add_argument("--board-id", type=int, help="Numeric µBL/ArduPilot board ID (board profile or 3099)")
     p_init.add_argument("--mucore-url", default="https://github.com/thiemar/mucore.git", help="Git URL for submodule")
     p_init.add_argument("--submodule", action="store_true", help="Run `git submodule add` for third_party/mucore")
     p_init.add_argument("--mucore-path", default=None, help="Override path passed to add_subdirectory() in CMakeLists.txt")

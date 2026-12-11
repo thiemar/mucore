@@ -5,23 +5,34 @@ import argparse
 import pathlib
 import sys
 
+from check_firmware import parse_memory_ld
+
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--bootloader", required=True)
     ap.add_argument("--app", required=True)
-    ap.add_argument("--app-offset", required=True, type=lambda s: int(s, 0))
+    ap.add_argument("--app-offset", type=lambda s: int(s, 0))
+    ap.add_argument("--bootloader-layout", help="derive the offset from µBL's linked FLASH reservation")
     ap.add_argument("--output", required=True)
     args = ap.parse_args()
 
+    app_offset = args.app_offset
+    if args.bootloader_layout:
+        app_offset = parse_memory_ld(args.bootloader_layout)["FLASH"][1]
+        if args.app_offset is not None and args.app_offset != app_offset:
+            ap.error(f"--app-offset {args.app_offset:#x} conflicts with the linked µBL reservation {app_offset:#x}")
+    elif app_offset is None:
+        ap.error("provide --app-offset or --bootloader-layout")
+
     bl = pathlib.Path(args.bootloader).read_bytes()
     app = pathlib.Path(args.app).read_bytes()
-    if len(bl) > args.app_offset:
-        print(f"ERROR: bootloader ({len(bl)} B) exceeds app offset ({args.app_offset} B)",
+    if len(bl) > app_offset:
+        print(f"ERROR: bootloader ({len(bl)} B) exceeds app offset ({app_offset} B)",
               file=sys.stderr)
         return 1
 
-    pad = b"\xff" * (args.app_offset - len(bl))
+    pad = b"\xff" * (app_offset - len(bl))
     out = pathlib.Path(args.output)
     out.write_bytes(bl + pad + app)
     return 0

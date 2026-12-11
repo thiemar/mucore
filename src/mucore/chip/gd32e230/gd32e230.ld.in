@@ -7,6 +7,7 @@ _Min_Stack_Size = @MUCORE_MIN_STACK@;
 
 SECTIONS {
     .isr_vector : { KEEP(*(.isr_vector)) } > FLASH
+    .app_descriptor : { KEEP(*(.app_descriptor)) } > FLASH
     .text : {
         *(.text .text.*) *(.rodata .rodata.*)
         KEEP(*(.init)) KEEP(*(.fini))

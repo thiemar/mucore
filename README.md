@@ -26,7 +26,7 @@ Shared Cortex-M (STM32 and GD32) and RISC-V (ESP32-C3) embedded firmware platfor
   - Zero-RTOS, zero-heap Wi-Fi stack (`HAS_WIFI`): bare-metal `libphy.a` glue (`third_party/esp-phy-lib`), static-memory open Wi-Fi MAC DMA driver (`mucore::esp32c3::WifiMac`), and portable zero-heap 802.11g/n WPA2-PSK STA (`mucore::wifi::WifiSta`) with IEEE 802.11i PBKDF2-SHA1, PRF-384, RFC 3394 AES-KW, HW-accelerated AES-128-CCMP, GTK rotation, Vendor Action (ESP-NOW), and L2 Ethernet II framing
   - Bring-up target for **Seeed Studio XIAO ESP32-C3 + TJA1051** in `tests/esp32c3_xiao/` (`TWAI_TX=D4/GPIO6`, `TWAI_RX=D5/GPIO7`, `CAN_SILENT=D3/GPIO5`)
 - **Bootloader & image packaging (`mucore::mubl`, `tools/esp_image.py`)**:
-  - STM32 µBL: wraps `third_party/mubl/app/mubl_app.h`, builds µBL, derives `memory.ld` from `boards/<board>/mubl/board.h`, stamps `.bin`, generates `.apj`, optional DroneCAN-named `.bin`, and combined factory image
+  - STM32 and GD32E230 µBL: wraps `third_party/mubl/app/mubl_app.h`, builds µBL, derives `memory.ld` from `boards/<board>/mubl/board.h`, stamps `.bin`, generates `.apj`, optional DroneCAN-named `.bin`, and combined factory image
   - ESP32-C3 Direct Boot (`BOOTLOADER=esp`): flat `.bin` for flash offset `0x0` on Rev 3+ silicon, plus `tools/esp_image.py` for Direct Boot verification and `0xE9` image packing/verification
 - **Post-build verification & project init tooling (`tools/`)**:
   - `tools/mucore.py init | sync-agents | doctor` (supports `stm32f3/f4/g4/h7`, `gd32e230` and `esp32c3`)
@@ -72,7 +72,7 @@ cmake -B build/sns001-r1 \
 cmake --build build/sns001-r1
 ```
 
-### 3. Build a standalone GD32E230 application
+### 3. Build a GD32E230 application
 
 ```bash
 python3 tools/mucore.py init ../e230-node --name e230-node --board e230 \
@@ -83,6 +83,18 @@ cmake --build --preset e230
 ```
 
 The preset emits a standalone ELF, BIN and Intel HEX linked at `0x08000000` with `BOOTLOADER none`. The scaffold defaults to GD32E230F4 (16 KiB flash, 4 KiB SRAM). Selecting an x6 or x8 part generates the corresponding memory sizes in `boards/e230/mubl/board.h`. The scaffold leaves application pins unconfigured.
+
+The `mtf-02p` board profile builds a UART-updatable application for the MicoAir MTF-02P.
+
+```bash
+python3 tools/mucore.py init ../mtf-node --name mtf-node --chip gd32e230 --board mtf-02p --submodule
+cd ../mtf-node
+git submodule update --init --recursive
+cmake --preset mtf-02p
+cmake --build --preset mtf-02p
+```
+
+This copies the pinned µBL board definition into `boards/mtf-02p/mubl/`. µBL occupies the first 8 KiB of flash. The application starts at `0x08002000`, has 56 KiB for code, and leaves the first 256 bytes of SRAM for the handoff. The x8 layout reflects measured 8 KiB SRAM and inferred 64 KiB flash on the tested board. The build produces a stamped application BIN and APJ for UART updates and a combined BIN for initial installation. The separate `mtf-02p-swd` preset builds a standalone image at `0x08000000`.
 
 The Cortex-M23 uses a soft-float ABI and four hardware interrupt priorities. Priority ceilings mask configurable interrupts for the duration of the critical section. Lower-rate scheduler groups share the lowest hardware priority by default. Groups 1 through 5 reserve the LVD, RTC, FMC, RCU and ADC/CMP interrupt lines respectively when attached. See the [GD32E23x user manual](https://www.gd32mcu.com/data/documents/userManual/GD32E23x_User_Manual_Rev2.6.pdf).
 

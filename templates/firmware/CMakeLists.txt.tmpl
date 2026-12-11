@@ -56,6 +56,7 @@ elseif({{PROJECT_UPPER}}_CHIP STREQUAL "gd32e230")
         INCLUDE_DIRS "${{{PROJECT_UPPER}}_ROOT}/src"
         LIBRARIES {{PROJECT_IDENT}}_core
         SOURCES "${{{PROJECT_UPPER}}_BOARD_DIR}/board.cpp" src/app/main.cpp
+        COMBINED_IMAGE
     )
 elseif({{PROJECT_UPPER}}_CHIP STREQUAL "esp32c3")
     set(_wifi_flag "")
