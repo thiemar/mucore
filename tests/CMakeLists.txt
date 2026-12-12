@@ -47,3 +47,20 @@ if(MUCORE_RUN_ESP32C3_BUILD_TESTS)
         ENVIRONMENT "PATH=${_cmake_bin_dir}:$ENV{PATH}"
     )
 endif()
+
+# Needs an RV64-capable RISC-V GCC and a µBL with the SG2002 port: third_party/mubl, or the
+# checkout MUCORE_MUBL_DIR names (passed through).  Skips without them.
+option(MUCORE_RUN_SG2002_BUILD_TESTS "Run bare-metal SG2002 (LicheeRV Nano) cross-compilation tests via ctest" ON)
+if(MUCORE_RUN_SG2002_BUILD_TESTS)
+    add_test(
+        NAME test_sg2002_licheervnano_build
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/run_sg2002_build.py"
+    )
+    set(_sg2002_test_env "PATH=${_cmake_bin_dir}:$ENV{PATH}")
+    if(MUCORE_MUBL_DIR)
+        list(APPEND _sg2002_test_env "MUCORE_MUBL_DIR=${MUCORE_MUBL_DIR}")
+    endif()
+    set_tests_properties(test_sg2002_licheervnano_build PROPERTIES
+        ENVIRONMENT "${_sg2002_test_env}"
+    )
+endif()

@@ -117,6 +117,42 @@ class CheckFirmwareExprTest(unittest.TestCase):
             )
             self.assertTrue(any("CRC mismatch" in e for e in errs))
 
+    def test_check_stamped_bin_riscv64_header(self) -> None:
+        # SG2002: µBL's image header is the initial SP (16-byte aligned) and an even entry,
+        # with the descriptor right after it at offset 8.
+        flash_origin = 0x0C008000
+        flash_end = flash_origin + 160 * 1024
+        ram_origin = 0x0C030100
+        ram_end = 0x0C03F000
+        board_id = 2002
+
+        def image(sp: int, entry: int) -> bytearray:
+            img = bytearray(b"\x00" * 128)
+            struct.pack_into("<II", img, 0, sp, entry)
+            img[8:16] = check_firmware.AP_DESC_MAGIC
+            struct.pack_into("<IIBBH", img, 24, len(img), 0x12345678, 1, 0, board_id)
+            crc1 = (~zlib.crc32(img[:16], 0xFFFFFFFF)) & 0xFFFFFFFF
+            crc2 = (~zlib.crc32(img[32:], 0xFFFFFFFF)) & 0xFFFFFFFF
+            struct.pack_into("<II", img, 16, crc1, crc2)
+            return img
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bpath = Path(tmp) / "app.bin"
+
+            def check(img: bytearray, arch: str) -> list[str]:
+                bpath.write_bytes(img)
+                return check_firmware.check_stamped_bin(
+                    str(bpath), flash_origin, flash_end, ram_origin, ram_end, board_id, arch
+                )
+
+            self.assertEqual(check(image(ram_end, flash_origin + 0x40), "riscv64"), [])
+            # The Cortex-M rules reject the same image: its entry is not a Thumb address.
+            self.assertTrue(any("Thumb" in e for e in check(image(ram_end, flash_origin + 0x40), "cortex_m")))
+            # An odd entry, an entry past the image, and an SP only 8-byte aligned all fail.
+            self.assertTrue(any("entry" in e for e in check(image(ram_end, flash_origin + 0x41), "riscv64")))
+            self.assertTrue(any("entry" in e for e in check(image(ram_end, flash_origin + 0x400), "riscv64")))
+            self.assertTrue(any("SP" in e for e in check(image(ram_end - 8, flash_origin + 0x40), "riscv64")))
+
 
 class CombineImagesTest(unittest.TestCase):
     def test_offset_must_match_linked_reservation(self) -> None:

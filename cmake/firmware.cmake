@@ -1,7 +1,8 @@
-# Reusable firmware image builder for µcore projects (STM32F3/F4/G4/H7, GD32E230, and ESP32-C3):
+# Reusable firmware image builder for µcore projects (STM32F3/F4/G4/H7, GD32E230, ESP32-C3 and SG2002):
 #   - Supports boards with local boards/<board>/mubl/board.h (generating memory.ld and optionally
-#     building µBL + combined factory image), external µBL metadata in board.cmake, and ESP32-C3
-#     mask-ROM Direct Boot / 0xE9 builds.
+#     building µBL + combined factory image), external µBL metadata in board.cmake, ESP32-C3
+#     mask-ROM Direct Boot / 0xE9 builds, and SG2002 applications in SRAM after µBL (the combined
+#     image is then an SD card fip.bin).
 #   - Compiles µcore startup/fault/irq/chip drivers, optional TinyUSB or bare-metal Wi-Fi PHY/MAC,
 #     and application sources.
 #   - Verifies single-precision float only, fault/trap vectors, and ELF/memory/image boundaries.
@@ -11,7 +12,7 @@
 function(mucore_add_firmware)
     cmake_parse_arguments(FW
         "COMBINED_IMAGE;DRONECAN_IMAGE;HAS_USB;HAS_WIFI;NO_MUBL_BUILD"
-        "TARGET;OUTPUT_NAME;BOARD;BOARD_DIR;BOOTLOADER;CHIP;DEVICE;VERSION_MAJOR;VERSION_MINOR;GIT_SHORT;BOOTLOADER_NAME;BOOTLOADER_MAX_SIZE;COMBINED_APP_OFFSET;BOARD_ID;BOARD_NAME;HW_VERSION_MAJOR;HW_VERSION_MINOR;MUBL_HANDOFF_ADDR;FLASH_ORIGIN;FLASH_SIZE;FLASH_ORIGIN_NO_BL;FLASH_SIZE_NO_BL;FLASH_VECTORS_ORIGIN_NO_BL;FLASH_VECTORS_SIZE_NO_BL;CONFIG_ORIGIN;CONFIG_SIZE;RAM_SIZE;RAM_RESERVED;IRAM_SIZE;AXI_SIZE;DMA_SIZE;MIN_STACK;TINYUSB_DIR;TINYUSB_CONFIG_DIR"
+        "TARGET;OUTPUT_NAME;BOARD;BOARD_DIR;BOOTLOADER;CHIP;DEVICE;VERSION_MAJOR;VERSION_MINOR;GIT_SHORT;USB_PRODUCT;BOOTLOADER_NAME;BOOTLOADER_MAX_SIZE;COMBINED_APP_OFFSET;BOARD_ID;BOARD_NAME;HW_VERSION_MAJOR;HW_VERSION_MINOR;MUBL_HANDOFF_ADDR;FLASH_ORIGIN;FLASH_SIZE;FLASH_ORIGIN_NO_BL;FLASH_SIZE_NO_BL;FLASH_VECTORS_ORIGIN_NO_BL;FLASH_VECTORS_SIZE_NO_BL;CONFIG_ORIGIN;CONFIG_SIZE;RAM_SIZE;RAM_RESERVED;IRAM_SIZE;AXI_SIZE;DMA_SIZE;MIN_STACK;TINYUSB_DIR;TINYUSB_CONFIG_DIR"
         "SOURCES;LIBRARIES;INCLUDE_DIRS;DEFINES;EXTRA_FLOAT_CHECK_OBJECTS;EXTRA_DEPENDENCIES;REQUIRE_SYMBOL_REGIONS;AXI_BSS_FILES"
         ${ARGN}
     )
@@ -55,7 +56,11 @@ function(mucore_add_firmware)
 
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
+    # MUCORE_MUBL_DIR builds against another µBL checkout than the submodule (µBL work in progress).
     set(_mubl_dir "${MUCORE_THIRD_PARTY}/mubl")
+    if(MUCORE_MUBL_DIR)
+        set(_mubl_dir "${MUCORE_MUBL_DIR}")
+    endif()
     set(_mubl_board_dir "${FW_BOARD_DIR}/mubl")
     set(_has_mubl_board_h FALSE)
     if(EXISTS "${_mubl_board_dir}/board.h")
@@ -94,6 +99,9 @@ function(mucore_add_firmware)
         if(NOT EXISTS "${_mubl_dir}/app/mubl_app.h")
             message(FATAL_ERROR "mucore third_party/mubl is missing: run git submodule update --init --recursive")
         endif()
+        if(FW_CHIP STREQUAL "sg2002" AND NOT EXISTS "${_mubl_dir}/app/mubl_sg2002.h")
+            message(FATAL_ERROR "${_mubl_dir} has no SG2002 port (app/mubl_sg2002.h): update the mubl submodule or set MUCORE_MUBL_DIR")
+        endif()
         if(NOT DEFINED _fw_MUBL_BOARD_ID)
             message(FATAL_ERROR "mucore_add_firmware: BOARD_ID or boards/${FW_BOARD}/mubl/board.h with MUBL_BOARD_ID is required")
         endif()
@@ -101,6 +109,7 @@ function(mucore_add_firmware)
 
     # Resolve chip-specific linker variables before including chip.cmake.
     set(MUCORE_ARCH "cortex_m")
+    set(MUCORE_CHIP_NOSTDLIB FALSE)
     set(MUCORE_CHIP_SYSTEM_INCLUDES "")
     set(MUCORE_CHIP_LINK_OPTIONS "")
     set(MUCORE_CHIP_LIBRARIES "")
@@ -229,6 +238,28 @@ function(mucore_add_firmware)
             set(_need_memory_ld_dep TRUE)
             set(MUCORE_MEMORY_INCLUDE "INCLUDE \"${_memory_ld}\"")
         endif()
+    elseif(FW_CHIP STREQUAL "sg2002")
+        # The application shares µBL's map of the SRAM: always from mubl/board.h.
+        if(NOT FW_BOOTLOADER STREQUAL "mubl" OR NOT _has_mubl_board_h)
+            message(FATAL_ERROR "mucore_add_firmware: SG2002 applications run after µBL and need boards/${FW_BOARD}/mubl/board.h")
+        endif()
+        set(_use_memory_ld TRUE)
+        add_custom_command(OUTPUT "${_memory_ld}"
+            COMMAND ${CMAKE_C_COMPILER} -E -P -x c
+                    -I "${_mubl_board_dir}"
+                    -I "${_mubl_dir}/src"
+                    "${MUCORE_ROOT}/src/mucore/chip/sg2002/memory.ld.S"
+                    -o "${_memory_ld}"
+            DEPENDS "${MUCORE_ROOT}/src/mucore/chip/sg2002/memory.ld.S"
+                    "${_mubl_board_dir}/board.h"
+                    "${_mubl_dir}/src/mubl_config.h"
+                    "${_mubl_dir}/src/mubl_defs.h"
+            COMMENT "Generating memory.ld from ${FW_BOARD}/mubl/board.h"
+            VERBATIM
+        )
+        add_custom_target(${FW_TARGET}_memory_ld DEPENDS "${_memory_ld}")
+        set(_need_memory_ld_dep TRUE)
+        set(MUCORE_MEMORY_INCLUDE "INCLUDE \"${_memory_ld}\"")
     endif()
 
     include("${MUCORE_ROOT}/src/mucore/chip/${FW_CHIP}/chip.cmake")
@@ -348,20 +379,27 @@ function(mucore_add_firmware)
         ${MUCORE_WARNINGS}
         $<$<COMPILE_LANGUAGE:CXX>:${_fw_cxx_flags}>
     )
+    # Chips without a C library for their architecture (MUCORE_CHIP_NOSTDLIB) link none at all.
+    if(MUCORE_CHIP_NOSTDLIB)
+        set(_fw_libc_link_options -nostdlib)
+        set(_fw_libm "")
+    else()
+        set(_fw_libc_link_options --specs=nano.specs --specs=nosys.specs)
+        set(_fw_libm m)
+    endif()
     target_link_options(${FW_TARGET} PRIVATE
         ${MUCORE_CPU_FLAGS}
         -T${MUCORE_LINKER_SCRIPT}
         -L${CMAKE_BINARY_DIR}
         ${MUCORE_CHIP_LINK_OPTIONS}
         -nostartfiles
-        --specs=nano.specs
-        --specs=nosys.specs
+        ${_fw_libc_link_options}
         -Wl,--gc-sections
         -Wl,--no-warn-rwx-segments
         -Wl,-Map=${CMAKE_BINARY_DIR}/${FW_OUTPUT_NAME}.map
         -Wl,--print-memory-usage
     )
-    target_link_libraries(${FW_TARGET} PRIVATE mucore_core ${FW_LIBRARIES} ${_tusb_lib} ${MUCORE_CHIP_LIBRARIES} m)
+    target_link_libraries(${FW_TARGET} PRIVATE mucore_core ${FW_LIBRARIES} ${_tusb_lib} ${MUCORE_CHIP_LIBRARIES} ${_fw_libm})
 
     set(_app_bin "${CMAKE_BINARY_DIR}/${FW_OUTPUT_NAME}.bin")
     set(_mem_check_ld "${MUCORE_LINKER_SCRIPT}")
@@ -508,6 +546,14 @@ function(mucore_add_firmware)
     if(DEFINED FW_BOOTLOADER_MAX_SIZE)
         set(_bl_max "${FW_BOOTLOADER_MAX_SIZE}")
     endif()
+    # SG2002: µBL is BL2 of fip.bin, the image the boot ROM loads (SD card or USB).
+    set(_bl_extra_cmds "")
+    set(_bl_extra_byproducts "")
+    if(FW_CHIP STREQUAL "sg2002")
+        set(_bl_fip "${CMAKE_BINARY_DIR}/${FW_BOOTLOADER_NAME}-fip.bin")
+        list(APPEND _bl_extra_cmds COMMAND ${CMAKE_COMMAND} -E copy "${_mubl_build}/fip.bin" "${_bl_fip}")
+        list(APPEND _bl_extra_byproducts "${_bl_fip}")
+    endif()
 
     add_custom_target(bootloader ALL
         COMMAND ${_make_prog} --no-print-directory -C "${_mubl_dir}"
@@ -520,12 +566,43 @@ function(mucore_add_firmware)
         COMMAND ${CMAKE_COMMAND} -E copy "${_mubl_build}/mubl.hex" "${CMAKE_BINARY_DIR}/${FW_BOOTLOADER_NAME}.hex"
         COMMAND ${CMAKE_COMMAND} -DFILE=${CMAKE_BINARY_DIR}/${FW_BOOTLOADER_NAME}.bin
                 -DMAX_SIZE=${_bl_max} -P "${MUCORE_ROOT}/cmake/check_size.cmake"
+        ${_bl_extra_cmds}
         BYPRODUCTS "${CMAKE_BINARY_DIR}/${FW_BOOTLOADER_NAME}.elf"
                    "${CMAKE_BINARY_DIR}/${FW_BOOTLOADER_NAME}.bin"
                    "${CMAKE_BINARY_DIR}/${FW_BOOTLOADER_NAME}.hex"
+                   ${_bl_extra_byproducts}
         COMMENT "Building µBL bootloader (${FW_BOOTLOADER_NAME})"
         VERBATIM
     )
+
+    # SG2002: the combined image is an SD card fip.bin with µBL and the application after it, at
+    # MUBL_BL_SIZE from the start of µBL (COMBINED_APP_OFFSET overrides).
+    if(FW_CHIP STREQUAL "sg2002")
+        if(FW_COMBINED_IMAGE)
+            if(DEFINED FW_COMBINED_APP_OFFSET)
+                set(_sg_app_offset "${FW_COMBINED_APP_OFFSET}")
+            else()
+                file(STRINGS "${_mubl_board_dir}/board.h" _sg_bl_size REGEX "^#define MUBL_BL_SIZE ")
+                string(REGEX REPLACE "^#define MUBL_BL_SIZE +([^/]*).*$" "\\1" _sg_bl_size "${_sg_bl_size}")
+                string(STRIP "${_sg_bl_size}" _sg_bl_size)
+                if(_sg_bl_size STREQUAL "")
+                    message(FATAL_ERROR "mucore_add_firmware: no MUBL_BL_SIZE in ${_mubl_board_dir}/board.h")
+                endif()
+                math(EXPR _sg_app_offset "${_sg_bl_size}" OUTPUT_FORMAT HEXADECIMAL)
+            endif()
+            add_custom_target(${FW_TARGET}_combined ALL
+                COMMAND ${Python3_EXECUTABLE} "${_mubl_dir}/tools/sg2002_fip.py" make
+                        -o "${CMAKE_BINARY_DIR}/${FW_OUTPUT_NAME}-fip.bin"
+                        --bl2 "${CMAKE_BINARY_DIR}/${FW_BOOTLOADER_NAME}.bin"
+                        --app "${_app_bin}" --app-offset ${_sg_app_offset}
+                DEPENDS bootloader ${FW_TARGET}
+                BYPRODUCTS "${CMAKE_BINARY_DIR}/${FW_OUTPUT_NAME}-fip.bin"
+                COMMENT "Building ${FW_OUTPUT_NAME}-fip.bin (µBL + stamped app, for the SD card)"
+                VERBATIM
+            )
+        endif()
+        return()
+    endif()
 
     set(_combined_offset_args "")
     if(FW_CHIP STREQUAL "gd32e230")
