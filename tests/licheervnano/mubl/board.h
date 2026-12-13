@@ -31,7 +31,7 @@
  * SG2002 pin table (sophgo-hardware, 04_SG2002_PINOUT.xlsx), not yet checked.
  */
 #define MUBL_FAMILY MUBL_FAMILY_SG2002
-#define MUBL_BOARD_NAME "org.sfwa.mubl.licheervnano"
+#define MUBL_BOARD_NAME "ch.e76.mubl.licheervnano"
 #define MUBL_BOARD_ID 2002 /* free in ArduPilot's board_types.txt */
 
 #define MUBL_FLASH_BASE 0x0C000000
