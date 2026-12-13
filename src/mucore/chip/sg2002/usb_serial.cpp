@@ -15,6 +15,7 @@ int hal_usb_getc(void);
 bool hal_usb_write(const uint8_t* data, uint16_t n);
 void hal_usb_stop(void);
 uint16_t usbd_tx_space(void);
+bool usbd_tx_empty(void);
 extern uint8_t usb_configuration;
 
 void hal_delay_us(uint32_t us);
@@ -80,5 +81,7 @@ size_t UsbSerial::read(uint8_t* data, size_t max) {
 }
 
 size_t UsbSerial::write_space() const { return usbd_tx_space(); }
+
+bool UsbSerial::sent() const { return usbd_tx_empty(); }
 
 }  // namespace mucore::sg2002

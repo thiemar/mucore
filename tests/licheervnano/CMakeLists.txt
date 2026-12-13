@@ -28,4 +28,5 @@ mucore_add_firmware(
     COMBINED_IMAGE
     SOURCES
         "${CMAKE_CURRENT_SOURCE_DIR}/main.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tpu_suite.cpp"
 )

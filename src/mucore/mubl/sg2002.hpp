@@ -8,7 +8,8 @@
 // timeout of its own.  Never train again from here: only µBL's cold start does.
 // µBL leaves the data caches off, so the DDR is uncached; an application that
 // caches it, or gives it to a DMA master, keeps the cores and the DMA coherent
-// itself.
+// itself.  The park block lies in the SRAM: once µcore has lent that to the
+// TPU (chip/sg2002/sram.hpp), read sram::ddr(), which kept the record.
 #pragma once
 
 #include <cstdint>

@@ -1,6 +1,7 @@
-// Sophgo SG2002 chip layer for µcore on the small C906, running from SRAM after
-// µBL (which sets the clocks, starts the small core and keeps the big core
-// waiting for jobs; DDR is not set up).
+// Sophgo SG2002 chip layer for µcore on the small C906, running from the DDR
+// after µBL (which sets the clocks, starts the small core, trains the DDR on
+// the big core and keeps the big core waiting for jobs in the SRAM; sram.hpp
+// hands the SRAM to the TPU).
 //
 // Addresses and interrupt numbers are from the SG200X Technical Reference
 // Manual (github.com/sophgo/sophgo-doc, SG200X/TRM): the small ("slave") C906's
@@ -132,6 +133,8 @@ class UsbSerial : public hal::UartPort {
   void stop();
   void poll();
   bool configured() const { return configured_; }
+  // Nothing left to send: every byte written has gone out and been taken.
+  bool sent() const;
 
   size_t write(const uint8_t* data, size_t n) override;
   size_t read(uint8_t* data, size_t max) override;

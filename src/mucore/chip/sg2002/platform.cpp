@@ -3,12 +3,15 @@
 // number, and the reset.
 //
 // The reset is the small core's own: it resets itself (SOFT_CPUAC_RSTN) and µBL
-// starts again from the SRAM, which keeps the application.  µBL boots it after
+// starts again from the SRAM, while the DDR keeps the application and its
+// .noinit.  If the SRAM was lent to the TPU, sram::restore() first stops the
+// TPU, puts µBL back and returns the big core to µBL's loop; should that fail,
+// the reset is a chip reset by watchdog 0.  µBL boots the application after
 // its boot delay unless asked to stay, or while a USB host is attached
 // (MUBL_USB_STAY: a host then sends the protocol's BOOT).  Watchdog 0 resets
 // the whole chip instead: the boot ROM then loads fip.bin from the SD card, or
-// waits for a host over USB, and only an application that travels in fip.bin
-// comes back.
+// waits for a host over USB, µBL trains the DDR again (which clears it), and
+// only an application that travels in fip.bin comes back.
 #include "mucore/hal/platform.hpp"
 
 #include <atomic>
@@ -18,6 +21,7 @@
 #include "mucore/arch/riscv64/irq.hpp"
 #include "mucore/arch/riscv64/mmio.hpp"
 #include "mucore/chip/sg2002/chip.hpp"
+#include "mucore/chip/sg2002/sram.hpp"
 #include "mucore/core/scheduler.hpp"
 
 namespace mucore::sg2002::timebase {
@@ -88,7 +92,8 @@ struct NoteStartCause {
     if (next_start == kSoftwareReset) {
       start_cause = Cause::software;
     } else if (next_start == kStarted) {
-      // µBL ran again, or the chip reset and the RAM kept its contents.
+      // µBL ran again without a reset of ours (its own restart, or a fault
+      // of µBL's): the DDR kept its contents.  A chip reset clears the DDR.
       start_cause = Cause::restart;
     } else {
       start_cause = Cause::power_on;
@@ -141,7 +146,26 @@ void watchdog_kick() {
   mmio::write_now(regs::wdt0 + regs::wdt_crr, regs::wdt_kick);
 }
 
+namespace {
+
+// Watchdog 0 at its shortest period (2^16 crystal cycles, 2.6 ms): the chip
+// resets.
+[[noreturn]] void chip_reset() {
+  mmio::set_bits(regs::top_sys_ctrl, regs::sys_ctrl_wdt0_reset);
+  mmio::write(regs::wdt0 + regs::wdt_torr, 0U);
+  mmio::write(regs::wdt0 + regs::wdt_cr, (7U << 2U) | 1U);
+  mmio::write_now(regs::wdt0 + regs::wdt_crr, regs::wdt_kick);
+  for (;;) {
+    __asm volatile("wfi");
+  }
+}
+
+}  // namespace
+
 [[noreturn]] void reset() {
+  __asm volatile("csrci mstatus, 8" ::: "memory");
+  watchdog_kick();  // a running watchdog waits for the restore
+  if (!sg2002::sram::restore()) chip_reset();
   next_start = kSoftwareReset;
   mmio::fence();
   mmio::write_now(regs::soft_cpuac_rstn,

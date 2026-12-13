@@ -43,7 +43,16 @@ void init();
 void set_handler(int source, Handler handler);
 void enable(int source, uint8_t priority);
 void attach(int source, Handler handler, uint8_t priority);
+// The PLIC ignores the completion of a source that is not enabled, so a
+// source disabled while claimed stays claimed, and silent, for good.  Never
+// disable a source from its own handler: silence it.
 void disable(int source);
+// Enabled at priority 0: it requests nothing, but a claim of it can still be
+// completed, and a request its line makes meanwhile stays pending until
+// enable() gives it a priority again.  For a handler that cannot lower its
+// line (a level source cleared elsewhere), so that its completion does not
+// bring it straight back.
+void silence(int source);
 bool is_pending(int source);
 uint32_t unexpected_count();
 

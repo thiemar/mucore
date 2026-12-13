@@ -105,8 +105,11 @@ void lower_threshold(uint32_t threshold) {
 void run_claimed(uint32_t source, uint32_t priority) {
   const Handler h = handlers[source];
   if (h == nullptr) {
-    disable(static_cast<int>(source));
+    // Completed while still enabled (silent), so that the completion counts
+    // and a later attach() finds the gateway free; then disabled.
+    silence(static_cast<int>(source));
     mmio::write_now(kClaim, source);
+    disable(static_cast<int>(source));
     count_unexpected();
     return;
   }
@@ -251,6 +254,15 @@ void disable(int source) {
   const uint64_t m = irq_save();
   const uintptr_t reg = word_reg(kEnable, source);
   mmio::write_now(reg, mmio::read(reg) & ~bit(source));
+  irq_restore(m);
+}
+
+void silence(int source) {
+  if (!valid(source)) return;
+  const uint64_t m = irq_save();
+  mmio::write(priority_reg(static_cast<uint32_t>(source)), 0U);
+  const uintptr_t reg = word_reg(kEnable, source);
+  mmio::write_now(reg, mmio::read(reg) | bit(source));
   irq_restore(m);
 }
 

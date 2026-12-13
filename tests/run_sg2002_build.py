@@ -21,9 +21,11 @@ MUCORE_ROOT = Path(__file__).resolve().parent.parent
 APP_DIR = MUCORE_ROOT / "tests" / "licheervnano"
 PREFIXES = ("riscv64-unknown-elf-", "riscv-none-elf-", "riscv32-esp-elf-")
 
-APP_BASE = 0x0C008000  # MUBL_FLASH_BASE + MUBL_BL_SIZE (tests/licheervnano/mubl/board.h)
-APP_SIZE = 160 * 1024
-RAM_END = 0x0C03F000  # MUBL_RAM_BASE + MUBL_RAM_SIZE: the park block starts there
+# tests/licheervnano/mubl/board.h: µBL keeps to the SRAM; the application runs from the DDR.
+APP_BASE = 0x80000000  # MUBL_APP_BASE
+APP_SIZE = 1024 * 1024  # MUBL_APP_SIZE
+RAM_END = 0x90000000  # MUBL_SG2002_APP_RAM_BASE + MUBL_SG2002_APP_RAM_SIZE: the top of the DDR
+STAGE_OFFSET = 0x8000  # MUBL_SG2002_STAGE_ADDR - MUBL_FLASH_BASE: the application in fip.bin
 AP_DESC_MAGIC = b"\x40\xa2\xe4\xf1\x64\x68\x91\x06"
 
 
@@ -93,7 +95,8 @@ def main() -> int:
 
         # memory.ld comes from tests/licheervnano/mubl/board.h.
         mem_ld = (bdir / "memory.ld").read_text(encoding="utf-8")
-        assert "0x0C030000" in mem_ld and "(160 * 1024)" in mem_ld, mem_ld
+        assert "ORIGIN = 0x80000000, LENGTH = (1024 * 1024)" in mem_ld, mem_ld
+        assert "ORIGIN = 0x80100000, LENGTH = (255 * 1024 * 1024)" in mem_ld, mem_ld
 
         # µBL's image header: initial SP at the top of RAM, an even entry inside the image, then
         # the descriptor at offset 8.
@@ -103,7 +106,8 @@ def main() -> int:
         assert app[8:16] == AP_DESC_MAGIC, "descriptor not at offset 8"
         assert len(app) <= APP_SIZE
 
-        # The SD card image: µBL as BL2, the application MUBL_BL_SIZE (32 KiB) after it.
+        # The SD card image: µBL as BL2, the application in the staging window MUBL_BL_SIZE
+        # (32 KiB) after it, which µBL copies to the DDR at a cold start.
         subprocess.run(
             [sys.executable, str(mubl / "tools" / "sg2002_fip.py"), "info",
              str(bdir / "licheervnano_bringup-fip.bin")],
@@ -112,7 +116,8 @@ def main() -> int:
         )
         bl_at = fip.find(bl)
         assert bl_at > 0, "µBL not in the fip"
-        assert fip[bl_at + 0x8000:bl_at + 0x8000 + len(app)] == app, "application not at BL2 + 32 KiB"
+        at = bl_at + STAGE_OFFSET
+        assert fip[at:at + len(app)] == app, "application not at BL2 + 32 KiB"
         print(f"SG2002 licheervnano: OK (app {len(app)} B, µBL {len(bl)} B, fip {len(fip)} B)")
     return 0
 

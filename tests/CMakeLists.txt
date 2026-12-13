@@ -27,6 +27,16 @@ else()
     message(STATUS "test_sg2002_park left out: no µBL with the SG2002 DDR record (MUCORE_MUBL_DIR)")
 endif()
 
+# The SG2002 TPU driver (src/mucore/chip/sg2002/tpu): its command words, batch bookkeeping and
+# job sequencing against a scripted register model.
+set(_sg2002_tpu_dir "${CMAKE_CURRENT_SOURCE_DIR}/../src/mucore/chip/sg2002/tpu")
+foreach(_part batch transfer compute runtime)
+    mucore_add_host_test(test_sg2002_tpu_${_part} tpu/${_part}_test.c
+        "${_sg2002_tpu_dir}/batch.c" "${_sg2002_tpu_dir}/transfer.c"
+        "${_sg2002_tpu_dir}/compute.c" "${_sg2002_tpu_dir}/runtime.c")
+    target_include_directories(test_sg2002_tpu_${_part} PRIVATE "${_sg2002_tpu_dir}")
+endforeach()
+
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 get_filename_component(_cmake_bin_dir "${CMAKE_COMMAND}" DIRECTORY)
 

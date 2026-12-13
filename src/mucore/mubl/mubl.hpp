@@ -15,6 +15,9 @@ struct HandoffInfo {
 };
 
 bool available();
+// Each access to µBL's handoff block is skipped (read_handoff: not valid) on a
+// chip that lends the block to a DMA master it cannot stop safely at the time
+// (the SG2002's TPU with a transfer that does not drain).
 HandoffInfo read_handoff();
 void confirm();
 void request_bootloader(uint8_t link = 0);

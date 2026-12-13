@@ -1,8 +1,8 @@
 # Reusable firmware image builder for µcore projects (STM32F3/F4/G4/H7, GD32E230, ESP32-C3 and SG2002):
 #   - Supports boards with local boards/<board>/mubl/board.h (generating memory.ld and optionally
 #     building µBL + combined factory image), external µBL metadata in board.cmake, ESP32-C3
-#     mask-ROM Direct Boot / 0xE9 builds, and SG2002 applications in SRAM after µBL (the combined
-#     image is then an SD card fip.bin).
+#     mask-ROM Direct Boot / 0xE9 builds, and SG2002 applications in the DDR after µBL (the combined
+#     image is then an SD card fip.bin, whose application µBL copies from the SRAM to the DDR).
 #   - Compiles µcore startup/fault/irq/chip drivers, optional TinyUSB or bare-metal Wi-Fi PHY/MAC,
 #     and application sources.
 #   - Verifies single-precision float only, fault/trap vectors, and ELF/memory/image boundaries.
@@ -239,7 +239,7 @@ function(mucore_add_firmware)
             set(MUCORE_MEMORY_INCLUDE "INCLUDE \"${_memory_ld}\"")
         endif()
     elseif(FW_CHIP STREQUAL "sg2002")
-        # The application shares µBL's map of the SRAM: always from mubl/board.h.
+        # The application shares µBL's map of the SRAM and the DDR: always from mubl/board.h.
         if(NOT FW_BOOTLOADER STREQUAL "mubl" OR NOT _has_mubl_board_h)
             message(FATAL_ERROR "mucore_add_firmware: SG2002 applications run after µBL and need boards/${FW_BOARD}/mubl/board.h")
         endif()
@@ -576,7 +576,8 @@ function(mucore_add_firmware)
     )
 
     # SG2002: the combined image is an SD card fip.bin with µBL and the application after it, at
-    # MUBL_BL_SIZE from the start of µBL (COMBINED_APP_OFFSET overrides).
+    # MUBL_BL_SIZE from the start of µBL (COMBINED_APP_OFFSET overrides), in µBL's staging window
+    # (160 KiB), from where µBL's big core copies it to the DDR at a cold start.
     if(FW_CHIP STREQUAL "sg2002")
         if(FW_COMBINED_IMAGE)
             if(DEFINED FW_COMBINED_APP_OFFSET)

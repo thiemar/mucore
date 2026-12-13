@@ -1,6 +1,6 @@
 // Sipeed LicheeRV Nano (Sophgo SG2002) bring-up and verification app: µcore on
-// the small C906, from SRAM, after µBL (which set the clocks and keeps the big
-// C906 waiting for jobs).
+// the small C906, from the DDR, after µBL (which set the clocks, trained the
+// DDR and keeps the big C906 waiting for jobs in the SRAM).
 //
 // Board (Sipeed's board files, LicheeRV-Nano-Build: u-boot cvi_board_init.c
 // and the device tree; mubl/board.h):
@@ -12,7 +12,12 @@
 // Console keys:
 //   i  report: start cause, fault record, tick, groups, float checks, big core,
 //      the DDR µBL trained (mucore/mubl/sg2002.hpp)
-//   j  run a job on the big C906 through µBL's queue (app/mubl_sg2002.h)
+//   j  run a job on the big C906: through µBL's queue (app/mubl_sg2002.h), or
+//      µcore's in the DDR once the SRAM is vacated
+//   m  vacate the SRAM for the TPU: the big core moves to a loop in the DDR
+//      and µBL's parts of the SRAM are copied out (chip/sg2002/sram.hpp)
+//   x  overwrite the whole SRAM, µBL included, as the TPU may (after m): a
+//      reset (r, b, f) must still come back through µBL
 //   p  PLIC test: does a software write to a pending word set bits, or replace
 //      the word?
 //   q  PLIC probe: register widths, which sources have a priority register,
@@ -25,6 +30,10 @@
 //   b  reset into µBL and stay there, for an upload
 //   w  start watchdog 0 (2 s), kicked from the main loop
 //   h  hang the main loop (watchdog started): the chip resets into the ROM
+//   t  TPU suite (tpu_suite.cpp): vacates the SRAM if needed, runs the TPU
+//      driver's transfers, vector, matrix, convolution and pooling commands
+//      and job checks against expected bytes, then a timeout and recovery;
+//      starts watchdog 0 (4 s) first if it is not running
 #include <atomic>
 #include <cmath>
 #include <cstdarg>
@@ -44,11 +53,13 @@
 #include "mucore/arch/irq.hpp"
 #include "mucore/arch/riscv64/mmio.hpp"
 #include "mucore/chip/sg2002/chip.hpp"
+#include "mucore/chip/sg2002/sram.hpp"
 #include "mucore/core/scheduler.hpp"
 #include "mucore/core/spsc_ring.hpp"
 #include "mucore/hal/platform.hpp"
 #include "mucore/mubl/mubl.hpp"
 #include "mucore/mubl/sg2002.hpp"
+#include "tpu_suite.hpp"
 
 namespace {
 
@@ -89,6 +100,27 @@ void send_output() {
     if (w == 0U) break;
     g_out.consume(w);
     n = g_out.peek(&p);
+  }
+}
+
+// Sends everything queued and waits until the host has taken it, polling the
+// USB stack meanwhile: what the host has seen is all that was written before.
+// Gives up after half a second without progress (no host reading).
+void flush_output() {
+  const uint8_t* p = nullptr;
+  size_t left = g_out.peek(&p);
+  const uint8_t* at = p;
+  uint64_t since = platform::time_us();
+  while (left > 0U || (g_usb.configured() && !g_usb.sent())) {
+    g_usb.poll();
+    send_output();
+    left = g_out.peek(&p);
+    if (p != at) {
+      at = p;
+      since = platform::time_us();
+    } else if (platform::time_us() - since > 500000U) {
+      return;
+    }
   }
 }
 
@@ -177,8 +209,7 @@ void device_start() {
   g_dev_on = true;
 }
 
-// ---- Rate groups
-// -------------------------------------------------------------
+// ---- Rate groups ------------------------------------------------------------
 
 std::atomic<uint32_t> g_fast_state{0};
 float g_group1_state = 1.0f;
@@ -231,40 +262,82 @@ uint64_t big_job(uint64_t n) {
 
 void run_big_job() {
   constexpr uint64_t kN = 100000U;
-  if (!mubl_sg2002_big_ready()) {
-    out("big core: not ready (park magic %08x, state %08x)\r\n",
-        static_cast<unsigned>(mubl_sg2002_park()->magic),
-        static_cast<unsigned>(mubl_sg2002_park()->state));
+  const char* queue = sg::big::in_ddr() ? "µcore's, in the DDR" : "µBL's";
+  if (!sg::big::ready()) {
+    out("big core: not ready (%s queue)\r\n", queue);
     return;
   }
   const uint64_t t0 = sg::timebase::now();
-  if (!mubl_sg2002_big_run(big_job, kN)) {
+  if (!sg::big::run(big_job, kN)) {
     out("big core: the job was not taken\r\n");
     return;
   }
   uint64_t result = 0;
-  int status = MUBL_SG2002_BIG_RUNNING;
-  while ((status = mubl_sg2002_big_poll(&result)) == MUBL_SG2002_BIG_RUNNING) {
+  sg::big::Poll status = sg::big::Poll::running;
+  while ((status = sg::big::poll(&result)) == sg::big::Poll::running) {
     if (sg::timebase::now() - t0 > mucore::chip::time_hz) break;  // 1 s
   }
   const uint64_t us =
       (sg::timebase::now() - t0) / (mucore::chip::time_hz / 1000000U);
-  if (status == MUBL_SG2002_BIG_DONE) {
+  if (status == sg::big::Poll::done) {
     const uint64_t want = big_job(kN);
-    out("big core: sum of squares below %lu = %lu in %lu us (here: %lu, "
-        "%s)\r\n",
-        static_cast<unsigned long>(kN), static_cast<unsigned long>(result),
-        static_cast<unsigned long>(us), static_cast<unsigned long>(want),
+    out("big core (%s queue): sum of squares below %lu = %lu in %lu us "
+        "(here: %lu, %s)\r\n",
+        queue, static_cast<unsigned long>(kN),
+        static_cast<unsigned long>(result), static_cast<unsigned long>(us),
+        static_cast<unsigned long>(want),
         result == want ? "match" : "MISMATCH");
-  } else if (status == MUBL_SG2002_BIG_FAULT) {
-    const auto* p = mubl_sg2002_park();
+  } else if (status == sg::big::Poll::fault) {
+    const sg::big::Trap t = sg::big::last_trap();
     out("big core: FAULT mcause %lx mepc %lx mtval %lx\r\n",
-        static_cast<unsigned long>(p->mcause),
-        static_cast<unsigned long>(p->mepc),
-        static_cast<unsigned long>(p->mtval));
+        static_cast<unsigned long>(t.mcause),
+        static_cast<unsigned long>(t.mepc),
+        static_cast<unsigned long>(t.mtval));
   } else {
     out("big core: no answer after %lu us\r\n", static_cast<unsigned long>(us));
   }
+}
+
+// ---- The SRAM ---------------------------------------------------------------
+
+void vacate_sram() {
+  const uint64_t t0 = sg::timebase::now();
+  const sg::sram::Status st = sg::sram::vacate(100000U);
+  const uint64_t us =
+      (sg::timebase::now() - t0) / (mucore::chip::time_hz / 1000000U);
+  out("SRAM: vacate %s in %lu us; big core %s\r\n", sg::sram::status_name(st),
+      static_cast<unsigned long>(us),
+      sg::big::in_ddr() ? "in the DDR" : "in µBL's loop");
+}
+
+// Every 64-bit word of the SRAM gets its own address, inverted: what the TPU
+// leaves there is unknown, so nothing of µBL's may survive.
+void scribble_sram() {
+  if (!sg::sram::vacated()) {
+    out("SRAM: vacate it first (m)\r\n");
+    return;
+  }
+  constexpr uintptr_t kBase = 0x0C000000U;
+  constexpr uintptr_t kEnd = kBase + 0x40000U;
+  const uint64_t t0 = sg::timebase::now();
+  // The SRAM's fixed address is the point.
+  // NOLINTBEGIN(performance-no-int-to-ptr)
+  for (uintptr_t a = kBase; a < kEnd; a += 8U) {
+    *reinterpret_cast<volatile uint64_t*>(a) = ~static_cast<uint64_t>(a);
+  }
+  mmio::fence();
+  uint32_t bad = 0;
+  for (uintptr_t a = kBase; a < kEnd; a += 8U) {
+    if (*reinterpret_cast<volatile uint64_t*>(a) != ~static_cast<uint64_t>(a)) {
+      bad++;
+    }
+  }
+  // NOLINTEND(performance-no-int-to-ptr)
+  const uint64_t us =
+      (sg::timebase::now() - t0) / (mucore::chip::time_hz / 1000000U);
+  out("SRAM: 256 KiB overwritten and read back in %lu us, %u words wrong; "
+      "µBL is gone until a reset puts it back\r\n",
+      static_cast<unsigned long>(us), static_cast<unsigned>(bad));
 }
 
 // ---- PLIC pending-register semantics ----------------------------------------
@@ -600,12 +673,15 @@ void report() {
   } else {
     out("device irq: off (UART0 has its divisor latch selected)\r\n");
   }
-  const auto* park = mubl_sg2002_park();
-  out("big core: %s, %u jobs, %u small-core faults seen by µBL\r\n",
-      mubl_sg2002_big_ready() ? "ready" : "not ready",
-      static_cast<unsigned>(park->jobs),
-      static_cast<unsigned>(park->little_faults));
-  const auto ddr = mucore::mubl::sg2002_ddr();
+  const sg::sram::ParkCounts park = sg::sram::park_counts();
+  out("big core: %s, in %s, %u jobs there; µBL's loop ran %u, %u small-core "
+      "faults seen by µBL\r\n",
+      sg::big::ready() ? "ready" : "not ready",
+      sg::big::in_ddr() ? "µcore's loop in the DDR (SRAM vacated)"
+                        : "µBL's loop in the SRAM",
+      static_cast<unsigned>(sg::big::jobs()), static_cast<unsigned>(park.jobs),
+      static_cast<unsigned>(park.little_faults));
+  const auto ddr = sg::sram::ddr();
   out("DDR: %s", ddr_status_name(ddr.status));
   if (ddr) {
     out(", %lu MiB at %08lx", static_cast<unsigned long>(ddr.bytes >> 20U),
@@ -620,8 +696,9 @@ void report() {
   }
   out("\r\n");
   out("watchdog: %s\r\n", g_watchdog ? "running (2 s)" : "off");
-  out("keys: i report, j big-core job, p PLIC test, q PLIC probe, u PLIC "
-      "level test, f fault, r reset, b µBL, w watchdog, h hang\r\n");
+  out("keys: i report, j big-core job, m vacate SRAM, x overwrite SRAM, p "
+      "PLIC test, q PLIC probe, u PLIC level test, t TPU suite, f fault, r "
+      "reset, b µBL, w watchdog, h hang\r\n");
 }
 
 [[noreturn]] void take_fault() {
@@ -638,6 +715,12 @@ void on_key(int c) {
     case 'j':
       run_big_job();
       break;
+    case 'm':
+      vacate_sram();
+      break;
+    case 'x':
+      scribble_sram();
+      break;
     case 'p':
       plic_pending_test();
       break;
@@ -647,6 +730,25 @@ void on_key(int c) {
     case 'u':
       plic_level_test();
       break;
+    case 't': {
+      // A hang ends in a chip reset (to the boot ROM), not a wedged board.
+      if (!g_watchdog) {
+        platform::watchdog_start(4000U);
+        g_watchdog = true;
+        out("watchdog 0 started: 4 s, kicked by the suite and the main "
+            "loop\r\n");
+      }
+      static const tpu_suite::Io io = {
+          [](const char* text, size_t length) {
+            (void)g_out.write(reinterpret_cast<const uint8_t*>(text), length);
+          },
+          flush_output,
+          [] {
+            if (g_watchdog) platform::watchdog_kick();
+          }};
+      tpu_suite::run(io);
+      break;
+    }
     case 'f':
       out("taking an illegal-instruction fault\r\n");
       send_output();
