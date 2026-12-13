@@ -9,9 +9,9 @@ target_link_libraries(test_wifi_crypto_and_frames PRIVATE mucore::wifi)
 mucore_add_host_test(test_wifi_sta test_wifi_sta.cpp)
 target_link_libraries(test_wifi_sta PRIVATE mucore::wifi)
 
-# The SG2002 DDR reader (src/mucore/mubl/sg2002.hpp) against µBL's app/mubl_sg2002.h: from
-# third_party/mubl, or the checkout MUCORE_MUBL_DIR names.  Left out while neither has the DDR
-# record.
+# SG2002 DDR park-block reader test (src/mucore/mubl/sg2002.hpp against
+# app/mubl_sg2002.h from third_party/mubl or MUCORE_MUBL_DIR). Omitted if
+# neither checkout includes the DDR record.
 set(_mubl_app_dir "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/mubl/app")
 if(MUCORE_MUBL_DIR)
     set(_mubl_app_dir "${MUCORE_MUBL_DIR}/app")
@@ -27,8 +27,8 @@ else()
     message(STATUS "test_sg2002_park left out: no µBL with the SG2002 DDR record (MUCORE_MUBL_DIR)")
 endif()
 
-# The SG2002 TPU driver (src/mucore/chip/sg2002/tpu): its command words, batch bookkeeping and
-# job sequencing against a scripted register model.
+# SG2002 TPU driver host tests (descriptor encoding, batch bookkeeping, and
+# runtime state machine against a register model).
 set(_sg2002_tpu_dir "${CMAKE_CURRENT_SOURCE_DIR}/../src/mucore/chip/sg2002/tpu")
 foreach(_part batch transfer compute runtime)
     mucore_add_host_test(test_sg2002_tpu_${_part} tpu/${_part}_test.c
@@ -76,8 +76,8 @@ if(MUCORE_RUN_ESP32C3_BUILD_TESTS)
     )
 endif()
 
-# Needs an RV64-capable RISC-V GCC and a µBL with the SG2002 port: third_party/mubl, or the
-# checkout MUCORE_MUBL_DIR names (passed through).  Skips without them.
+# Requires an RV64-capable RISC-V GCC and a µBL checkout with the SG2002 port
+# (third_party/mubl or MUCORE_MUBL_DIR); skips if either is unavailable.
 option(MUCORE_RUN_SG2002_BUILD_TESTS "Run bare-metal SG2002 (LicheeRV Nano) cross-compilation tests via ctest" ON)
 if(MUCORE_RUN_SG2002_BUILD_TESTS)
     add_test(

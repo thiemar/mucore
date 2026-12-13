@@ -1,13 +1,12 @@
-// USB serial port on µBL's polled CDC-ACM device driver
-// (third_party/mubl/src/hal/usb, built by chip.cmake), and the four things that
-// driver asks of its host.
+// USB CDC-ACM serial port backed by µBL's polled device driver
+// (third_party/mubl/src/hal/usb) and its required HAL callbacks.
 #include <cstdint>
 
 #include "mucore/arch/riscv64/mmio.hpp"
 #include "mucore/chip/sg2002/chip.hpp"
 #include "mucore/hal/platform.hpp"
 
-// µBL's driver (src/hal/hal.h, src/hal/usb/usb_cdc.h).
+// µBL USB driver declarations (src/hal/hal.h, src/hal/usb/usb_cdc.h).
 extern "C" {
 void hal_usb_start(void);
 uint8_t hal_usb_poll(void);
@@ -26,17 +25,18 @@ void sg2002_usb_stop(void);
 
 extern "C" void hal_delay_us(uint32_t us) { mucore::platform::delay_us(us); }
 
-// The USB serial number: the same bytes as µBL's (platform::unique_id), zero
-// padded.
+// Populate the 16-byte USB serial number from platform::unique_id, zero-padded.
 extern "C" void hal_unique_id(uint8_t out[16]) {
   for (uint32_t i = 0; i < 16U; i++) out[i] = 0U;
   (void)mucore::platform::unique_id(out, 16U);
 }
 
-// A B-device with VBUS present, whatever the ID and VBUS pins say (as µBL sets
-// it).
+// Enable USB clocks and force B-device mode with VBUS valid (matching µBL).
 extern "C" bool sg2002_usb_start(void) {
   namespace regs = mucore::sg2002::regs;
+  mucore::mmio::set_bits(regs::clk_en_1,
+                         regs::clk_en1_axi4_usb | regs::clk_en1_apb_usb);
+  mucore::mmio::fence();
   mucore::mmio::set_bits(regs::top_usb_phy_ctrl, regs::usb_phy_vbus_valid |
                                                      regs::usb_phy_id_override |
                                                      regs::usb_phy_id_device);

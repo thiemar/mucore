@@ -1,8 +1,6 @@
-// The C library subset µcore uses, for RV64 targets, which link without a C
-// library (the toolchains at hand carry RV32 libraries only): mem*, str*,
-// snprintf without floating point, and the C++ runtime hooks a program without
-// heap or exceptions still references.  Nothing here allocates; operator delete
-// and pure virtual calls trap, which records a fault and resets.
+// Freestanding C library subset and C++ ABI stubs for RV64 targets linked with
+// -nostdlib (mem*, str*, integer snprintf/vsnprintf, abort, pure-virtual and
+// delete traps). No heap allocation is supported.
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
@@ -10,10 +8,12 @@
 #include <cstring>
 #include <new>
 
-// GCC turns copy and fill loops into calls to memcpy and memset; inside them
-// that would recurse.
+// Prevent GCC from synthesizing recursive memcpy/memset calls inside these
+// implementations.
 #define MUCORE_NO_LIBCALLS \
   __attribute__((optimize("no-tree-loop-distribute-patterns")))
+
+using AliasU64 = uint64_t __attribute__((may_alias));
 
 extern "C" {
 
@@ -23,7 +23,7 @@ MUCORE_NO_LIBCALLS void* memcpy(void* dst, const void* src, size_t n) {
   if (((reinterpret_cast<uintptr_t>(d) | reinterpret_cast<uintptr_t>(s)) &
        7U) == 0U) {
     for (; n >= 8U; n -= 8U, d += 8, s += 8) {
-      *reinterpret_cast<uint64_t*>(d) = *reinterpret_cast<const uint64_t*>(s);
+      *reinterpret_cast<AliasU64*>(d) = *reinterpret_cast<const AliasU64*>(s);
     }
   }
   while (n-- > 0U) *d++ = *s++;
@@ -44,7 +44,7 @@ MUCORE_NO_LIBCALLS void* memset(void* dst, int c, size_t n) {
   const auto b = static_cast<unsigned char>(c);
   if ((reinterpret_cast<uintptr_t>(d) & 7U) == 0U) {
     const uint64_t w = 0x0101010101010101ULL * b;
-    for (; n >= 8U; n -= 8U, d += 8) *reinterpret_cast<uint64_t*>(d) = w;
+    for (; n >= 8U; n -= 8U, d += 8) *reinterpret_cast<AliasU64*>(d) = w;
   }
   while (n-- > 0U) *d++ = b;
   return dst;
@@ -95,7 +95,7 @@ int strncmp(const char* a, const char* b, size_t n) {
 
 namespace {
 
-// Output into a buffer of `size` bytes, counting what would have been written.
+// Bounded output buffer tracking total formatted length.
 struct Sink {
   char* buf;
   size_t size;
@@ -110,10 +110,11 @@ struct Sink {
   }
 };
 
-// One integer conversion: digits of v in base, with sign, width, zero fill and
-// precision.
+// Format an unsigned magnitude in the given base with optional prefix
+// (e.g. "0x"), sign, width, zero-pad, and precision.
 void put_int(Sink& out, uint64_t v, bool negative, unsigned base, bool upper,
-             int width, int precision, bool left, char fill_char, char sign) {
+             unsigned width, int precision, bool left, char fill_char,
+             char sign, const char* prefix) {
   char digits[24];
   int n = 0;
   const char* set = upper ? "0123456789ABCDEF" : "0123456789abcdef";
@@ -124,11 +125,15 @@ void put_int(Sink& out, uint64_t v, bool negative, unsigned base, bool upper,
   if (precision == 0 && n == 1 && digits[0] == '0') n = 0;
   const int zeros = precision > n ? precision - n : 0;
   const char lead = negative ? '-' : sign;
-  const int body = n + zeros + (lead != '\0' ? 1 : 0);
-  const int gap = width > body ? width - body : 0;
+  const int prefix_len =
+      prefix != nullptr ? static_cast<int>(strlen(prefix)) : 0;
+  const unsigned body = static_cast<unsigned>(
+      n + zeros + prefix_len + (lead != '\0' ? 1 : 0));
+  const int gap = width > body ? static_cast<int>(width - body) : 0;
   const bool zero_fill = fill_char == '0' && !left && precision < 0;
   if (!left && !zero_fill) out.pad(' ', gap);
   if (lead != '\0') out.put(lead);
+  for (int i = 0; i < prefix_len; i++) out.put(prefix[i]);
   if (zero_fill) out.pad('0', gap);
   out.pad('0', zeros);
   while (n > 0) out.put(digits[--n]);
@@ -139,9 +144,9 @@ void put_int(Sink& out, uint64_t v, bool negative, unsigned base, bool upper,
 
 extern "C" {
 
-// %d %i %u %x %X %o %c %s %p %% with flags - 0 + space, width and precision (*
-// included) and the length modifiers hh h l ll z j t.  No floating point: µcore
-// formats floats itself.
+// Supports %d %i %u %x %X %o %c %s %p %% with flags (-, 0, +, space, #),
+// width, precision (including '*'), and length modifiers (hh, h, l, ll, z, j,
+// t). Floating-point conversions are unsupported.
 int vsnprintf(char* buf, size_t size, const char* fmt, va_list ap) {
   Sink out{buf, size, 0};
   for (const char* p = fmt; *p != '\0'; p++) {
@@ -151,6 +156,7 @@ int vsnprintf(char* buf, size_t size, const char* fmt, va_list ap) {
     }
     p++;
     bool left = false;
+    bool alt = false;
     char fill = ' ';
     char sign = '\0';
     for (;; p++) {
@@ -162,20 +168,26 @@ int vsnprintf(char* buf, size_t size, const char* fmt, va_list ap) {
         sign = '+';
       } else if (*p == ' ') {
         if (sign == '\0') sign = ' ';
+      } else if (*p == '#') {
+        alt = true;
       } else {
         break;
       }
     }
-    int width = 0;
+    unsigned width = 0;
     if (*p == '*') {
-      width = va_arg(ap, int);
-      if (width < 0) {
+      const int w = va_arg(ap, int);
+      if (w < 0) {
         left = true;
-        width = -width;
+        width = 0U - static_cast<unsigned>(w);
+      } else {
+        width = static_cast<unsigned>(w);
       }
       p++;
     } else {
-      while (*p >= '0' && *p <= '9') width = width * 10 + (*p++ - '0');
+      while (*p >= '0' && *p <= '9') {
+        width = width * 10U + static_cast<unsigned>(*p++ - '0');
+      }
     }
     int precision = -1;
     if (*p == '.') {
@@ -229,7 +241,7 @@ int vsnprintf(char* buf, size_t size, const char* fmt, va_list ap) {
         const uint64_t mag =
             negative ? 0U - static_cast<uint64_t>(v) : static_cast<uint64_t>(v);
         put_int(out, mag, negative, 10U, false, width, precision, left, fill,
-                sign);
+                sign, nullptr);
         break;
       }
       case 'u':
@@ -246,20 +258,23 @@ int vsnprintf(char* buf, size_t size, const char* fmt, va_list ap) {
           if (length == -2) v = static_cast<uint8_t>(v);
         }
         const unsigned base = conv == 'u' ? 10U : (conv == 'o' ? 8U : 16U);
+        const char* prefix = nullptr;
+        if (alt && v != 0U) {
+          if (conv == 'x') prefix = "0x";
+          else if (conv == 'X') prefix = "0X";
+          else if (conv == 'o') prefix = "0";
+        }
         put_int(out, v, false, base, conv == 'X', width, precision, left, fill,
-                '\0');
+                '\0', prefix);
         break;
       }
       case 'p': {
         const auto v = reinterpret_cast<uintptr_t>(va_arg(ap, void*));
-        out.put('0');
-        out.put('x');
-        put_int(out, v, false, 16U, false, width > 2 ? width - 2 : 0, -1, left,
-                fill, '\0');
+        put_int(out, v, false, 16U, false, width, -1, left, fill, '\0', "0x");
         break;
       }
       case 'c': {
-        const int gap = width > 1 ? width - 1 : 0;
+        const int gap = width > 1U ? static_cast<int>(width - 1U) : 0;
         if (!left) out.pad(' ', gap);
         out.put(static_cast<char>(va_arg(ap, int)));
         if (left) out.pad(' ', gap);
@@ -272,7 +287,7 @@ int vsnprintf(char* buf, size_t size, const char* fmt, va_list ap) {
                              ? strnlen(s, static_cast<size_t>(precision))
                              : strlen(s);
         const int gap =
-            width > static_cast<int>(n) ? width - static_cast<int>(n) : 0;
+            width > n ? static_cast<int>(width - n) : 0;
         if (!left) out.pad(' ', gap);
         for (size_t i = 0; i < n; i++) out.put(s[i]);
         if (left) out.pad(' ', gap);
@@ -281,7 +296,7 @@ int vsnprintf(char* buf, size_t size, const char* fmt, va_list ap) {
       case '%':
         out.put('%');
         break;
-      default:  // unsupported (floating point among them): show it was there
+      default:  // unsupported specifier (including floating point)
         out.put('?');
         break;
     }
@@ -300,8 +315,7 @@ int snprintf(char* buf, size_t size, const char* fmt, ...) {
 
 [[noreturn]] void abort() { __builtin_trap(); }
 
-// Static destructors are never run: a firmware image does not exit.  The names
-// below are the C++ ABI's.
+// Static destructors never execute in bare-metal firmware (C++ ABI stubs).
 // NOLINTBEGIN(bugprone-reserved-identifier)
 int atexit(void (*)()) { return 0; }
 void* __dso_handle = nullptr;
@@ -311,7 +325,6 @@ void* __dso_handle = nullptr;
 
 }  // extern "C"
 
-// Virtual destructors reference these; nothing is ever allocated, so a call is
-// a bug.
+// Referenced by virtual destructors; heap allocation is unsupported, so trap.
 void operator delete(void*) noexcept { __builtin_trap(); }
 void operator delete(void*, size_t) noexcept { __builtin_trap(); }

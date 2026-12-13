@@ -1,16 +1,22 @@
-/* SG2002: the big C906's loop in the DDR (sram.cpp), entered as a job of µBL's.
+/* SG2002 big-C906 DDR job loop entry, cached park-job trampoline, and trap
+ * handler (see sram.cpp).
  *
- * µBL keeps the big core in a loop of its own code in the SRAM, polling its park block there for
- * jobs.  To hand the SRAM to the TPU, µcore posts mucore_sg2002_big_enter as a job, with the
- * address of mucore_sg2002_big_ctl as its argument: it saves the loop's context (its return
- * address, stack pointer, the registers a callee keeps, and mtvec), moves to a stack and a trap
- * vector in the DDR and serves µcore's own job queue (mucore_sg2002_big_loop) until told to
- * rejoin.  It then puts the context back and returns to µBL's loop, which sees its job done.
+ * µBL parks the big core in an SRAM poll loop with D-cache disabled.
+ *   - Before SRAM is vacated, mucore_sg2002_big_run_cached runs a single job
+ *     submitted via µBL's park block with big-core D-cache and FPU enabled,
+ *     then flushes and disables D-cache before returning to µBL.
+ *   - To vacate SRAM for the TPU, µcore submits mucore_sg2002_big_enter as a
+ *     µBL job with &mucore_sg2002_big_ctl as argument: it saves µBL's loop
+ *     context (ra, sp, s0-s11, gp, tp, mtvec, mstatus, mhcr, mhint), switches
+ *     to a 64-byte-aligned DDR stack and trap vector, enables big-core D-cache
+ *     and FPU, and runs mucore_sg2002_big_loop until kCmdRejoin is set. On
+ *     rejoin, it atomically flushes and disables D-cache, restores µBL's CSRs
+ *     and registers, invalidates I-cache, and returns to µBL.
  *
- * A trap on the big core while it is here (a job's fault) is noted in the control block and the
- * loop starts again on a fresh stack: the job is abandoned, as µBL's own loop does.
+ * Traps during a job are recorded in the control block and restart the loop on
+ * a clean stack; traps outside a job halt cleanly instead of looping forever.
  *
- * Offsets into the control block: keep them in step with sram.cpp (static_asserts there).
+ * Control-block field offsets must match the static_asserts in sram.cpp.
  */
 
 #define CTL_RA 0
@@ -19,17 +25,76 @@
 #define CTL_GP 112
 #define CTL_TP 120
 #define CTL_MTVEC 128
-#define CTL_STACK 136
+#define CTL_MSTATUS 136
+#define CTL_MHCR 144
+#define CTL_MHINT 152
+#define CTL_STACK 160
 
-/* What this job returns to µBL when it rejoins its loop: "RJOIN" (sram.cpp kRejoined). */
+#define MXSTATUS 0x7c0
+#define MHCR 0x7c1
+#define MHINT 0x7c5
+#define MXSTATUS_THEADISAEE (1 << 22)
+#define MHCR_DCACHE_ON 0x7f
+#define MHINT_DCACHE_ON 0x610c
+
+/* Return value indicating clean rejoin to µBL's loop: "RJOIN" (kRejoined in sram.cpp). */
 #define REJOINED 0x4E494F4A52
 
     .section .text.mucore_sg2002_big, "ax"
     .balign 4
+    .global mucore_sg2002_big_run_cached
+    .type mucore_sg2002_big_run_cached, @function
+/* uint64_t mucore_sg2002_big_run_cached(uint64_t park_job_ptr): runs
+ * park_job->entry(park_job->arg) on the big core with D-cache and FPU enabled,
+ * then flushes and disables D-cache before returning to µBL's park loop. */
+mucore_sg2002_big_run_cached:
+    addi sp, sp, -48
+    sd ra, 0(sp)
+    sd s0, 8(sp)
+    sd s1, 16(sp)
+    sd s2, 24(sp)
+    sd s3, 32(sp)
+    csrr s1, mstatus
+    csrr s2, MHCR
+    csrr s3, MHINT
+    ld s0, 0(a0)                        /* job function pointer */
+    ld a0, 8(a0)                        /* job argument */
+    li t0, MXSTATUS_THEADISAEE
+    csrs MXSTATUS, t0
+    li t0, 0x2000                       /* mstatus.FS = Initial */
+    csrs mstatus, t0
+    fscsr zero
+    li t0, MHCR_DCACHE_ON
+    li t1, MHINT_DCACHE_ON
+    .4byte 0x0020000b                   /* th.dcache.iall */
+    .4byte 0x0180000b                   /* th.sync */
+    csrs MHCR, t0
+    csrs MHINT, t1
+    .4byte 0x01a0000b                   /* th.sync.i */
+    fence iorw, iorw
+    jalr s0
+    /* Flush and restore µBL's cache/FPU CSRs with no memory ops in between. */
+    .4byte 0x0030000b                   /* th.dcache.ciall */
+    .4byte 0x0180000b                   /* th.sync */
+    csrw MHCR, s2
+    csrw MHINT, s3
+    .4byte 0x0180000b                   /* th.sync */
+    csrw mstatus, s1
+    fence iorw, iorw
+    ld ra, 0(sp)
+    ld s0, 8(sp)
+    ld s1, 16(sp)
+    ld s2, 24(sp)
+    ld s3, 32(sp)
+    addi sp, sp, 48
+    ret
+    .size mucore_sg2002_big_run_cached, . - mucore_sg2002_big_run_cached
+
+    .balign 4
     .global mucore_sg2002_big_enter
     .type mucore_sg2002_big_enter, @function
-/* uint64_t mucore_sg2002_big_enter(uint64_t ctl), on the big core: machine mode, interrupts off,
- * on µBL's stack in the park block. */
+/* uint64_t mucore_sg2002_big_enter(uint64_t ctl): invoked on big core in
+ * M-mode with interrupts and D-cache disabled on µBL's park-block stack. */
 mucore_sg2002_big_enter:
     sd ra, CTL_RA(a0)
     sd sp, CTL_SP(a0)
@@ -49,21 +114,57 @@ mucore_sg2002_big_enter:
     sd tp, CTL_TP(a0)
     csrr t0, mtvec
     sd t0, CTL_MTVEC(a0)
+    csrr t0, mstatus
+    sd t0, CTL_MSTATUS(a0)
+    csrr t0, MHCR
+    sd t0, CTL_MHCR(a0)
+    csrr t0, MHINT
+    sd t0, CTL_MHINT(a0)
+    fence iorw, iorw
     la t0, mucore_sg2002_big_trap
     csrw mtvec, t0
     mv s0, a0
 1:
+    li t0, MXSTATUS_THEADISAEE
+    csrs MXSTATUS, t0
+    li t0, 0x2000                       /* mstatus.FS = Initial */
+    csrs mstatus, t0
+    fscsr zero
+    csrr t0, MHCR
+    andi t0, t0, 2                      /* mhcr.DE already set? */
+    bnez t0, 2f
+    li t0, MHCR_DCACHE_ON
+    li t1, MHINT_DCACHE_ON
+    .4byte 0x0020000b                   /* th.dcache.iall */
+    .4byte 0x0180000b                   /* th.sync */
+    csrs MHCR, t0
+    csrs MHINT, t1
+    .4byte 0x01a0000b                   /* th.sync.i */
+    fence iorw, iorw
+2:
     ld sp, CTL_STACK(s0)
     mv a0, s0
-    call mucore_sg2002_big_loop         /* returns when told to rejoin */
+    call mucore_sg2002_big_loop         /* returns on kCmdRejoin */
 
-    /* Back to µBL's loop.  Its code in the SRAM was put back while the TPU may have written
-     * there: forget any instruction-cache line of it. */
-    ld t0, CTL_MTVEC(s0)
-    csrw mtvec, t0
+    /* Load saved CSRs into registers before flushing and disabling D-cache so
+     * no memory accesses occur between th.dcache.ciall and restoring mhcr. */
+    ld t1, CTL_MHCR(s0)
+    ld t2, CTL_MHINT(s0)
+    ld t3, CTL_MSTATUS(s0)
+    ld t4, CTL_MTVEC(s0)
+    .4byte 0x0030000b                   /* th.dcache.ciall */
+    .4byte 0x0180000b                   /* th.sync */
+    csrw MHCR, t1
+    csrw MHINT, t2
+    .4byte 0x0180000b                   /* th.sync */
+    csrw mstatus, t3
+    csrw mtvec, t4
+    /* Invalidate I-cache because SRAM was overwritten by the TPU and restored
+     * from DDR. */
     fence.i
     .4byte 0x0100000b                   /* th.icache.iall */
     .4byte 0x01a0000b                   /* th.sync.i */
+    fence iorw, iorw
     mv a0, s0
     ld ra, CTL_RA(a0)
     ld sp, CTL_SP(a0)
@@ -85,11 +186,16 @@ mucore_sg2002_big_enter:
     ret
     .size mucore_sg2002_big_enter, . - mucore_sg2002_big_enter
 
-    /* mtvec in direct mode: any trap lands here, interrupts already off.  The job is abandoned:
-     * note why (mucore_sg2002_big_trapped) and wait for the next on a fresh stack. */
+    /* Direct-mode mtvec handler (interrupts disabled): record trap metadata in
+     * mucore_sg2002_big_ctl and restart the loop if a job was running; halt if
+     * the loop itself trapped. */
     .balign 64
     .type mucore_sg2002_big_trap, @function
 mucore_sg2002_big_trap:
+    csrw mie, zero
+    csrci mstatus, 8
+    li t0, MXSTATUS_THEADISAEE
+    csrs MXSTATUS, t0
     la s0, mucore_sg2002_big_ctl
     ld sp, CTL_STACK(s0)
     mv a0, s0
@@ -97,5 +203,8 @@ mucore_sg2002_big_trap:
     csrr a2, mepc
     csrr a3, mtval
     call mucore_sg2002_big_trapped
-    j 1b
+    bnez a0, 1b
+3:
+    wfi
+    j 3b
     .size mucore_sg2002_big_trap, . - mucore_sg2002_big_trap

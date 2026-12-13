@@ -1,13 +1,11 @@
-/* Host tests of the TPU driver's configuration, batch ownership, local
- * layout, DDR ranges, scheduling waits and descriptor groups. */
+/* Host tests for TPU driver configuration, batch ownership, local layout,
+ * DDR range tracking, dependency waits, and descriptor grouping. */
 #include "fixture.h"
 
 static const tpu_shape one = {1, 1, 1, 1};
 static tpu_view *const no_reads[3] = {NULL, NULL, NULL};
 
-/* A rejected configuration leaves the caller's storage untouched.  Restore
- * the valid baseline after each case so that one defect cannot mask the
- * next. */
+/* Verify a rejected configuration leaves ctx untouched and restore baseline. */
 static void reject(tpu_config *cfg, int expected) {
   static tpu_context ctx;
   static unsigned char original[sizeof(ctx)];
@@ -20,8 +18,10 @@ static void reject(tpu_config *cfg, int expected) {
 
 static void accept(const tpu_config *cfg) {
   static tpu_context ctx;
+  fill_bytes(&ctx, 0x5a, sizeof(ctx));
   CHECK(tpu_init(&ctx, cfg) == TPU_OK);
   CHECK(ctx.state == TPU_IDLE && !ctx.generation && !ctx.count);
+  CHECK(!ctx.diag.raw && !ctx.diag.d_ctrl && !ctx.diag.groups);
 }
 
 static void check_config(void) {
@@ -51,7 +51,7 @@ static void check_config(void) {
   accept(&cfg);
   cfg.flags = UINT32_MAX;
   reject(&cfg, TPU_EINVAL);
-  /* Each bit outside TPU_FLAGS is refused, 0x1 (a retired flag) included. */
+  /* Every bit outside TPU_FLAGS (including bit 0) must be rejected. */
   for (unsigned bit = 0; bit < 32u; ++bit) {
     cfg.flags = 1u << bit;
     if (TPU_FLAGS & cfg.flags) {
@@ -78,7 +78,7 @@ static void check_config(void) {
   reject(&cfg, TPU_EINVAL);
   cfg.data.cpu = NULL;
   reject(&cfg, TPU_ERANGE);
-  cfg.tiu.cpu = NULL; /* A nonzero bus or length still asks for a TIU list. */
+  cfg.tiu.cpu = NULL; /* non-zero bus or bytes still requests a TIU list */
   reject(&cfg, TPU_ERANGE);
   cfg.tdma = (tpu_buffer){0};
   reject(&cfg, TPU_ERANGE);
@@ -87,8 +87,7 @@ static void check_config(void) {
   cfg.data.bytes = SIZE_MAX;
   reject(&cfg, TPU_ERANGE);
 
-  /* CPU and bus addresses are separate namespaces, both disjoint, partial
-   * intersections included. */
+  /* CPU and bus address spaces must be disjoint, including partial overlaps. */
   cfg.tdma.cpu = (unsigned char *)cfg.data.cpu + 64;
   reject(&cfg, TPU_ERANGE);
   cfg.tiu.cpu = cfg.tdma.cpu;
@@ -104,7 +103,7 @@ static void check_config(void) {
   CHECK(tpu_init(&ctx, &cfg) == TPU_ERANGE);
 }
 
-/* Every buffer lies in the board's DRAM window. */
+/* Buffers must reside inside config.dram. */
 static void check_dram(void) {
   tpu_config cfg = fixture();
   cfg.dram = (tpu_window){0x80000000u, 0x10000000u};
@@ -139,7 +138,7 @@ static void check_widths(void) {
   cfg.tiu.bus = max_data;
   reject(&cfg, TPU_ERANGE);
 
-  /* The TPU's own SRAM, register pages and their mirrors are out. */
+  /* Exclude TPU SRAM, MMIO register pages, and their aliases. */
   cfg.data.bus = 0x0c000000u - cfg.data.bytes;
   accept(&cfg);
   cfg.data.bus += 64;
@@ -207,7 +206,7 @@ static void check_handles(void) {
   CHECK(tpu_load(&ctx, b, 0) == TPU_ESTATE);
   CHECK(!ctx.nd && !ctx.tensors[a.index].ready);
 
-  /* Inject the last generation to test the wrap refusal (64 bits). */
+  /* Inject UINT64_MAX - 1 to verify generation wrap rejection. */
   ctx.generation = UINT64_MAX - 1u;
   CHECK(tpu_begin(&ctx) == TPU_OK);
   CHECK(tpu_alloc(&ctx, TPU_U8, one, &a) == TPU_OK);
@@ -267,6 +266,8 @@ static void check_layout(void) {
   CHECK(tpu_begin(&ctx) == TPU_OK);
   CHECK(tpu_alloc(&ctx, TPU_U8, (tpu_shape){1, 8, 128, 256}, &a) == TPU_OK);
   CHECK(ctx.local_end == 32768 && ctx.count == 1);
+  CHECK(tpu_alloc(&ctx, TPU_U8, one, NULL) == TPU_EINVAL);
+  CHECK(tpu_alloc(&ctx, (tpu_dtype)99, one, &a) == TPU_EINVAL);
   CHECK(tpu_alloc(&ctx, TPU_U8, one, &a) == TPU_ENOSPC);
   CHECK(ctx.local_end == 32768 && ctx.count == 1);
   CHECK(tpu_begin(&ctx) == TPU_OK);
@@ -278,9 +279,8 @@ static void check_layout(void) {
   CHECK(a.index == 63 && ctx.count == 64 && ctx.local_end == 1024);
 }
 
-/* A packed tensor's channels follow one another on a lane unrounded: a
- * bias's low bytes side by side, then its high bytes.  Storage is reserved
- * in 16-byte blocks. */
+/* Packed tensors omit 16-byte per-channel rounding (e.g. contiguous bias
+ * planes per lane), while total reservation remains 16-byte aligned. */
 static void check_packed_layout(void) {
   static tpu_context ctx;
   tpu_config cfg = fixture();
@@ -333,7 +333,7 @@ static void check_packed_layout(void) {
   CHECK(ctx.count == 1);
 }
 
-/* I32 holds four byte planes; an alias shares storage, strides and root. */
+/* I32 uses four byte planes; aliases share storage, strides, and root. */
 static void check_alias(void) {
   static tpu_context ctx;
   tpu_config cfg = fixture();
@@ -353,12 +353,17 @@ static void check_alias(void) {
   CHECK(tpu_alias(&ctx, sum, (tpu_dtype)9, &wide) == TPU_EINVAL);
   CHECK(tpu_alias(&ctx, low, TPU_U8, &again) == TPU_OK);
   CHECK(ctx.tensors[again.index].root == sum.index);
-  /* Storage readiness belongs to the root, through any alias. */
+  /* Readiness tracks initialized byte planes on the root: writing a narrow I8
+   * alias readies only plane 0, not the wider I32 root. */
   CHECK(tpu_store(&ctx, 0, low) == TPU_ESTATE);
+  CHECK(tpu_load(&ctx, low, 0) == TPU_OK);
+  CHECK(tpu_store(&ctx, 512, low) == TPU_OK);
+  CHECK(tpu_store(&ctx, 512, again) == TPU_OK);
+  CHECK(tpu_store(&ctx, 512, sum) == TPU_ESTATE);
   CHECK(tpu_load(&ctx, sum, 0) == TPU_OK); /* four planes of 90 bytes */
-  CHECK(le32(cfg.tdma.cpu, 13) == 8);      /* N 2 x 4 planes */
+  CHECK(le32(cfg.tdma.cpu, 3 * 16 + 13) == 8); /* N 2 x 4 planes */
   CHECK(tpu_store(&ctx, 1024, again) == TPU_OK);
-  CHECK(le32(cfg.tdma.cpu, 16 + 13) == 2);
+  CHECK(le32(cfg.tdma.cpu, 4 * 16 + 13) == 2);
   CHECK(tpu_store(&ctx, 2048, sum) == TPU_OK);
 }
 
@@ -406,7 +411,7 @@ static void check_tiu_tail(void) {
   CHECK(list[352] == 0xa5);
 }
 
-/* 65,535 commands fill a group; the next opens a second group at ID 1. */
+/* Reaching 65,535 commands closes the group and opens group 1 at ID 1. */
 static void check_last_id(void) {
   _Alignas(64) static unsigned char list[65536u * 64u];
   static tpu_context ctx;
@@ -439,8 +444,8 @@ static void check_last_id(void) {
   CHECK(ctx.nd == 1 && list[2] == 1 && list[3] == 0);
 }
 
-/* A small group limit splits a batch: IDs restart, waits never cross a
- * boundary, TIU lists start on 256-byte boundaries. */
+/* Verify multi-group splitting: IDs reset, waits stay within a group, and TIU
+ * lists align to 256-byte boundaries. */
 static void check_groups(void) {
   _Alignas(256) static unsigned char tiu[2048];
   static tpu_context ctx;
@@ -495,8 +500,7 @@ static void check_groups(void) {
   CHECK(ctx.ngroups == TPU_MAX_GROUPS && ctx.nd == 2u * TPU_MAX_GROUPS);
 }
 
-/* Without TPU_GLOBAL_RAW, a command may not read DDR that an earlier one of
- * the batch writes; nothing establishes the order of the two in DDR. */
+/* Without TPU_GLOBAL_RAW, reject reads overlapping prior batch DDR writes. */
 static void check_hazards(void) {
   static tpu_context ctx;
   tpu_config cfg = fixture();
@@ -522,19 +526,31 @@ static void check_hazards(void) {
   CHECK(tpu_memcpy(&ctx, 0x200, 0x100, 64) == TPU_OK);
 }
 
-/* Ranges stay disjoint and merge when they touch; a full set folds the new
- * range into its nearest neighbour, covering every byte. */
+/* Ranges remain disjoint and coalesce when adjacent. Disjoint writes cap at
+ * TPU_MAX_RANGES (refusing gap merges that would invalidate untouched CPU data
+ * or cause false RAW hazards); reads safely fold across gaps. */
 static void check_ranges(void) {
   static tpu_context ctx;
   tpu_config cfg = fixture();
   CHECK(tpu_init(&ctx, &cfg) == TPU_OK);
   CHECK(tpu_begin(&ctx) == TPU_OK);
   const uint64_t base = cfg.data.bus;
-  for (unsigned i = 0; i < 20; ++i)
+  for (unsigned i = 0; i < TPU_MAX_RANGES; ++i)
     CHECK(tpu_memcpy(&ctx, 0x2000 + (size_t)0x100u * i, (size_t)0x40u * i,
                      16) == TPU_OK);
   CHECK(ctx.nwrites == TPU_MAX_RANGES && ctx.nreads == TPU_MAX_RANGES);
-  for (unsigned i = 0; i < 20; ++i) {
+  /* 17th disjoint write is rejected without emitting a command. */
+  CHECK(tpu_memcpy(&ctx, 0x2000 + (size_t)0x100u * TPU_MAX_RANGES, 0x1000,
+                   16) == TPU_ENOSPC);
+  CHECK(ctx.nd == TPU_MAX_RANGES && ctx.nwrites == TPU_MAX_RANGES);
+  /* Adjacent write coalesces with an existing write range and succeeds;
+   * disjoint reads fold cleanly across gaps and untouched write gaps stay free
+   * of false TPU_EHAZARD rejections. */
+  for (unsigned i = 0; i < 4; ++i)
+    CHECK(tpu_memcpy(&ctx, 0x2010 + 16u * i, 0x2080 + (size_t)0x100u * i,
+                     16) == TPU_OK);
+  CHECK(ctx.nwrites == TPU_MAX_RANGES && ctx.nreads == TPU_MAX_RANGES);
+  for (unsigned i = 0; i < TPU_MAX_RANGES; ++i) {
     bool covered = false;
     const uint64_t at = base + 0x2000 + (uint64_t)0x100u * i;
     for (unsigned j = 0; j < ctx.nwrites; ++j)
@@ -555,8 +571,7 @@ static void check_ranges(void) {
   CHECK(ctx.nreads == 1 && ctx.reads[0].end == base + 0x30);
 }
 
-/* TPU_OVERLAP: each command waits for its own hazards only, and waits never
- * decrease along a list. */
+/* TPU_OVERLAP: wait only on conflicting ops while keeping waits monotonic. */
 static void check_overlap(void) {
   _Alignas(256) static unsigned char tiu[1024];
   static tpu_context ctx;
@@ -580,8 +595,7 @@ static void check_overlap(void) {
   CHECK(tpu_load(&ctx, b, 0x300) == TPU_OK);    /* D5: WAR on b, T2 */
   CHECK(tpu_vector_copy(&ctx, x, a) == TPU_OK); /* T3: a (D4), x (D3) */
   CHECK(tpu_store(&ctx, 0x2000, y) == TPU_OK);  /* D6: T2, kept at 2 */
-  /* D7 needs no TIU command but carries D6's wait: waits never decrease
-   * along the TDMA list (the reference's scheduling rule). */
+  /* D7 has no TIU hazard but retains D6's wait to preserve monotonic waits. */
   CHECK(tpu_memcpy(&ctx, 0x3000, 0x400, 64) == TPU_OK);
   CHECK(tpui_finalize(&ctx) == TPU_OK);
   const unsigned char *d = cfg.tdma.cpu;

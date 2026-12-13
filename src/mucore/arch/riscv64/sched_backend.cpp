@@ -1,10 +1,10 @@
-// Rate groups on the C906's CLINT software interrupt: each group > 0 runs at
-// the PLIC level of its priority (irq::level_of), with the PLIC threshold at
-// that level, so that devices and groups above it preempt it and nothing at or
-// below it does, as if it were a PLIC source of that priority.  It is not one:
-// pending a PLIC source from software can lose a hardware request on this PLIC
-// (irq.hpp).  Durations are measured with the time CSR, which keeps counting
-// while the core waits in wfi.
+// C906 scheduler backend using the CLINT software interrupt.
+//
+// Rate groups 1..5 run at their mapped PLIC priority levels (irq::level_of)
+// with the PLIC threshold raised to match, enabling preemption by higher-
+// priority groups and devices without writing PLIC pending registers (see
+// irq.hpp). Execution durations use the 25 MHz time CSR, which continues
+// counting during wfi.
 #include <atomic>
 #include <cstdint>
 
@@ -16,9 +16,8 @@ namespace mucore::sched::backend {
 
 namespace {
 
-// Pending and running groups, changed with interrupts off only (pend,
-// run_groups): a group is pending or running from its release until it
-// returns, with no gap a tick could see.
+// Pending and active group bitmasks, modified only with interrupts masked so
+// busy() never observes a gap between pend() and run_group() entry.
 std::atomic<uint32_t> pending_mask{0};
 std::atomic<uint32_t> active_mask{0};
 uint32_t level[max_groups]{};
@@ -33,9 +32,9 @@ constexpr irq::Handler kRun[max_groups] = {
     run_group<3>, run_group<4>, run_group<5>,
 };
 
-// The software interrupt (interrupts off): run the pending groups above the
-// threshold, highest level first (the lower group first between equals), and
-// return the levels of those left.
+// CLINT software interrupt callback (interrupts masked): run all pending
+// groups strictly above `threshold`, highest level first (lowest group index on
+// ties), and return the bitmask of levels still pending.
 uint32_t run_groups(uint32_t threshold) {
   for (;;) {
     const uint32_t pending = pending_mask.load(std::memory_order_relaxed);

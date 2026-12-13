@@ -1,6 +1,5 @@
-/* Shared pieces of the TPU driver's host tests: a CHECK that counts failures
- * (assert would vanish under NDEBUG) and a valid configuration whose device
- * placement follows the reference's worked example. */
+/* Shared TPU driver host test fixture: CHECK macro (active even under NDEBUG)
+ * and a valid baseline configuration. */
 #ifndef MUCORE_TESTS_TPU_FIXTURE_H_
 #define MUCORE_TESTS_TPU_FIXTURE_H_
 
@@ -38,9 +37,8 @@ static inline void copy_bytes(void *dst, const void *src, size_t n) {
   for (size_t i = 0; i < n; ++i) d[i] = s[i];
 }
 
-/* Storage equality.  The tests compare a context with a byte copy of
- * itself, padding included, to show that a refused call wrote nothing, so
- * comparing representations is exact here. */
+/* Byte-wise equality comparing full struct representations (including padding)
+ * so rejected calls are verified to leave context storage unmodified. */
 static inline bool same_bytes(const void *a, const void *b, size_t n) {
   const unsigned char *x = (const unsigned char *)a;
   const unsigned char *y = (const unsigned char *)b;
@@ -97,9 +95,8 @@ static inline uint32_t le32(const void *buffer, unsigned i) {
          ((uint32_t)p[3] << 24);
 }
 
-/* Separate host objects, placed on the device as in the worked example.
- * Every fixture() in one test shares this storage.  The DRAM window is the
- * whole 40-bit space, so that the width tests can reach its ends. */
+/* Separate host buffers mapped into a full 40-bit DRAM window so address-width
+ * tests can exercise upper bounds. All fixture() calls share this storage. */
 static inline tpu_config fixture(void) {
   _Alignas(256) static unsigned char data[0x4000];
   _Alignas(256) static unsigned char tdma[0x1000];

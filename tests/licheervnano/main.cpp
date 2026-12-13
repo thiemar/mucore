@@ -1,39 +1,27 @@
-// Sipeed LicheeRV Nano (Sophgo SG2002) bring-up and verification app: µcore on
-// the small C906, from the DDR, after µBL (which set the clocks, trained the
-// DDR and keeps the big C906 waiting for jobs in the SRAM).
+// Sipeed LicheeRV Nano (Sophgo SG2002) bring-up and verification application
+// running µcore on the small C906 from DDR after µBL.
 //
-// Board (Sipeed's board files, LicheeRV-Nano-Build: u-boot cvi_board_init.c
-// and the device tree; mubl/board.h):
-//   USB-C  the SG2002's USB 2.0 port as a device, µBL's CDC-ACM driver: the
-//          console here
-//   LED    GPIOA14, active high, pad mux PINMUX + 0x38 = 3 (also the optional
-//          ST7789's reset)
+// Board hardware (from Sipeed LicheeRV-Nano-Build and mubl/board.h):
+//   USB-C  SG2002 USB 2.0 device port using µBL's CDC-ACM driver (console)
+//   LED    GPIOA14, active high, PINMUX + 0x38 = 3 (shared with optional
+//          ST7789 display reset)
 //
 // Console keys:
-//   i  report: start cause, fault record, tick, groups, float checks, big core,
-//      the DDR µBL trained (mucore/mubl/sg2002.hpp)
-//   j  run a job on the big C906: through µBL's queue (app/mubl_sg2002.h), or
-//      µcore's in the DDR once the SRAM is vacated
-//   m  vacate the SRAM for the TPU: the big core moves to a loop in the DDR
-//      and µBL's parts of the SRAM are copied out (chip/sg2002/sram.hpp)
-//   x  overwrite the whole SRAM, µBL included, as the TPU may (after m): a
-//      reset (r, b, f) must still come back through µBL
-//   p  PLIC test: does a software write to a pending word set bits, or replace
-//      the word?
-//   q  PLIC probe: register widths, which sources have a priority register,
-//      pending and enable words
-//   u  PLIC level test: what a software clear of a pending word does to a
-//      level source (UART0's transmit-empty interrupt, source 30)
-//   f  take an illegal-instruction fault: recorded, then the small core resets
-//   r  reset the small core: µBL starts again (and with a USB host attached
-//      stays until told to boot, MUBL_USB_STAY)
-//   b  reset into µBL and stay there, for an upload
+//   i  print status report (reset cause, fault record, scheduler, float
+//      checks, big core, trained DDR geometry)
+//   j  run a job on the big C906 (via µBL park block or µcore DDR queue)
+//   m  vacate SRAM for the TPU (migrate big core to DDR, back up µBL)
+//   x  overwrite all 256 KiB of SRAM (after 'm') to verify reset restoration
+//   p  PLIC pending-register write semantics test
+//   q  PLIC register width and source capability probe
+//   u  PLIC level-triggered source test (UART0 TX-empty, source 30)
+//   f  trigger an illegal-instruction fault (recorded, then small-core reset)
+//   r  reset small C906 into µBL
+//   b  request bootloader entry via handoff block and reset into µBL
 //   w  start watchdog 0 (2 s), kicked from the main loop
-//   h  hang the main loop (watchdog started): the chip resets into the ROM
-//   t  TPU suite (tpu_suite.cpp): vacates the SRAM if needed, runs the TPU
-//      driver's transfers, vector, matrix, convolution and pooling commands
-//      and job checks against expected bytes, then a timeout and recovery;
-//      starts watchdog 0 (4 s) first if it is not running
+//   h  hang the main loop (with watchdog active) to force a chip reset
+//   t  run the TPU hardware suite (tpu_suite.cpp); vacates SRAM and starts a
+//      4 s watchdog if not already running
 #include <atomic>
 #include <cmath>
 #include <cstdarg>
@@ -43,7 +31,7 @@
 #include <iterator>
 
 // clang-format off
-// board.h first: mubl_config.h, mubl_sg2002.h and the pin macros read its settings.
+// Include board.h first so mubl_config.h, mubl_sg2002.h, and pin macros see it.
 #include "mubl/board.h"
 #include "mubl_config.h"
 #include "mubl_sg2002.h"
@@ -51,6 +39,7 @@
 #include "mucore/arch/cpu.hpp"
 #include "mucore/arch/fault.hpp"
 #include "mucore/arch/irq.hpp"
+#include "mucore/arch/riscv64/cache.hpp"
 #include "mucore/arch/riscv64/mmio.hpp"
 #include "mucore/chip/sg2002/chip.hpp"
 #include "mucore/chip/sg2002/sram.hpp"
@@ -74,8 +63,7 @@ constexpr sg::Pin kLedPin = sg::pin_from_mubl(MUBL_LED_PIN);
 sg::UsbSerial g_usb;
 sg::OutputPin g_led(kLedPin);
 
-// Console output, written and sent from the main loop only (µBL's USB driver is
-// not reentrant).
+// Console TX buffer; main-loop access only (µBL USB driver is non-reentrant).
 mucore::ByteRing<4096> g_out;
 
 __attribute__((format(printf, 1, 2))) void out(const char* fmt, ...) {
@@ -103,9 +91,8 @@ void send_output() {
   }
 }
 
-// Sends everything queued and waits until the host has taken it, polling the
-// USB stack meanwhile: what the host has seen is all that was written before.
-// Gives up after half a second without progress (no host reading).
+// Flush all queued output while polling USB until the host drains it (500 ms
+// stall timeout if no host is reading).
 void flush_output() {
   const uint8_t* p = nullptr;
   size_t left = g_out.peek(&p);
@@ -124,12 +111,10 @@ void flush_output() {
   }
 }
 
-// ---- Float work: in the rate groups and the main loop at once ---------------
+// ---- Concurrent FPU stress: main loop vs. rate groups -----------------------
 //
-// The main loop computes the same float sequence over and over while the
-// groups, which use the FPU as well, interrupt it: a result that differs from
-// the first means an interrupt corrupted the main loop's floating-point
-// registers.
+// Main loop repeatedly evaluates float_sequence() while FPU-using rate groups
+// preempt it; any mismatch indicates corrupted FP context save/restore.
 
 volatile float g_seed = 1.0f;
 
@@ -155,14 +140,11 @@ uint32_t bits(float x) {
   return u;
 }
 
-// ---- A hardware interrupt: UART0's transmit-empty interrupt -----------------
+// ---- Hardware device IRQ test: UART0 TX-empty (PLIC source 30) --------------
 //
-// The 500 Hz group raises it (IER bit 1: the line goes high at once, as the
-// transmit register is empty); its handler, attached at device priority, must
-// preempt the group at once, and drops the line again.  Every raise is handled
-// exactly once if no request is lost.  UART0 (TRM: at 0x04140000, the small
-// C906's PLIC source 30) is the boot ROM's console; nothing else uses it here,
-// and nothing is sent.
+// The 500 Hz group asserts UART0 IER bit 1 (THRE), which immediately raises
+// PLIC source 30 at prio_device to preempt the group; the ISR clears IER bit 1.
+// UART0 (0x04140000) is unused after boot ROM and transmits no characters here.
 
 constexpr int kUart0Irq = 30;
 constexpr uintptr_t kUart0Ier = 0x04140000U + 0x04U;
@@ -180,7 +162,7 @@ uint64_t g_dev_raise_time = 0;
 uint32_t g_dev_latency_max = 0;  // time ticks
 
 void uart0_isr() {
-  mmio::write_now(kUart0Ier, g_dev_ier0);  // the line low before completion
+  mmio::write_now(kUart0Ier, g_dev_ier0);  // drop line before PLIC completion
   const auto latency =
       static_cast<uint32_t>(sg::timebase::now() - g_dev_raise_time);
   if (latency > g_dev_latency_max) g_dev_latency_max = latency;
@@ -241,8 +223,7 @@ void group_led() {  // 10 Hz: the LED blinks at 1 Hz
   g_led.write((n % 10U) < 5U);
 }
 
-void group_slow() {  // 1 Hz, soft: about 3 ms of work, which the 500 Hz group
-                     // must preempt
+void group_slow() {  // 1 Hz soft group (~3 ms workload, preempted by 500 Hz)
   const uint64_t until =
       sg::timebase::now() + uint64_t{3U} * (mucore::chip::time_hz / 1000U);
   float x = g_slow_state;
@@ -252,12 +233,15 @@ void group_slow() {  // 1 Hz, soft: about 3 ms of work, which the 500 Hz group
 
 // ---- Big core ---------------------------------------------------------------
 
-// Runs on the big C906 (µBL's job queue): integer only, its FPU state is µBL's
-// business.
+// Big-core jobs executed on the big C906 (with big-core D-cache and FPU on).
 uint64_t big_job(uint64_t n) {
   uint64_t sum = 0;
   for (uint64_t i = 0; i < n; i++) sum += i * i;
   return sum;
+}
+
+uint64_t big_dcache_job(uint64_t /*arg*/) {
+  return mucore::cache::dcache_enabled() ? 1ULL : 0ULL;
 }
 
 void run_big_job() {
@@ -281,9 +265,16 @@ void run_big_job() {
       (sg::timebase::now() - t0) / (mucore::chip::time_hz / 1000000U);
   if (status == sg::big::Poll::done) {
     const uint64_t want = big_job(kN);
-    out("big core (%s queue): sum of squares below %lu = %lu in %lu us "
-        "(here: %lu, %s)\r\n",
-        queue, static_cast<unsigned long>(kN),
+    uint64_t big_dc = 0;
+    if (sg::big::run(big_dcache_job, 0U)) {
+      const uint64_t td = sg::timebase::now();
+      while (sg::big::poll(&big_dc) == sg::big::Poll::running &&
+             sg::timebase::now() - td < mucore::chip::time_hz) {
+      }
+    }
+    out("big core (%s queue, dcache %s): sum of squares below %lu = %lu in "
+        "%lu us (here: %lu, %s)\r\n",
+        queue, big_dc != 0U ? "on" : "off", static_cast<unsigned long>(kN),
         static_cast<unsigned long>(result), static_cast<unsigned long>(us),
         static_cast<unsigned long>(want),
         result == want ? "match" : "MISMATCH");
@@ -298,7 +289,7 @@ void run_big_job() {
   }
 }
 
-// ---- The SRAM ---------------------------------------------------------------
+// ---- SRAM vacation and overwrite test ---------------------------------------
 
 void vacate_sram() {
   const uint64_t t0 = sg::timebase::now();
@@ -310,8 +301,8 @@ void vacate_sram() {
       sg::big::in_ddr() ? "in the DDR" : "in µBL's loop");
 }
 
-// Every 64-bit word of the SRAM gets its own address, inverted: what the TPU
-// leaves there is unknown, so nothing of µBL's may survive.
+// Fill all 256 KiB of SRAM with inverted word addresses to verify that a
+// subsequent small-core reset cleanly restores µBL from DDR.
 void scribble_sram() {
   if (!sg::sram::vacated()) {
     out("SRAM: vacate it first (m)\r\n");
@@ -320,12 +311,12 @@ void scribble_sram() {
   constexpr uintptr_t kBase = 0x0C000000U;
   constexpr uintptr_t kEnd = kBase + 0x40000U;
   const uint64_t t0 = sg::timebase::now();
-  // The SRAM's fixed address is the point.
+  // Direct access to the fixed physical SRAM range.
   // NOLINTBEGIN(performance-no-int-to-ptr)
   for (uintptr_t a = kBase; a < kEnd; a += 8U) {
     *reinterpret_cast<volatile uint64_t*>(a) = ~static_cast<uint64_t>(a);
   }
-  mmio::fence();
+  mucore::cache::dcache_clean_invalidate(kBase, kEnd - kBase);
   uint32_t bad = 0;
   for (uintptr_t a = kBase; a < kEnd; a += 8U) {
     if (*reinterpret_cast<volatile uint64_t*>(a) != ~static_cast<uint64_t>(a)) {
@@ -342,11 +333,9 @@ void scribble_sram() {
 
 // ---- PLIC pending-register semantics ----------------------------------------
 //
-// Does a software write to a PLIC pending word set bits, or replace the word?
-// If it replaces it, pending a source from software (a read-modify-write)
-// clears any request the hardware raised in between, so µcore's rate groups do
-// not pend PLIC sources (irq.hpp).  Sources 19 (VC SBM) and 24 (LDC) are video
-// blocks that need DDR and never run here.
+// Determine whether writing a PLIC pending register sets bits or overwrites
+// the entire word (overwriting would make software RMW race with hardware).
+// Uses idle video sources 19 (VC SBM) and 24 (LDC).
 
 void plic_pending_test() {
   constexpr uintptr_t kPrio = mucore::chip::plic_base;
@@ -404,11 +393,9 @@ void plic_pending_test() {
   }
 }
 
-// PLIC probe, interrupts off throughout: how wide the priority and threshold
-// registers are (all ones written, read back, put back), which sources have a
-// priority register, and the pending and enable words.  The small core's PLIC
-// decodes 64 sources: reading the priority of source 64 (plic_base + 0x100) is
-// a load access fault.
+// Probe PLIC priority/threshold register widths and implemented source bits
+// with interrupts disabled. The small C906 PLIC implements 64 sources; reading
+// source 64 (plic_base + 0x100) raises a load access fault.
 void plic_probe() {
   constexpr uintptr_t kPrio = mucore::chip::plic_base;
   constexpr uintptr_t kPending = mucore::chip::plic_base + 0x1000U;
@@ -451,18 +438,12 @@ void plic_probe() {
   }
 }
 
-// ---- PLIC and a level-triggered source --------------------------------------
+// ---- PLIC level-triggered source behavior -----------------------------------
 //
-// What the PLIC does with a level source: UART0's transmit-empty interrupt
-// (TRM: UART0 at 0x04140000, the small C906's PLIC source 30) holds its line
-// high while the transmit register is empty and the interrupt is enabled (IER
-// bit 1).  The test clears the request by a software write (what pending a
-// source from software does to its neighbours), drops and raises the line, and
-// completes a claim with the line still high (what a handler that leaves work
-// behind does).  Interrupts stay off throughout, so the source never
-// interrupts the core; it is enabled at the PLIC, at the top priority, only so
-// that a claim finds it, and put back as it was (the device test has it
-// attached).
+// Test PLIC behavior on a level-triggered source using UART0 TX-empty (source
+// 30): software pending clear while asserted, deassert/reassert edge behavior,
+// and PLIC completion while the line remains high. Runs with interrupts
+// disabled and restores PLIC/UART0 state on exit.
 
 void plic_level_test() {
   constexpr uintptr_t kUart0 = 0x04140000U;
@@ -574,7 +555,7 @@ uint64_t g_tick_start_us = 0;
 uint32_t g_float_checks = 0;
 uint32_t g_float_mismatches = 0;
 uint32_t g_float_ref = 0;
-bool g_watchdog = false;
+uint32_t g_watchdog_ms = 0;
 mucore::mubl::HandoffInfo g_handoff{};
 
 const char* link_name(uint8_t link) {
@@ -615,10 +596,11 @@ const char* ddr_status_name(uint32_t status) {
 
 void report() {
   const uint64_t now_us = platform::time_us();
-  out("\r\n[mucore] LicheeRV Nano bring-up %u.%u, small C906, start: %s\r\n",
+  out("\r\n[mucore] LicheeRV Nano bring-up %u.%u, small C906 (dcache %s), "
+      "start: %s\r\n",
       static_cast<unsigned>(mucore::mubl::sw_version_major()),
       static_cast<unsigned>(mucore::mubl::sw_version_minor()),
-      platform::reset_cause());
+      mucore::cache::dcache_enabled() ? "on" : "off", platform::reset_cause());
   if (const auto* f = mucore::fault::last()) {
     out("fault: %u so far, the last: mcause %lx mepc %lx mtval %lx ra %lx sp "
         "%lx\r\n",
@@ -695,7 +677,11 @@ void report() {
         static_cast<unsigned>(ddr.train_us));
   }
   out("\r\n");
-  out("watchdog: %s\r\n", g_watchdog ? "running (2 s)" : "off");
+  if (g_watchdog_ms != 0U) {
+    out("watchdog: running (%u ms)\r\n", static_cast<unsigned>(g_watchdog_ms));
+  } else {
+    out("watchdog: off\r\n");
+  }
   out("keys: i report, j big-core job, m vacate SRAM, x overwrite SRAM, p "
       "PLIC test, q PLIC probe, u PLIC level test, t TPU suite, f fault, r "
       "reset, b µBL, w watchdog, h hang\r\n");
@@ -731,10 +717,10 @@ void on_key(int c) {
       plic_level_test();
       break;
     case 't': {
-      // A hang ends in a chip reset (to the boot ROM), not a wedged board.
-      if (!g_watchdog) {
+      // Ensure a bus/TPU hang triggers a watchdog chip reset into boot ROM.
+      if (g_watchdog_ms == 0U) {
         platform::watchdog_start(4000U);
-        g_watchdog = true;
+        g_watchdog_ms = 4000U;
         out("watchdog 0 started: 4 s, kicked by the suite and the main "
             "loop\r\n");
       }
@@ -744,39 +730,39 @@ void on_key(int c) {
           },
           flush_output,
           [] {
-            if (g_watchdog) platform::watchdog_kick();
+            if (g_watchdog_ms != 0U) platform::watchdog_kick();
           }};
       tpu_suite::run(io);
       break;
     }
     case 'f':
       out("taking an illegal-instruction fault\r\n");
-      send_output();
-      platform::delay_us(20000U);
+      flush_output();
+      g_usb.stop();
       take_fault();
     case 'r':
       out("resetting the small core\r\n");
-      send_output();
-      platform::delay_us(20000U);
+      flush_output();
+      g_usb.stop();
       platform::reset();
     case 'b':
       out("resetting into µBL\r\n");
-      send_output();
-      platform::delay_us(20000U);
+      flush_output();
+      g_usb.stop();
       mucore::mubl::request_bootloader(MUBL_LINK_USB);
       platform::reset();
     case 'w':
       platform::watchdog_start(2000U);
-      g_watchdog = true;
+      g_watchdog_ms = 2000U;
       out("watchdog 0 started: 2 s, kicked from the main loop\r\n");
       break;
     case 'h':
-      if (!g_watchdog) {
+      if (g_watchdog_ms == 0U) {
         out("start the watchdog first (w)\r\n");
         break;
       }
       out("hanging the main loop: the chip resets into the boot ROM\r\n");
-      send_output();
+      flush_output();
       for (;;) {
         mucore::arch::wait_for_interrupt();
       }
@@ -817,7 +803,7 @@ int main() {
     uint8_t c = 0;
     while (g_usb.read(&c, 1U) == 1U) on_key(c);
     send_output();
-    if (g_watchdog) platform::watchdog_kick();
+    if (g_watchdog_ms != 0U) platform::watchdog_kick();
     if (bits(float_sequence()) != g_float_ref) g_float_mismatches++;
     g_float_checks++;
   }

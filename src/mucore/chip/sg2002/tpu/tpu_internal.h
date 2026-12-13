@@ -1,5 +1,4 @@
-/* Private to the driver: descriptor field names (from the reference's field
- * table) and the functions the four sources share. */
+/* Internal TPU driver definitions: descriptor fields and cross-file helpers. */
 #ifndef MUCORE_CHIP_SG2002_TPU_TPU_INTERNAL_H_
 #define MUCORE_CHIP_SG2002_TPU_TPU_INTERNAL_H_
 
@@ -68,8 +67,8 @@
 #define TIU_TAIL_BYTES 128u  /* zeros after a group's list */
 #define TIU_LIST_ALIGN 256u
 
-/* One side of a TDMA command: an address and an N/C/H/W shape with byte
- * strides.  Unused fields keep their nonzero defaults. */
+/* Endpoint description for one side of a TDMA transfer (address, N/C/H/W
+ * dimensions, and byte strides). Unused fields retain non-zero defaults. */
 typedef struct {
   uint64_t addr;
   uint32_t n, c, h, w;
@@ -79,25 +78,25 @@ typedef struct {
 int tpui_building(tpu_context *ctx);
 bool tpui_overlaps(uint64_t a, uint64_t a_bytes, uint64_t b, uint64_t b_bytes);
 uint32_t tpui_planes(tpu_dtype dtype);
+uint8_t tpui_plane_mask(tpu_dtype dtype);
 uint32_t tpui_element_bytes(tpu_dtype dtype);
 int tpui_resolve(tpu_context *ctx, tpu_tensor handle, bool read,
                  tpu_view **view);
 tpu_view *tpui_root(tpu_context *ctx, const tpu_view *view);
-/* A DDR range inside config.data, as a bus address.  Check only; any state. */
+/* Validate a DDR range in config.data and return its bus address. */
 int tpui_check_global(const tpu_context *ctx, size_t offset, uint64_t bytes,
                       uint32_t align, uint64_t *bus);
-/* The same while building, refusing a read of anything an earlier command
- * of the batch writes (TPU_EHAZARD) unless TPU_GLOBAL_RAW. */
+/* Validate a DDR range while building, rejecting reads overlapping prior batch
+ * writes (TPU_EHAZARD) unless TPU_GLOBAL_RAW is set. */
 int tpui_global(tpu_context *ctx, size_t offset, uint64_t bytes, uint32_t align,
                 bool write, uint64_t *bus);
-/* After a command is appended: the DDR range it reads or writes. */
+/* Record a DDR read or write range after appending a command. */
 void tpui_record(tpu_context *ctx, uint64_t bus, uint64_t bytes, bool write);
 void tpui_dma_words(uint32_t words[16], uint32_t control, uint32_t format,
                     const tpui_endpoint *dst, const tpui_endpoint *src,
                     uint16_t value);
-/* Append a command.  `local` is the local tensor a TDMA command reads (a
- * store) or writes (a load or fill); a TIU command reads `reads` (null
- * entries allowed) and writes `write`.  Waits follow TPU_OVERLAP. */
+/* Append a TDMA or TIU descriptor and update cross-engine synchronization
+ * waits according to TPU_OVERLAP. */
 int tpui_emit_dma(tpu_context *ctx, const uint32_t words[16], tpu_view *local,
                   bool writes_local);
 int tpui_emit_tiu(tpu_context *ctx, const uint32_t logical[28],

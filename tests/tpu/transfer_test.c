@@ -1,10 +1,9 @@
-/* Host tests of the TDMA command builder: reference words, ranges, planes,
- * fills and the transpose, 40-bit addresses, strides and matrix mode.  No
- * MMIO or DMA happens here. */
+/* Host tests for TDMA descriptor encoding: reference vectors, bounds, byte
+ * planes, fills, transpose, 40-bit addresses, strides, and matrix mode. */
 #include "fixture.h"
 
-/* Reference words in the order the TDMA fetches them.  The two inline
- * fixtures get the list's ID and barrier when compared. */
+/* Reference TDMA descriptor words in wire order (inline fixtures get list ID
+ * and barrier bits added during comparison). */
 static const uint32_t linear[16] = {
     0x0000048d, 0x00000028, 0,          0,          0x00010001, 1,
     0x00010001, 64,         0x00010001, 0x00010001, 0x00010001, 0x82111000,
@@ -84,8 +83,8 @@ static void check_ranges(void) {
   CHECK(tpu_memcpy_2d(&ctx, 0, 65535, 128, 16, 16, 65535) == TPU_ERANGE);
   CHECK(tpu_memcpy_2d(&ctx, 0, 64, 128, 32, 16, 3) == TPU_EINVAL);
 
-  /* The last byte of the last row counts, with each side's own pitch;
-   * padding after the last payload need not be in the arena. */
+  /* Final row ends after payload; trailing padding after the last row need not
+   * fall within config.data. */
   const size_t end = cfg.data.bytes;
   CHECK(tpu_memcpy_2d(&ctx, end - 143, 64, 0, 32, 16, 3) == TPU_ERANGE);
   CHECK(tpu_memcpy_2d(&ctx, 0, 64, end - 79, 32, 16, 3) == TPU_ERANGE);
@@ -131,8 +130,7 @@ static void check_planes(void) {
   }
 }
 
-/* A packed bias moves as two batches, its low plane then its high, each a
- * lane's channels long.  Transposes and fills refuse it. */
+/* Packed bias moves as two plane batches; fills and transposes reject it. */
 static void check_bias(void) {
   static tpu_context ctx;
   tpu_config cfg = fixture();
@@ -166,8 +164,7 @@ static void check_special(void) {
   tpu_config cfg = fixture();
   tpu_tensor a, b;
   const tpu_shape s = {2, 3, 2, 5};
-  /* Silicon has run every fill and transpose the driver accepts: no flag
-   * is needed. */
+  /* Fills and transposes are accepted without extra feature flags. */
   cfg.flags = 0;
   CHECK(tpu_init(&ctx, &cfg) == TPU_OK);
   CHECK(tpu_begin(&ctx) == TPU_OK);
@@ -230,9 +227,7 @@ static void check_special(void) {
 }
 
 static void check_high_fields(void) {
-  /* A packing check only: the 40-bit addresses are never used on a device.
-   * Source and destination lie either side of 4 GiB in one mapping, so the
-   * two high bytes differ. */
+  /* Encoding test only: span 4 GiB so src/dst upper address bytes differ. */
   _Alignas(64) static unsigned char data[0x20000];
   static tpu_context ctx;
   tpu_config cfg = fixture();
@@ -268,8 +263,8 @@ static void check_full_list(void) {
   check_words(&ctx, 0, linear, true);
 }
 
-/* Caller strides: element-aligned, 16-bit rows, 32-bit channels and
- * batches; a store may not write any byte twice, a load may read one twice. */
+/* Explicit strides: element-aligned, 16-bit H stride, 32-bit C/N strides;
+ * stores forbid overlapping bytes while loads allow broadcast strides. */
 static void check_strides(void) {
   static tpu_context ctx;
   tpu_config cfg = fixture();
@@ -303,8 +298,8 @@ static void check_strides(void) {
   CHECK(ctx.nd == 4);
 }
 
-/* Matrix mode: global rows and columns with the row pitch, local column
- * tiles; a 16-bit matrix moves as twice the rows. */
+/* Matrix mode: global rows/columns with row pitch, local column tiles;
+ * 16-bit matrices transfer as two consecutive row planes. */
 static void check_matrix(void) {
   static tpu_context ctx;
   tpu_config cfg = fixture();
@@ -332,14 +327,19 @@ static void check_matrix(void) {
   CHECK(tpu_load_strided(&ctx, m, 0, &(tpu_strides){6, 3, 3}) == TPU_EINVAL);
   CHECK(tpu_transpose(&ctx, m, 0) == TPU_EINVAL);
 
-  /* Default tiles: 16 bytes.  A 16-bit matrix: four rows of planes. */
+  /* Default tile width is 16 bytes; 16-bit matrices transfer 2 row planes. */
   CHECK(tpu_alloc_matrix(&ctx, TPU_BF16, 3, 20, 0, &t) == TPU_OK);
   v = &ctx.tensors[t.index];
   CHECK(v->shape.c == 3 && v->shape.w == 8 && v->cols == 20);
+  /* BF16 matrix row pitch must be 2-byte aligned. */
+  CHECK(tpu_load_matrix(&ctx, t, 0x400, 41) == TPU_ERANGE);
+  CHECK(tpu_load_matrix(&ctx, t, 0x400, 42) == TPU_OK);
+  CHECK(tpu_store_matrix(&ctx, 0x600, 41, t) == TPU_ERANGE);
+  CHECK(tpu_store_matrix(&ctx, 0x600, 42, t) == TPU_OK);
   CHECK(tpu_alloc_matrix(&ctx, TPU_I16, 2, 3, 3, &w) == TPU_OK);
   CHECK(tpu_load(&ctx, w, 0x200) == TPU_OK);
-  CHECK(word(&ctx, 2, 13) == 4 && word(&ctx, 2, 8) == 0x00040001);
-  CHECK(word(&ctx, 2, 7) == 12);
+  CHECK(word(&ctx, 4, 13) == 4 && word(&ctx, 4, 8) == 0x00040001);
+  CHECK(word(&ctx, 4, 7) == 12);
   CHECK(tpu_load_matrix(&ctx, w, 0x300, 2) == TPU_EINVAL);
   tpu_tensor plain;
   CHECK(tpu_alloc(&ctx, TPU_I8, (tpu_shape){2, 1, 1, 3}, &plain) == TPU_OK);

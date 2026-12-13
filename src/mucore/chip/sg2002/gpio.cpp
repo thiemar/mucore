@@ -1,4 +1,4 @@
-// SG2002 GPIO ports A-D (DesignWare GPIO) and the pad multiplexer.
+// SG2002 DesignWare GPIO ports A-D and pad pinmux driver.
 #include "mucore/arch/riscv64/irq.hpp"
 #include "mucore/arch/riscv64/mmio.hpp"
 #include "mucore/chip/sg2002/chip.hpp"
@@ -13,7 +13,7 @@ uintptr_t port(Pin p) {
 
 uint32_t bit(Pin p) { return 1U << p.num; }
 
-// The data and direction registers hold a whole port: change one bit at a time.
+// Atomic single-bit update on port-wide data and direction registers.
 void update(uintptr_t reg, uint32_t mask, bool set) {
   irq::with_ceiling(0U, [&]() {
     const uint32_t v = mmio::read(reg);

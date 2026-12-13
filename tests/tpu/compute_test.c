@@ -1,6 +1,6 @@
-/* Host tests of the TIU command builder: the reference's two known
- * commands, word for word, and field checks for the rest.  No
- * model of the arithmetic is assumed here. */
+/* Host tests for TIU descriptor encoding: bit-exact comparison against
+ * reference descriptors and field validation across all TIU command classes.
+ * Does not emulate arithmetic. */
 #include "fixture.h"
 
 static tpu_context ctx;
@@ -231,8 +231,8 @@ static void tiled_matrix(void) {
   CHECK(tpu_store(&ctx, 0x200, d) == TPU_OK);
   CHECK(le32(ctx.config.tdma.cpu, 3 * 16 + 1) == 0x00012128);
 
-  /* A left matrix of one tile must fill it: silicon got spare columns
-   * wrong.  The default tile fits a row shorter than 16 bytes. */
+  /* Single-tile left matrices must fill their tile width (unused trailing
+   * columns fail on silicon); default tile width clamps to cols < 16 bytes. */
   tpu_tensor spare = matrix(TPU_I8, 2, 2, 16, 0x300);
   tpu_tensor fitted = matrix(TPU_I8, 2, 2, 0, 0x340);
   tpu_tensor right = matrix(TPU_I8, 2, 5, 5, 0x380);
@@ -256,6 +256,12 @@ static void partial_sums(void) {
   tpu_output o = {0};
   o.ps32 = TPU_PS32_MIDDLE;
   CHECK(tpu_matmul_ex(&ctx, sum, a, b, &o) == TPU_ESTATE); /* nothing yet */
+  /* Writing only the narrow I8 alias does not ready all four I32 planes. */
+  CHECK(tpu_load(&ctx, low, 0x500) == TPU_OK);
+  o.ps32 = TPU_PS32_FINISH;
+  CHECK(tpu_matmul_ex(&ctx, low, a, b, &o) == TPU_ESTATE);
+  o.ps32 = TPU_PS32_MIDDLE;
+  CHECK(tpu_matmul_ex(&ctx, sum, a, b, &o) == TPU_ESTATE);
   o.ps32 = TPU_PS32_START;
   o.shift = 2;
   CHECK(tpu_matmul_ex(&ctx, sum, a, b, &o) == TPU_EINVAL);
@@ -279,6 +285,8 @@ static void partial_sums(void) {
   o.ps32 = TPU_PS32_FINISH;
   CHECK(tpu_matmul_ex(&ctx, low, a, b, &o) == TPU_OK);
   CHECK(tpu_store(&ctx, 0x200, low) == TPU_OK);
+  /* PS32_FINISH overwrote plane 0 with quantized I8, invalidating I32 read. */
+  CHECK(tpu_store(&ctx, 0x300, sum) == TPU_ESTATE);
   CHECK(ctx.nt == 3);
   CHECK((tiu(1, 27) & 0x1fffu) == 0x115f);   /* start, I32 result */
   CHECK((tiu(2, 27) & 0x1fffu) == 0x195f);   /* middle */
@@ -326,8 +334,8 @@ static void bias_and_quantization(void) {
   CHECK(tpu_matmul_ex(&ctx, d, a, b, &q) == TPU_OK);
   CHECK(tiu(2, 26) == 0x12345);
   CHECK((tiu(2, 24) & 0x80000000u) != 0);
-  /* Channel mode takes an I32 bias: silicon read an I16 one as garbage.
-   * Without channel mode an I32 bias is refused. */
+  /* Per-channel mode requires an I32 bias (hardware misreads I16 biases);
+   * non-channel mode rejects I32 bias. */
   tpu_tensor bias32 = matrix(TPU_I32, 1, 5, 5, 0x2c0);
   q.has_bias = true;
   q.bias = bias;
@@ -404,8 +412,8 @@ static void vector_output(void) {
   CHECK(tpu_vector_mul_const_ex(&ctx, r, x, 3, NULL) == TPU_OK);
   CHECK(ctx.nt == 3);
   CHECK((tiu(2, 27) & (1u << 16)) != 0 && (tiu(3, 27) & (1u << 16)) == 0);
-  /* A product written to 16 bits takes neither a shift nor ReLU (silicon
-   * wrote it raw); MAC into a zeroed accumulator takes both. */
+  /* Widened 16-bit vector multiply rejects shift and ReLU (hardware ignores
+   * them); MAC into a zeroed accumulator supports both. */
   tpu_output s3 = {0};
   s3.shift = 3;
   CHECK(tpu_vector_mul_ex(&ctx, p, x, y, &s3) == TPU_EINVAL);
@@ -460,6 +468,10 @@ static void convolution(void) {
   const tpu_conv_params one = {1, 3, 1, 1, 1, 1, 0, 0, 0, 0};
   CHECK(tpu_conv1d(&ctx, result, signal, kernel, &one) == TPU_OK);
   CHECK((tiu(3, 24) & 0x40003fe0u) == 0x40000000);
+  tpu_output o1d = {0};
+  o1d.relu = true;
+  CHECK(tpu_conv1d_ex(&ctx, result, signal, kernel, &one, &o1d) == TPU_OK);
+  CHECK((tiu(4, 27) & (1u << 16)) != 0);
 }
 
 static void convolution_output(void) {
@@ -490,8 +502,8 @@ static void convolution_output(void) {
   CHECK(tiu(1, 3) == 0x60000001);
   CHECK(tiu(1, 14) == 0x00400100 && tiu(1, 15) == 0x30001001);
 
-  /* A partial sum: an I32 result, its planes 48 bytes apart.  Depthwise
-   * partial sums are refused: every finish stalled silicon. */
+  /* Partial sums: I32 accumulator with 48-byte plane stride; depthwise
+   * partial sums are rejected because TPU_PS32_FINISH stalls the TIU. */
   tpu_tensor filter = input(TPU_I8, (tpu_shape){1, 3, 2, 3}, 640);
   tpu_tensor part = alloc(TPU_I32, (tpu_shape){1, 3, 7, 6});
   tpu_output start = {0};
@@ -515,8 +527,8 @@ static void convolution_output(void) {
   CHECK(tpu_vector_max(&ctx, f, e, e) == TPU_OK);
 }
 
-/* Stride mode 1 reads weights packed: aligned ones only where the two
- * layouts agree.  A packed tensor is no convolution's input. */
+/* Stride mode 1 requires packed weights unless aligned and packed layouts
+ * coincide; packed tensors are rejected as convolution inputs or outputs. */
 static void convolution_weights(void) {
   setup(true);
   const tpu_conv_params k3 = {3, 3, 1, 1, 1, 1, 0, 0, 0, 0};
@@ -582,8 +594,7 @@ static void pooling(void) {
   CHECK(tpu_pool_min(&ctx, df, f, &p) == TPU_OK);            /* 6 */
   CHECK(tpu_pool_max(&ctx, df, f, &p) == TPU_OK);            /* 7 */
   const unsigned eu[7] = {0, 3, 1, 0, 3, 3, 0};
-  /* BF16 pads are finite: silicon gave a window that reached an infinite
-   * pad value 0x7f7f. */
+  /* BF16 uses largest finite pads (infinite pads yield 0x7f7f on hardware). */
   const uint32_t pad[7] = {0xff80, 0x007f, 0, 0, 0xff, 0x7f7f, 0xff7f};
   for (unsigned id = 1; id <= 7; ++id) {
     const uint32_t ctl = tiu(id, 24);
@@ -659,9 +670,8 @@ static void bitwise(void) {
     CHECK(((tiu(id, 24) >> 9) & 31u) == eu[id - 1u]);
 }
 
-/* Every encoding the driver emits has run on SG2002 silicon (README.md):
- * the commands, types and result options of the board suite are accepted,
- * and what silicon got wrong is refused. */
+/* Verify acceptance of supported TIU command/dtype/option combinations and
+ * rejection of unsupported or hardware-broken encodings (see README.md). */
 enum table_op {
   G_COPY,
   G_MUL_CONST,
@@ -875,8 +885,8 @@ static void silicon_table(void) {
   }
 }
 
-/* Invalid requests emit nothing; channel mode at a partial sum's finish is
- * valid. */
+/* Rejected requests must emit no commands; per-channel quantization is valid
+ * on TPU_PS32_FINISH. */
 static void refusal_order(void) {
   const tpu_conv_params k3 = {3, 3, 1, 1, 1, 1, 0, 0, 0, 0};
   setup(true);

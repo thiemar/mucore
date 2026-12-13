@@ -1,6 +1,6 @@
-/* Running a job: one or more descriptor groups, or one inline copy.  Both
- * engines' completion status is read here only.  The port keeps the CPU's
- * TPU interrupts masked, or only counts them. */
+/* Job execution, polling, draining, recovery, and inline (PIO) copies.
+ * Completion status is read exclusively here via polling; platform ports keep
+ * CPU TPU interrupts masked or one-shot silenced. */
 #include "tpu_internal.h"
 
 /* Physical byte addresses, one little-endian 32-bit transfer per access. */
@@ -36,11 +36,10 @@ enum {
 #define D_EFFECTIVE UINT32_C(0xffdf0000) /* all but the shape condition */
 #define D_EOD UINT32_C(0x00010000)
 #define D_IGNORE_SHAPE UINT32_C(0x00000020)
-/* D+0x0EC, named only in the reference.  On SG2002 silicon: 0x38 and 0x78
- * by turns while a transfer runs (bits 5 and 6: data moving), 0x1F once it
- * has ended and after a reset, and 0x1E while a descriptor waits on a TIU
- * that has stopped (a reset then was safe).  Bits 7-31 have read zero.
- * Quiet: bits 1-4 set and 5-6 clear, whatever bit 0. */
+/* D+0x0EC (TDMA status): reads 0x38/0x58/0x78 while transferring (bits 5-6
+ * active), 0x1F when idle or post-reset, and 0x1E when stalled waiting on a
+ * halted TIU (safe to reset); bits 31:7 read 0. Idle condition: bits 4:1 set
+ * and bits 6:5 clear, ignoring bit 0. */
 #define D_STATUS_MASK UINT32_C(0x0000007e)
 #define D_STATUS_QUIET UINT32_C(0x0000001e)
 /* T+0x100 */
@@ -54,8 +53,8 @@ enum {
 #define T_RESET_ID UINT32_C(0x00000001)
 #define T_PRE_EXE_OFF UINT32_C(0x00000800)
 
-/* Keep each transaction ordered, even across the two device pages.  Ports
- * with posted writes are responsible for any interconnect-specific flushes. */
+/* Order each register transaction across both device pages; ports with posted
+ * writes are responsible for any required interconnect flushes. */
 static uint32_t read_reg(tpu_context *ctx, uintptr_t addr) {
   const tpu_platform *p = &ctx->config.port;
   const uint32_t value = p->read32(p->user, addr);
@@ -76,7 +75,9 @@ static bool expired(tpu_context *ctx) {
 }
 
 static int fault(tpu_context *ctx, int cause) {
+  const tpu_platform *p = &ctx->config.port;
   tpu_diagnostics *d = &ctx->diag;
+  if (p->disarm) p->disarm(p->user);
   ctx->state = TPU_FAULT;
   d->group = ctx->running;
   /* Leave clocks and DMA ownership intact pending platform recovery. */
@@ -92,8 +93,8 @@ static int fault(tpu_context *ctx, int cause) {
   return cause;
 }
 
-/* Cache maintenance on whole lines.  init checked that the buffers and the
- * line size agree, so rounding stays inside the buffer. */
+/* Perform cache maintenance on whole lines; tpu_init() ensures buffer
+ * alignment matches cache_line so rounding stays within bounds. */
 static void maintain(tpu_context *ctx, const tpu_buffer *buffer, uint64_t start,
                      uint64_t end, tpu_cache_op op) {
   const tpu_platform *p = &ctx->config.port;
@@ -107,9 +108,8 @@ static void maintain(tpu_context *ctx, const tpu_buffer *buffer, uint64_t start,
   p->cache(p->user, op, &range);
 }
 
-/* Give the device what it reads and writes: the used part of each list, the
- * DDR ranges the batch reads (cleaned) and writes (cleaned and invalidated).
- * The CPU keeps the rest of the data buffer. */
+/* Transfer descriptor lists and tracked DDR ranges to device ownership
+ * (clean lists and read ranges; clean+invalidate write ranges). */
 static void hand_over(tpu_context *ctx) {
   const tpu_config *c = &ctx->config;
   size_t tiu = 0;
@@ -132,6 +132,7 @@ static void hand_over(tpu_context *ctx) {
 
 static int reclaim(tpu_context *ctx) {
   const tpu_config *c = &ctx->config;
+  if (c->port.disarm) c->port.disarm(c->port.user);
   c->port.barrier(c->port.user);
   for (uint32_t i = 0; i < ctx->nwrites; ++i)
     maintain(ctx, &c->data, ctx->writes[i].start, ctx->writes[i].end,
@@ -142,13 +143,14 @@ static int reclaim(tpu_context *ctx) {
   return TPU_OK;
 }
 
-/* The job's eight zero array bases (absolute addressing), then both high
- * words.  Once per job: the bases belong to the job, not to a group. */
+/* Zero the eight array base registers and two high-word registers once per job
+ * so descriptors use direct physical addresses. */
 static void set_bases(tpu_context *ctx) {
   for (unsigned i = 0; i < 10; ++i) write_reg(ctx, D_ARRAY + 4u * i, 0);
 }
 
-/* Sequence A: reset both engines' IDs before every group or inline copy. */
+/* Reset both engines' sync IDs and clear pending events before each group or
+ * inline copy. */
 static void reset_ids(tpu_context *ctx) {
   const uint32_t aux = read_reg(ctx, T_AUX);
   write_reg(ctx, T_AUX, aux | T_RESET_ID);
@@ -160,9 +162,8 @@ static void reset_ids(tpu_context *ctx) {
   write_reg(ctx, D_IRQ, D_ACK);
 }
 
-/* Refuse to arm on a residual event or an old completion count, with the
- * mask completion uses.  The ignored shape bit alone is logged, then read
- * again. */
+/* Verify both engines are idle with zeroed IDs and no effective pending
+ * interrupts before launching. Log the ignored shape bit if set and re-read. */
 static bool armed(tpu_context *ctx) {
   uint32_t pending = read_reg(ctx, D_IRQ);
   if (!(pending & D_EFFECTIVE) && (pending & D_CAUSES)) {
@@ -199,9 +200,9 @@ static int start_group(tpu_context *ctx, uint32_t index) {
   ctx->running = index;
   reset_ids(ctx);
   if (!armed(ctx)) return fault(ctx, TPU_EIO);
-  if (c->port.arm) c->port.arm(c->port.user);
+  if (c->port.arm && g->nd) c->port.arm(c->port.user);
   ctx->dma_pending = g->nd != 0;
-  /* The two lists can wait on one another.  Start both before polling. */
+  /* Start both lists before polling as TDMA and TIU may wait on each other. */
   if (g->nt) start_tiu(ctx, c->tiu.bus + g->tiu_offset);
   if (g->nd) start_tdma(ctx, c->tdma.bus + g->tdma_offset, g->nd);
   return TPU_OK;
@@ -243,9 +244,9 @@ static void acknowledge_dma(tpu_context *ctx) {
   d->tiu_snapshot = read_reg(ctx, T_CTRL);
 }
 
-/* One look at the running group: TPU_OK once both engines have finished it,
- * TPU_EBUSY before then, or a fault.  An unexpected cause stays pending for
- * recovery to acknowledge. */
+/* Poll the active group once: return TPU_OK when both engines complete,
+ * TPU_EBUSY while running, or TPU_EIO on error (leaving unexpected IRQ bits
+ * pending for tpu_recover). */
 static int check_group(tpu_context *ctx) {
   tpu_diagnostics *d = &ctx->diag;
   const tpu_group *g = &ctx->groups[ctx->running];
@@ -255,17 +256,19 @@ static int check_group(tpu_context *ctx) {
   if (cause && (!ctx->dma_pending || cause != D_EOD))
     return fault(ctx, TPU_EIO);
   if (ctx->dma_pending) {
-    if (!cause) return TPU_EBUSY; /* No EOD.  An ACK here could lose it. */
+    if (!cause) return TPU_EBUSY; /* wait for EOD before acknowledging */
     acknowledge_dma(ctx);
-    /* An inline copy's ID stays zero. */
-    if ((d->after_ack & D_EFFECTIVE) || (!ctx->pio && d->dma_id < g->nd))
+    /* Inline copies leave dma_id at zero; list mode must match g->nd. */
+    if ((d->after_ack & D_EFFECTIVE) ||
+        (ctx->pio ? d->dma_id != 0u : d->dma_id != g->nd))
       return fault(ctx, TPU_EIO);
     ctx->dma_pending = false;
   }
   if (g->nt) {
-    /* The done flag and ID from the same fresh read. */
+    /* Read T_DONE and command ID together from a single register sample. */
     d->tiu_last = read_reg(ctx, T_CTRL);
     if (!(d->tiu_last & T_DONE) || T_ID(d->tiu_last) < g->nt) return TPU_EBUSY;
+    if (T_ID(d->tiu_last) != g->nt) return fault(ctx, TPU_EIO);
     write_reg(ctx, T_CTRL, d->tiu_last | T_DONE);
   }
   return TPU_OK;
@@ -275,14 +278,15 @@ int tpu_poll(tpu_context *ctx) {
   if (!ctx) return TPU_EINVAL;
   if (ctx->state != TPU_RUNNING) return TPU_ESTATE;
   int rc = check_group(ctx);
-  /* A finished job is accepted however late the poll; the deadline only
-   * ends a job that is still running. */
+  /* Accept a completed group even if the deadline elapsed before this poll. */
   if (rc == TPU_EBUSY)
     return expired(ctx) ? fault(ctx, TPU_ETIMEOUT) : TPU_EBUSY;
   if (rc != TPU_OK) return rc;
   if (ctx->running + 1u < ctx->ngroups) {
-    /* Group resynchronization: IDs only, never the subsystem reset, which
-     * would destroy the local data the next group reads. */
+    /* Check shared job deadline before launching the next group. */
+    if (expired(ctx)) return fault(ctx, TPU_ETIMEOUT);
+    /* Advance to next group using ID reset only (subsystem reset would lose
+     * local SRAM contents needed by subsequent groups). */
     ctx->diag.group = ctx->running;
     rc = start_group(ctx, ctx->running + 1u);
     return rc == TPU_OK ? TPU_EBUSY : rc;
@@ -295,8 +299,8 @@ int tpu_wait(tpu_context *ctx) {
   if (!ctx) return TPU_EINVAL;
   if (ctx->state != TPU_RUNNING) return TPU_ESTATE;
   const tpu_platform *p = &ctx->config.port;
-  /* One deadline across every group and engine.  The iteration bound also
-   * stops a wedged platform timer from spinning forever. */
+  /* Shared deadline across all groups; poll_limit prevents an infinite spin if
+   * the platform tick counter stalls. */
   for (uint32_t i = 0; i < ctx->config.poll_limit; ++i) {
     const int rc = tpu_poll(ctx);
     if (rc != TPU_EBUSY) return rc;
@@ -305,14 +309,14 @@ int tpu_wait(tpu_context *ctx) {
   return fault(ctx, TPU_ETIMEOUT);
 }
 
-/* No reset while the TDMA moves data: the TRM warns that resetting a block
- * whose DMA is busy can hang the system, and on silicon it did.  Ask the TDMA
- * to stop (the reference's request, ENABLE cleared: a descriptor under way
- * still runs to its end) and wait until its status has read quiet
- * TPU_DRAIN_READS times in a row, so that a pause between descriptors does
- * not pass for the end. */
+/* Drain TDMA prior to resetting the engines (resetting during active DMA can
+ * hang the SoC bus). Clear D_CTRL.ENABLE (an active descriptor still finishes)
+ * and require TPU_DRAIN_READS consecutive idle status reads to avoid mistaking
+ * inter-descriptor gaps for completion. */
 uint32_t tpu_drain(const tpu_platform *port, uint32_t limit, uint32_t *status) {
-  if (!port || !port->read32 || !port->write32 || !port->barrier) return 0;
+  if (!port || !port->read32 || !port->write32 || !port->barrier ||
+      limit < TPU_DRAIN_READS)
+    return 0;
   const uint32_t ctrl = port->read32(port->user, D_CTRL);
   port->barrier(port->user);
   port->write32(port->user, D_CTRL, ctrl & ~D_ENABLE);
@@ -343,16 +347,15 @@ int tpu_recover(tpu_context *ctx) {
   if (ctx->state == TPU_RUNNING) return TPU_EBUSY;
   if (ctx->state != TPU_FAULT) return TPU_ESTATE;
   const tpu_platform *p = &ctx->config.port;
-  if (!drained(ctx)) return TPU_EIO; /* the engines left as they are */
-  /* An unexpected cause stays pending through the fault, for the record,
-   * and is acknowledged here, under control. */
+  if (!drained(ctx)) return TPU_EIO; /* leave engines untouched */
+  /* Acknowledge any unexpected cause left pending across the fault. */
   if (read_reg(ctx, D_IRQ) & D_EFFECTIVE) write_reg(ctx, D_IRQ, D_ACK);
   if (!p->recover(p->user)) return TPU_EIO;
   return reclaim(ctx);
 }
 
-/* An inline copy: the 16 command words go straight to D+0x010.  No list, no
- * TIU, and the command ID stays zero. */
+/* Inline (PIO) TDMA copy: write 16 descriptor words directly to D+0x010 (no
+ * descriptor list, no TIU, command ID remains zero). */
 static int inline_copy(tpu_context *ctx, size_t dst, size_t src,
                        tpui_endpoint *out, tpui_endpoint *in, uint64_t n_dst,
                        uint64_t n_src, bool linear, uint32_t timeout_ticks) {

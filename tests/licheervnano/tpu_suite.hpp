@@ -1,21 +1,21 @@
-// The TPU driver (src/mucore/chip/sg2002/tpu) on silicon: the bring-up app's
-// console key t.
+// On-target hardware verification suite for the SG2002 TPU driver
+// (src/mucore/chip/sg2002/tpu), invoked from the bring-up console via key 't'.
 #pragma once
 
 #include <cstddef>
 
 namespace tpu_suite {
 
-// The app's console, main-loop context only.
+// Bring-up console hooks (main-loop context only).
 struct Io {
-  void (*write)(const char* text, size_t length);  // queue output
-  void (*flush)();  // send what is queued, polling the USB stack
-  void (*kick)();   // feed the watchdog if it runs
+  void (*write)(const char* text, size_t length);  // enqueue output bytes
+  void (*flush)();  // transmit queued output while polling USB
+  void (*kick)();   // kick watchdog if active
 };
 
-// Opens the TPU port on first use (which vacates the SRAM), then runs every
-// check, one line each, and a summary.  The last check times a job out and
-// resets the engines mid-transfer.
+// Open the TPU port on first call (vacating SRAM), run all hardware checks and
+// probes, and print a summary. The final check exercises timeout drain and
+// recovery mid-transfer.
 void run(const Io& io);
 
 }  // namespace tpu_suite

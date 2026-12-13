@@ -118,8 +118,8 @@ class CheckFirmwareExprTest(unittest.TestCase):
             self.assertTrue(any("CRC mismatch" in e for e in errs))
 
     def test_check_stamped_bin_riscv64_header(self) -> None:
-        # SG2002: µBL's image header is the initial SP (16-byte aligned) and an even entry,
-        # with the descriptor right after it at offset 8.
+        # SG2002: µBL image header has 16-byte-aligned SP and even entry,
+        # followed immediately by the application descriptor at offset 8.
         flash_origin = 0x0C008000
         flash_end = flash_origin + 160 * 1024
         ram_origin = 0x0C030100
@@ -146,9 +146,9 @@ class CheckFirmwareExprTest(unittest.TestCase):
                 )
 
             self.assertEqual(check(image(ram_end, flash_origin + 0x40), "riscv64"), [])
-            # The Cortex-M rules reject the same image: its entry is not a Thumb address.
+            # Cortex-M validation rejects the same image because entry lacks Thumb bit 0.
             self.assertTrue(any("Thumb" in e for e in check(image(ram_end, flash_origin + 0x40), "cortex_m")))
-            # An odd entry, an entry past the image, and an SP only 8-byte aligned all fail.
+            # Odd entry, out-of-image entry, and non-16-byte-aligned SP must fail.
             self.assertTrue(any("entry" in e for e in check(image(ram_end, flash_origin + 0x41), "riscv64")))
             self.assertTrue(any("entry" in e for e in check(image(ram_end, flash_origin + 0x400), "riscv64")))
             self.assertTrue(any("SP" in e for e in check(image(ram_end - 8, flash_origin + 0x40), "riscv64")))

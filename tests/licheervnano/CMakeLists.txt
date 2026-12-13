@@ -10,9 +10,9 @@ set(CMAKE_C_EXTENSIONS OFF)
 
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../.." "${CMAKE_BINARY_DIR}/mucore")
 
-# Builds licheervnano_bringup.bin (stamped, for upload through µBL over USB), mubl-fip.bin (µBL
-# alone, for tools/sg2002_usb_boot.py or the SD card) and licheervnano_bringup-fip.bin (µBL with
-# this application after it, for the SD card).
+# Produces licheervnano_bringup.bin (stamped for USB upload via µBL),
+# mubl-fip.bin (µBL standalone for sg2002_usb_boot.py or SD card), and
+# licheervnano_bringup-fip.bin (combined SD-card image).
 mucore_add_firmware(
     TARGET licheervnano_bringup
     OUTPUT_NAME "licheervnano_bringup"

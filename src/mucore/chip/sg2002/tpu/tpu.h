@@ -1,17 +1,17 @@
 /*
- * SG2002 TPU driver: the tensor DMA engine (TDMA) and the tensor instruction
- * unit (TIU), bare metal, driven from one CPU.
+ * SG2002 bare-metal TPU driver for the tensor DMA engine (TDMA) and tensor
+ * instruction unit (TIU), driven from a single CPU.
  *
- * A batch of TDMA and TIU commands is built in caller-supplied, DMA-visible
- * buffers and then runs as one job of one or more descriptor groups.  The
- * platform callbacks (tpu_platform) own ownership, clocks, resets, register
- * access, barriers, cache maintenance and time.  The driver allocates nothing
- * and uses no floating point; like any C code it may call memcpy and memset
- * for structure copies.
+ * Commands are recorded into caller-supplied, DMA-visible descriptor buffers
+ * and submitted as one job of one or more descriptor groups. The tpu_platform
+ * callbacks manage ownership, clocks, resets, MMIO, barriers, cache
+ * maintenance, and timestamps. The driver performs no heap allocation and uses
+ * no floating-point instructions (the compiler may emit memcpy/memset calls for
+ * struct copies).
  *
- * Every encoding the driver emits has run on SG2002 silicon, and what
- * silicon got wrong is refused: README.md lists what the LicheeRV Nano's
- * suite has confirmed.
+ * Command encodings accepted by this driver have been verified on SG2002
+ * silicon, and encodings known to malfunction or stall on hardware are
+ * rejected; see README.md for hardware verification coverage.
  */
 #ifndef MUCORE_CHIP_SG2002_TPU_TPU_H_
 #define MUCORE_CHIP_SG2002_TPU_TPU_H_
@@ -56,26 +56,26 @@ typedef struct {
   uint32_t n, c, h, w;
 } tpu_shape;
 
-/* U16 and I16 hold a low byte plane then a high one, I32 four planes (the
- * 32-bit partial sums of TPU_PS32_START and TPU_PS32_MIDDLE). */
+/* U16 and I16 store low then high byte planes; I32 stores four byte planes
+ * (used for TPU_PS32_START and TPU_PS32_MIDDLE partial sums). */
 typedef enum { TPU_U8, TPU_I8, TPU_BF16, TPU_U16, TPU_I16, TPU_I32 } tpu_dtype;
 
-/* A context-bound handle, valid for one batch only. */
+/* Context-bound local tensor handle, valid for a single batch. */
 typedef struct {
   const tpu_context *owner;
   uint64_t generation;
   uint32_t index;
 } tpu_tensor;
 
-/* A whole, exclusively owned, contiguous, device-visible allocation, or a
- * range of one handed to the cache callback. */
+/* Exclusively owned, contiguous, DMA-visible buffer (or subrange passed to
+ * the cache callback). */
 typedef struct {
   void *cpu;
   uint64_t bus;
   size_t bytes;
 } tpu_buffer;
 
-/* A bus address window that the engines can reach: the board's DRAM. */
+/* Bus address window reachable by TDMA/TIU (system DRAM). */
 typedef struct {
   uint64_t base, bytes;
 } tpu_window;
@@ -84,52 +84,55 @@ typedef enum { TPU_CLEAN, TPU_CLEAN_INVALIDATE, TPU_INVALIDATE } tpu_cache_op;
 
 typedef struct {
   void *user;
-  /* Exclusive, clocked, reset and with the CPU's TPU interrupts masked. */
+  /* Acquire exclusive TPU ownership, enable clocks, reset engines, and ensure
+   * CPU TPU interrupts are masked. */
   bool (*prepare)(void *user);
-  void (*release)(void *user); /* masks again anything arm unmasked */
-  /* Called by tpu_recover once the TDMA has drained: reset the engines with
-   * clocks live; true once they are ready for the next job. */
+  void (*release)(void *user); /* re-mask any interrupt unmasked by arm */
+  /* Called by tpu_recover after TDMA drains: pulse resets with clocks active;
+   * return true if the engines are ready for subsequent jobs. */
   bool (*recover)(void *user);
   uint32_t (*read32)(void *user, uintptr_t physical);
   void (*write32)(void *user, uintptr_t physical, uint32_t value);
-  void (*barrier)(void *user); /* full compiler, memory and I/O barrier */
-  /* Maintain whole cache lines covering range, and finish the maintenance
-   * (on the C906 with th.sync.s) before returning. */
+  void (*barrier)(void *user); /* full compiler, memory, and I/O barrier */
+  /* Perform cache maintenance over whole lines covering range and complete
+   * synchronization (e.g. th.sync.s on C906) before returning. */
   void (*cache)(void *user, tpu_cache_op operation, const tpu_buffer *range);
-  uint32_t (*ticks)(void *user); /* monotonic modulo 2^32 */
-  void (*idle)(void *user);      /* optional: tpu_wait calls it between polls */
-  /* Optional: called as each group or inline copy is about to start, with
-   * both engines stopped and their events acknowledged, so the TDMA's
-   * interrupt line is low.  A port may unmask the TDMA's interrupt here for
-   * that group's end.  The line then stays high until a poll acknowledges
-   * the event, so its handler must mask the interrupt again; the driver
-   * learns of completion only by polling. */
+  uint32_t (*ticks)(void *user); /* monotonic counter modulo 2^32 */
+  void (*idle)(void *user);      /* optional hook invoked between polls */
+  /* Optional: called just before starting a group with TDMA commands or an
+   * inline copy, when both engines are idle and prior events are acknowledged
+   * (TDMA IRQ line low). A port may unmask the TDMA interrupt here; because
+   * the line stays high until polling acknowledges the event, the ISR must
+   * re-mask it. Completion detection always uses polling. */
   void (*arm)(void *user);
+  /* Optional: called on fault and before releasing ownership so a port can
+   * silence its TDMA interrupt immediately. */
+  void (*disarm)(void *user);
 } tpu_platform;
 
 typedef struct {
   tpu_platform port;
   tpu_buffer data, tdma, tiu;
-  tpu_window dram; /* every buffer lies inside it */
+  tpu_window dram; /* enclosing bus window for all buffers */
   size_t cache_line;
   uint32_t flags, poll_limit;
-  uint32_t group_limit; /* commands per engine and group; 0 for 65535 */
-  /* Status reads recovery may spend waiting for the TDMA to drain; 0 for
-   * poll_limit.  At least TPU_DRAIN_READS. */
+  uint32_t group_limit; /* max commands per engine per group; 0 for 65535 */
+  /* Max status reads in tpu_recover while draining TDMA; 0 uses poll_limit.
+   * Must be at least TPU_DRAIN_READS. */
   uint32_t drain_limit;
 } tpu_config;
 
-/* Quiet status reads in a row that tpu_drain takes as drained. */
+/* Consecutive idle status reads required by tpu_drain(). */
 #define TPU_DRAIN_READS 64u
 
 typedef struct {
   uint32_t raw, after_ack, dma_id, tiu_snapshot, tiu_last;
   uint32_t d_ctrl, d_base, d_irq, d_sync, t_ctrl, t_high, t_aux;
-  uint32_t d_status;    /* D+0x0EC at the fault, then at recovery's last look */
-  uint32_t drain_polls; /* status reads in recovery's last drain */
-  uint32_t armed;  /* D+0x008 when armed, if it held the ignored shape bit */
-  uint32_t group;  /* the group that completed last or faulted */
-  uint32_t groups; /* groups in the job */
+  uint32_t d_status;    /* D+0x0EC sampled at fault, updated during recovery */
+  uint32_t drain_polls; /* status reads taken by the last recovery drain */
+  uint32_t armed;       /* D+0x008 when armed if the ignored bit was set */
+  uint32_t group;       /* last completed or faulted group index */
+  uint32_t groups;      /* total groups in the job */
 } tpu_diagnostics;
 
 typedef enum { TPU_IDLE, TPU_BUILDING, TPU_RUNNING, TPU_FAULT } tpu_state;
@@ -143,7 +146,7 @@ typedef struct {
   uint32_t cols;  /* matrix columns, or 0 for a tensor */
   bool packed;    /* C stride unrounded (tpu_alloc_packed) */
   uint32_t root;  /* the handle that owns this storage */
-  bool ready;     /* root only: a producer has been appended */
+  uint8_t ready;  /* root only: bitmask of initialized byte planes (0..0xf) */
   uint32_t group; /* root only: the group of the IDs below */
   uint32_t dma_read, dma_write, tiu_read, tiu_write;
 } tpu_view;
@@ -174,8 +177,8 @@ struct tpu_context {
   tpu_view tensors[TPU_MAX_TENSORS];
 };
 
-/* Initialize once on fresh storage.  Begin also discards an unsubmitted
- * batch.  Never copy, modify or reinitialize a live context.  Serialize all
+/* Initialize once on fresh storage. tpu_begin() also discards an unsubmitted
+ * batch. Do not copy, modify, or reinitialize a live context; serialize all
  * callers. */
 int tpu_init(tpu_context *ctx, const tpu_config *config);
 int tpu_begin(tpu_context *ctx);
@@ -183,33 +186,33 @@ int tpu_alloc(tpu_context *ctx, tpu_dtype dtype, tpu_shape shape,
               tpu_tensor *out);
 int tpu_local_at(tpu_context *ctx, tpu_dtype dtype, tpu_shape shape,
                  uint32_t offset, tpu_tensor *out);
-/* A second handle on src's storage, read as dtype with src's shape and
- * strides: an I8 view of an I32 partial sum, for instance. */
+/* Create an alternate dtype view over src's storage with the same shape and
+ * strides (for example, an I8 view over an I32 partial-sum buffer). */
 int tpu_alias(tpu_context *ctx, tpu_tensor src, tpu_dtype dtype,
               tpu_tensor *out);
 
-/* A packed tensor: each channel's H x W elements follow the last channel
- * on its lane without rounding up to 16 bytes (an unrounded C stride).
- * Convolutions read their weights and bias packed.  Load and store it as
- * any tensor; only a convolution, as its weights or bias, accepts it. */
+/* Packed local tensor: each channel's H x W block immediately follows the
+ * previous channel on the same lane without 16-byte padding (unrounded C
+ * stride). Used for convolution weights and biases; load and store work as
+ * usual, while other compute commands reject it. */
 int tpu_packed_at(tpu_context *ctx, tpu_dtype dtype, tpu_shape shape,
                   uint32_t offset, tpu_tensor *out);
 int tpu_alloc_packed(tpu_context *ctx, tpu_dtype dtype, tpu_shape shape,
                      tpu_tensor *out);
 
-/* A rows x cols matrix in local memory: one row per batch, its columns in
- * tiles of `tile` elements on consecutive channels (0: 16 bytes per tile,
- * or the whole row when that is shorter). */
+/* rows x cols matrix in local memory: one row per batch, columns split into
+ * tiles of `tile` elements across channels (0 selects 16 bytes per tile, or
+ * `cols` if shorter). */
 int tpu_matrix_at(tpu_context *ctx, tpu_dtype dtype, uint32_t rows,
                   uint32_t cols, uint32_t tile, uint32_t offset,
                   tpu_tensor *out);
 int tpu_alloc_matrix(tpu_context *ctx, tpu_dtype dtype, uint32_t rows,
                      uint32_t cols, uint32_t tile, tpu_tensor *out);
 
-/* Global addresses are byte offsets into config.data and pitches are byte
- * strides.  Global tensors are packed NCHW unless strides are given, and a
- * U16, I16 or I32 tensor's planes follow one another N batch strides apart.
- * A matrix moves with its rows `pitch` bytes apart (packed for load/store). */
+/* Global offsets are byte offsets within config.data and pitches are byte
+ * strides. Global tensors use packed NCHW layout unless explicit strides are
+ * supplied; multi-plane dtypes (U16, I16, I32) place successive byte planes
+ * N batch strides apart. Matrices transfer with row stride `pitch`. */
 typedef struct {
   uint32_t n, c, h; /* byte strides of batches, channels and rows */
 } tpu_strides;
@@ -233,30 +236,28 @@ int tpu_fill_global(tpu_context *ctx, size_t dst, tpu_dtype dtype,
 /* Global (dst.c, dst.n, dst.h, dst.w) -> local (dst.n, dst.c, dst.h, dst.w). */
 int tpu_transpose(tpu_context *ctx, tpu_tensor dst, size_t src);
 
-/* Result handling for multiply, multiply-accumulate, matrix multiply,
- * convolution and average pooling.  Zero-initialize for the defaults. */
+/* Output options for multiply, MAC, matrix multiply, convolution, and average
+ * pooling. Zero-initialize for defaults. */
 typedef enum {
-  TPU_PS32_OFF = 0,    /* one unsplit command */
-  TPU_PS32_FINISH = 1, /* add the I32 partial sum in dst, then scale */
-  TPU_PS32_START = 2,  /* write an I32 partial sum */
-  TPU_PS32_MIDDLE = 3  /* add to the I32 partial sum */
+  TPU_PS32_OFF = 0,    /* single unsplit command */
+  TPU_PS32_FINISH = 1, /* add I32 partial sum in dst, then scale */
+  TPU_PS32_START = 2,  /* write I32 partial sum */
+  TPU_PS32_MIDDLE = 3  /* accumulate into I32 partial sum */
 } tpu_ps32;
 
 typedef struct {
-  uint32_t shift; /* integer result right shift, 0 to 31 */
+  uint32_t shift; /* integer result right shift, 0..31 */
   bool relu;      /* clamp negative results to zero */
-  bool has_bias;  /* add bias, an I16 tensor: (1, OC, 1, 1) and packed for
-                     a convolution, a 1 x N matrix for a matrix multiply; in
-                     channel mode an I32 1 x N matrix */
+  bool has_bias;  /* add bias: packed I16 (1, OC, 1, 1) for convolution,
+                     1 x N I16 matrix for matmul, or 1 x N I32 matrix in
+                     per-channel mode */
   tpu_tensor bias;
   tpu_ps32 ps32;
-  /* Channel mode (opt_chl_quan), matrix multiply only: with the sum S and
-   * the bias B, the result is ((S + B) x M) / 2^31 rounded half up, then
-   * shifted right rounding half away from zero, saturated, then ReLU.  M is
-   * `multiplier`, a signed Q31 value (0x80000000 is -1).  Silicon showed
-   * this rule exactly; without per_channel it ignored the multiplier, so
-   * the driver refuses one.  A convolution in channel mode left M unused,
-   * so convolutions refuse it. */
+  /* Per-channel quantization (opt_chl_quan), matrix multiply only: computes
+   * ((S + B) * M) / 2^31 rounded half toward +inf, then shifts right rounding
+   * half away from zero, saturates, and applies ReLU. M is `multiplier` as
+   * signed Q31 (0x80000000 = -1). Rejected when per_channel is false or on
+   * convolutions because hardware ignores quan_m in those cases. */
   uint32_t multiplier;
   bool per_channel;
 } tpu_output;
@@ -276,9 +277,9 @@ int tpu_vector_min(tpu_context *ctx, tpu_tensor dst, tpu_tensor a,
                    tpu_tensor b);
 int tpu_vector_max(tpu_context *ctx, tpu_tensor dst, tpu_tensor a,
                    tpu_tensor b);
-/* I16 data, I8 counts (the SDK keeps them within -16 to 16): positive
- * counts shift left, negative right.  I8 data is refused: on silicon it
- * stalled the TIU until reset. */
+/* I16 data with I8 shift counts (typically -16..16): positive shifts left,
+ * negative shifts right. I8 data is rejected because it stalls the TIU on
+ * SG2002 silicon. */
 int tpu_vector_shift(tpu_context *ctx, tpu_tensor dst, tpu_tensor a,
                      tpu_tensor counts);
 int tpu_vector_lookup(tpu_context *ctx, tpu_tensor dst, tpu_tensor a,
@@ -296,11 +297,10 @@ int tpu_vector_mul_const_ex(tpu_context *ctx, tpu_tensor dst, tpu_tensor src,
 int tpu_vector_mac_ex(tpu_context *ctx, tpu_tensor acc, tpu_tensor a,
                       tpu_tensor b, const tpu_output *output);
 
-/* dst = a x b.  Matrices come from tpu_alloc_matrix or tpu_matrix_at, or are
- * (rows, 1, 1, cols) tensors (one tile a row).  The result's tiles are the
- * right matrix's; the left's run along K and may be another width, but a
- * left matrix of one tile must fill it (silicon got spare columns wrong).
- * With tensor loads, a (rows, 1, 1, cols) matrix is row-major in DDR. */
+/* dst = a * b. Matrices come from tpu_alloc_matrix / tpu_matrix_at or
+ * (rows, 1, 1, cols) single-tile tensors. The result uses b's tile width;
+ * a's tiles run along K and may differ, except a single-tile left matrix must
+ * fill its tile width (trailing unused columns fail on SG2002 silicon). */
 int tpu_matmul_i8(tpu_context *ctx, tpu_tensor dst, tpu_tensor a, tpu_tensor b);
 int tpu_matmul_bf16(tpu_context *ctx, tpu_tensor dst, tpu_tensor a,
                     tpu_tensor b);
@@ -312,14 +312,17 @@ typedef struct {
   uint32_t top, bottom, left, right;
 } tpu_conv_params;
 
-/* Weights are (1, OC, KH x KW, IC), or (1, C, KH, KW) for a depthwise
- * convolution, and packed (tpu_alloc_packed): aligned weights are accepted
- * only where the layouts agree, with at most eight output channels or
- * channels of whole 16-byte blocks.  Partial sums are for I8 and U8
- * ordinary convolutions: a depthwise finish stalled the TIU on silicon.
- * Channel mode is refused (see tpu_output). */
+/* Weights are packed (tpu_alloc_packed) with shape (1, OC, KH * KW, IC) for
+ * standard convolution or (1, C, KH, KW) for depthwise convolution; aligned
+ * weights are accepted only when the aligned and packed layouts coincide
+ * (OC <= 8 or 16-byte-multiple channel size). Partial sums apply only to
+ * standard I8/U8 convolutions (depthwise TPU_PS32_FINISH stalls the TIU).
+ * Per-channel quantization is rejected (see tpu_output). */
 int tpu_conv1d(tpu_context *ctx, tpu_tensor dst, tpu_tensor input,
                tpu_tensor weights, const tpu_conv_params *params);
+int tpu_conv1d_ex(tpu_context *ctx, tpu_tensor dst, tpu_tensor input,
+                  tpu_tensor weights, const tpu_conv_params *params,
+                  const tpu_output *output);
 int tpu_conv2d(tpu_context *ctx, tpu_tensor dst, tpu_tensor input,
                tpu_tensor weights, const tpu_conv_params *params);
 int tpu_depthwise_conv(tpu_context *ctx, tpu_tensor dst, tpu_tensor input,
@@ -331,7 +334,7 @@ int tpu_depthwise_conv_ex(tpu_context *ctx, tpu_tensor dst, tpu_tensor input,
                           tpu_tensor weights, const tpu_conv_params *params,
                           const tpu_output *output);
 
-/* Pooling windows: kh x kw, steps 1 to 31, padding 0 to 15 per side. */
+/* Pooling windows: kh x kw, steps 1..31, padding 0..15 per side. */
 typedef struct {
   uint32_t kh, kw, step_y, step_x;
   uint32_t top, bottom, left, right;
@@ -341,36 +344,37 @@ int tpu_pool_max(tpu_context *ctx, tpu_tensor dst, tpu_tensor src,
                  const tpu_pool_params *params);
 int tpu_pool_min(tpu_context *ctx, tpu_tensor dst, tpu_tensor src,
                  const tpu_pool_params *params);
-/* The window sum times multiplier (raw I8 or BF16 bits), then output. */
+/* Window sum times multiplier (raw U8, I8, or BF16 bits), then output. */
 int tpu_pool_avg(tpu_context *ctx, tpu_tensor dst, tpu_tensor src,
                  const tpu_pool_params *params, uint32_t multiplier,
                  const tpu_output *output);
 
-/* A successful submit hands the batch's DDR ranges and command lists to the
- * device until poll or wait succeeds.  Poll checks once and returns
- * TPU_EBUSY while the job runs; wait polls until it ends.  On TPU_FAULT keep
- * every resource reserved until recovery succeeds.
+/* Submitting a batch transfers ownership of its DDR ranges and descriptor
+ * buffers to the device until tpu_poll() or tpu_wait() completes. tpu_poll()
+ * checks once and returns TPU_EBUSY while running; tpu_wait() polls until
+ * completion. After TPU_FAULT, keep all buffers reserved until tpu_recover()
+ * succeeds.
  *
- * Recovery resets the engines only once the TDMA has drained (tpu_drain,
- * bounded by drain_limit; diag.d_status, diag.drain_polls).  A reset with a
- * transfer under way can hang the whole chip.  If the TDMA does not drain,
- * recovery returns TPU_EIO and touches nothing more: call it again later, or
- * recover the platform (a chip reset). */
+ * tpu_recover() resets the engines only after tpu_drain() succeeds (bounded by
+ * drain_limit; recorded in diag.d_status and diag.drain_polls), because
+ * resetting during active DMA can hang the SoC bus. If draining fails,
+ * tpu_recover() returns TPU_EIO without pulsing resets; retry later or
+ * perform a chip reset. */
 int tpu_submit(tpu_context *ctx, uint32_t timeout_ticks);
 int tpu_poll(tpu_context *ctx);
 int tpu_wait(tpu_context *ctx);
 int tpu_recover(tpu_context *ctx);
 
-/* What recovery does before a reset, for a port that must stop the engines
- * itself (to take back the SRAM, say): asks the TDMA to stop and waits until
- * its status word (D+0x0EC) has read quiet TPU_DRAIN_READS times in a row,
- * calling the port's idle hook between reads.  Returns the reads it took, or
- * 0 if it did not drain within limit reads: then do not reset the engines.
- * status, if not NULL, receives the last word read. */
+/* Drain TDMA prior to resetting the engines (also callable by a platform port
+ * when reclaiming SRAM): clears D_CTRL.ENABLE and polls D+0x0EC until
+ * TPU_DRAIN_READS consecutive idle readings occur, calling port->idle between
+ * reads. Returns the number of reads taken, or 0 if TDMA did not drain within
+ * `limit` reads (in which case do not reset the engines). If `status` is
+ * non-NULL, stores the last read status word. */
 uint32_t tpu_drain(const tpu_platform *port, uint32_t limit, uint32_t *status);
 
-/* Inline (PIO) DDR-to-DDR copies, each its own job: from TPU_IDLE, then poll
- * or wait.  Offsets are into config.data. */
+/* Inline (PIO) DDR-to-DDR copy jobs starting from TPU_IDLE (followed by
+ * tpu_poll or tpu_wait). Offsets are within config.data. */
 int tpu_pio_copy(tpu_context *ctx, size_t dst, size_t src, uint32_t bytes,
                  uint32_t timeout_ticks);
 int tpu_pio_copy_2d(tpu_context *ctx, size_t dst, uint32_t dst_pitch,

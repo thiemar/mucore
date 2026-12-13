@@ -1,5 +1,5 @@
-/* Building a batch: the configuration, local tensors, the DDR ranges the
- * batch touches, and the two command lists, split into groups. */
+/* Batch construction: configuration checks, local tensor allocation, DDR range
+ * tracking, and grouped TDMA/TIU descriptor emission. */
 #include "tpu_internal.h"
 
 bool tpui_overlaps(uint64_t a, uint64_t a_bytes, uint64_t b, uint64_t b_bytes) {
@@ -11,6 +11,10 @@ uint32_t tpui_planes(tpu_dtype dtype) {
   return (dtype == TPU_U16 || dtype == TPU_I16) ? 2u : 1u;
 }
 
+uint8_t tpui_plane_mask(tpu_dtype dtype) {
+  return (uint8_t)((1u << tpui_planes(dtype)) - 1u);
+}
+
 uint32_t tpui_element_bytes(tpu_dtype dtype) {
   return dtype == TPU_BF16 ? 2u : 1u;
 }
@@ -20,8 +24,7 @@ static bool inside(const tpu_window *window, uint64_t bus, uint64_t bytes) {
          bytes <= window->bytes - (bus - window->base);
 }
 
-/* The caller certifies ownership of the mappings.  Reject overlaps in both
- * address spaces, even with distinct CPU aliases. */
+/* Reject buffer overlaps in bus and CPU address spaces (including aliases). */
 static bool valid_buffer(const tpu_buffer *b, uint64_t alignment,
                          uint64_t limit, const tpu_config *c,
                          const tpu_context *ctx) {
@@ -34,8 +37,7 @@ static bool valid_buffer(const tpu_buffer *b, uint64_t alignment,
   if ((b->bus & (alignment - 1u)) ||
       tpui_overlaps(p, b->bytes, (uintptr_t)ctx, sizeof(*ctx)))
     return false;
-  /* Only the board's DRAM: never the TPU's own SRAM, its register pages or
-   * other peripherals, and none of the SRAM's mirrors. */
+  /* Restrict buffers to system DRAM, excluding TPU SRAM, regs, and aliases. */
   return inside(&c->dram, b->bus, b->bytes) &&
          !tpui_overlaps(b->bus, b->bytes, 0x0c000000u, 0x04000000u);
 }
@@ -57,8 +59,8 @@ static int check_config(const tpu_config *c, const tpu_context *ctx) {
       c->dram.bytes > UINT64_MAX - c->dram.base)
     return TPU_EINVAL;
 
-  /* List registers take a 40-bit TIU address and a TDMA address in 64-byte
-   * units in 32 bits. */
+  /* Descriptor list registers take a 40-bit TIU address and a 32-bit
+   * 64-byte-shifted TDMA address (38-bit address space). */
   const uint64_t limit = UINT64_C(1) << 40;
   if (!valid_buffer(&c->data, 1, limit, c, ctx) ||
       !valid_buffer(&c->tdma, TDMA_COMMAND_BYTES, limit >> 2, c, ctx) ||
@@ -79,13 +81,10 @@ int tpu_init(tpu_context *ctx, const tpu_config *config) {
   if (!ctx || !config) return TPU_EINVAL;
   int rc = check_config(config, ctx);
   if (rc != TPU_OK) return rc;
+  unsigned char *raw = (unsigned char *)ctx;
+  for (size_t i = 0; i < sizeof(*ctx); ++i) raw[i] = 0;
   ctx->config = *config;
   ctx->state = TPU_IDLE;
-  ctx->generation = 0;
-  ctx->count = ctx->local_end = 0;
-  ctx->ngroups = ctx->nd = ctx->nt = 0;
-  ctx->nreads = ctx->nwrites = 0;
-  ctx->dma_pending = ctx->pio = false;
   return TPU_OK;
 }
 
@@ -93,7 +92,7 @@ int tpu_begin(tpu_context *ctx) {
   if (!ctx) return TPU_EINVAL;
   if (ctx->state == TPU_RUNNING) return TPU_EBUSY;
   if (ctx->state != TPU_IDLE && ctx->state != TPU_BUILDING) return TPU_ESTATE;
-  /* 64 bits: at a million batches a second this lasts 584,000 years. */
+  /* Guard against 64-bit generation counter wrap. */
   if (ctx->generation == UINT64_MAX) return TPU_ERANGE;
   ++ctx->generation;
   ctx->count = ctx->local_end = 0;
@@ -126,29 +125,32 @@ int tpui_resolve(tpu_context *ctx, tpu_tensor handle, bool read,
       handle.index >= ctx->count)
     return TPU_ESTATE;
   tpu_view *v = &ctx->tensors[handle.index];
-  if (read && !tpui_root(ctx, v)->ready) return TPU_ESTATE;
+  const uint8_t need = tpui_plane_mask(v->dtype);
+  if (read && (tpui_root(ctx, v)->ready & need) != need) return TPU_ESTATE;
   *view = v;
   return TPU_OK;
 }
 
 static int place(tpu_context *ctx, tpu_dtype dtype, tpu_shape s,
-                 uint32_t offset, uint32_t cols, bool packed, tpu_tensor *out) {
+                 uint32_t offset, uint32_t cols, bool packed, bool bump,
+                 tpu_tensor *out) {
   int rc = tpui_building(ctx);
   if (rc != TPU_OK) return rc;
   if (!out || (unsigned)dtype > TPU_I32 || !s.n || !s.c || !s.h || !s.w)
     return TPU_EINVAL;
   if (s.n > UINT16_MAX || s.c > UINT16_MAX || s.h > UINT16_MAX ||
-      s.w > UINT16_MAX || (offset & 15u) || offset >= TPU_LOCAL_BYTES)
+      s.w > UINT16_MAX || (offset & 15u))
     return TPU_ERANGE;
+  if (offset >= TPU_LOCAL_BYTES) return bump ? TPU_ENOSPC : TPU_ERANGE;
 
   const uint32_t planes = tpui_planes(dtype);
   const uint32_t w = tpui_element_bytes(dtype);
   const uint32_t h = s.w * w;
   if (h > UINT16_MAX || s.n * planes > UINT16_MAX) return TPU_ERANGE;
 
-  /* Channel blocks, aligned unless packed, are striped over the lanes from
-   * lane 0.  Bound the first product before calculating the full tensor
-   * size.  Storage is reserved in whole 16-byte blocks. */
+  /* Channel blocks (16-byte-aligned unless packed) stripe across the 8 lanes
+   * from lane 0. Bound per-batch size before computing total storage; reserve
+   * whole 16-byte blocks. */
   const uint64_t row = (uint64_t)s.h * h;
   const uint64_t c = packed ? row : (row + 15u) & ~UINT64_C(15);
   const uint64_t n = (uint64_t)((s.c + TPU_LANES - 1u) / TPU_LANES) * c;
@@ -175,7 +177,7 @@ static int place(tpu_context *ctx, tpu_dtype dtype, tpu_shape s,
   v->cols = cols;
   v->packed = packed;
   v->root = ctx->count;
-  v->ready = false;
+  v->ready = 0;
   v->group = 0;
   v->dma_read = v->dma_write = v->tiu_read = v->tiu_write = 0;
   if (ctx->local_end < offset + v->bytes) ctx->local_end = offset + v->bytes;
@@ -187,49 +189,50 @@ static int place(tpu_context *ctx, tpu_dtype dtype, tpu_shape s,
 
 int tpu_local_at(tpu_context *ctx, tpu_dtype dtype, tpu_shape shape,
                  uint32_t offset, tpu_tensor *out) {
-  return place(ctx, dtype, shape, offset, 0, false, out);
+  return place(ctx, dtype, shape, offset, 0, false, false, out);
 }
 
 int tpu_alloc(tpu_context *ctx, tpu_dtype dtype, tpu_shape shape,
               tpu_tensor *out) {
-  if (ctx && ctx->state == TPU_BUILDING && ctx->local_end == TPU_LOCAL_BYTES)
-    return TPU_ENOSPC;
-  return tpu_local_at(ctx, dtype, shape, ctx ? ctx->local_end : 0, out);
+  return place(ctx, dtype, shape, ctx ? ctx->local_end : 0, 0, false, true,
+               out);
 }
 
 int tpu_packed_at(tpu_context *ctx, tpu_dtype dtype, tpu_shape shape,
                   uint32_t offset, tpu_tensor *out) {
-  return place(ctx, dtype, shape, offset, 0, true, out);
+  return place(ctx, dtype, shape, offset, 0, true, false, out);
 }
 
 int tpu_alloc_packed(tpu_context *ctx, tpu_dtype dtype, tpu_shape shape,
                      tpu_tensor *out) {
-  if (ctx && ctx->state == TPU_BUILDING && ctx->local_end == TPU_LOCAL_BYTES)
-    return TPU_ENOSPC;
-  return tpu_packed_at(ctx, dtype, shape, ctx ? ctx->local_end : 0, out);
+  return place(ctx, dtype, shape, ctx ? ctx->local_end : 0, 0, true, true, out);
 }
 
-int tpu_matrix_at(tpu_context *ctx, tpu_dtype dtype, uint32_t rows,
-                  uint32_t cols, uint32_t tile, uint32_t offset,
-                  tpu_tensor *out) {
+static int place_matrix(tpu_context *ctx, tpu_dtype dtype, uint32_t rows,
+                        uint32_t cols, uint32_t tile, uint32_t offset,
+                        bool bump, tpu_tensor *out) {
   if (!rows || !cols || (unsigned)dtype > TPU_I32) return TPU_EINVAL;
-  /* By default a tile holds 16 bytes, or the whole row when that is shorter:
-   * a left matrix of one tile must fill it (tpu_matmul_ex). */
+  /* Default tile width is 16 bytes, clamped to cols so single-tile left
+   * matrices have no unused trailing columns (see tpu_matmul_ex). */
   if (!tile) {
     tile = 16u / tpui_element_bytes(dtype);
     if (cols < tile) tile = cols;
   }
   if (cols > UINT16_MAX || tile > UINT16_MAX) return TPU_ERANGE;
   const tpu_shape s = {rows, (cols + tile - 1u) / tile, 1u, tile};
-  return place(ctx, dtype, s, offset, cols, false, out);
+  return place(ctx, dtype, s, offset, cols, false, bump, out);
+}
+
+int tpu_matrix_at(tpu_context *ctx, tpu_dtype dtype, uint32_t rows,
+                  uint32_t cols, uint32_t tile, uint32_t offset,
+                  tpu_tensor *out) {
+  return place_matrix(ctx, dtype, rows, cols, tile, offset, false, out);
 }
 
 int tpu_alloc_matrix(tpu_context *ctx, tpu_dtype dtype, uint32_t rows,
                      uint32_t cols, uint32_t tile, tpu_tensor *out) {
-  if (ctx && ctx->state == TPU_BUILDING && ctx->local_end == TPU_LOCAL_BYTES)
-    return TPU_ENOSPC;
-  return tpu_matrix_at(ctx, dtype, rows, cols, tile, ctx ? ctx->local_end : 0,
-                       out);
+  return place_matrix(ctx, dtype, rows, cols, tile, ctx ? ctx->local_end : 0,
+                      true, out);
 }
 
 int tpu_alias(tpu_context *ctx, tpu_tensor src, tpu_dtype dtype,
@@ -261,14 +264,30 @@ int tpui_check_global(const tpu_context *ctx, size_t offset, uint64_t bytes,
   return TPU_OK;
 }
 
+/* True when [start, end) fits in `set` without merging across an untouched gap
+ * (either a free slot remains or it overlaps/abuts an existing entry). */
+static bool range_fits(const tpu_range *set, uint32_t count, uint64_t start,
+                       uint64_t end) {
+  if (count < TPU_MAX_RANGES) return true;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (start <= set[i].end && set[i].start <= end) return true;
+  }
+  return false;
+}
+
 int tpui_global(tpu_context *ctx, size_t offset, uint64_t bytes, uint32_t align,
                 bool write, uint64_t *bus) {
   int rc = tpui_building(ctx);
   if (rc != TPU_OK) return rc;
   rc = tpui_check_global(ctx, offset, bytes, align, bus);
   if (rc != TPU_OK) return rc;
-  /* Nothing establishes that a TDMA write to DDR lands before a later
-   * command of the same job reads it back. */
+  /* Do not fold disjoint write ranges across untouched gaps: invalidating a
+   * gap on reclaim would discard CPU data, and widening writes would produce
+   * false TPU_EHAZARD rejections on gap reads. */
+  if (write && !range_fits(ctx->writes, ctx->nwrites, *bus, *bus + bytes))
+    return TPU_ENOSPC;
+  /* Without TPU_GLOBAL_RAW, reject reads overlapping prior batch writes
+   * because TDMA does not guarantee read-after-write ordering in DDR. */
   if (!write && !(ctx->config.flags & TPU_GLOBAL_RAW)) {
     for (uint32_t i = 0; i < ctx->nwrites; ++i) {
       const tpu_range *w = &ctx->writes[i];
@@ -279,10 +298,11 @@ int tpui_global(tpu_context *ctx, size_t offset, uint64_t bytes, uint32_t align,
   return TPU_OK;
 }
 
-/* Keep each set disjoint.  When it is full, fold the new range into its
- * nearest neighbour: a wider range costs cache maintenance, never safety. */
+/* Maintain disjoint ranges, coalescing overlapping/adjacent spans. When full
+ * and `fold_gaps` is true (reads only), merge with the nearest neighbor so
+ * reads remain bounded while avoiding extra write invalidations. */
 static void range_add(tpu_range *set, uint32_t *count, uint64_t start,
-                      uint64_t end) {
+                      uint64_t end, bool fold_gaps) {
   for (;;) {
     uint32_t i = 0;
     while (i < *count && !(start <= set[i].end && set[i].start <= end)) ++i;
@@ -293,6 +313,7 @@ static void range_add(tpu_range *set, uint32_t *count, uint64_t start,
         ++*count;
         return;
       }
+      if (!fold_gaps) return;
       uint64_t best = UINT64_MAX;
       for (uint32_t j = 0; j < *count; ++j) {
         const uint64_t gap =
@@ -311,15 +332,19 @@ static void range_add(tpu_range *set, uint32_t *count, uint64_t start,
 
 void tpui_record(tpu_context *ctx, uint64_t bus, uint64_t bytes, bool write) {
   if (write)
-    range_add(ctx->writes, &ctx->nwrites, bus, bus + bytes);
+    range_add(ctx->writes, &ctx->nwrites, bus, bus + bytes, false);
   else
-    range_add(ctx->reads, &ctx->nreads, bus, bus + bytes);
+    range_add(ctx->reads, &ctx->nreads, bus, bus + bytes, true);
 }
 
-/* Byte-oriented serialisation avoids alignment, aliasing and host byte-order
- * assumptions.  No waiter ever references a future command. */
+/* Little-endian 32-bit descriptor serialization (all descriptor slots are
+ * 4-byte aligned; emits a single sw on RV64 without strict-aliasing UB). */
 static void put32(unsigned char *dst, uint32_t v) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+  __builtin_memcpy(__builtin_assume_aligned(dst, 4), &v, sizeof(v));
+#else
   for (unsigned i = 0; i < 4; ++i) dst[i] = (unsigned char)(v >> (8u * i));
+#endif
 }
 
 static uint32_t group_limit(const tpu_context *ctx) {
@@ -332,7 +357,7 @@ static size_t tiu_end(const tpu_group *g) {
   return g->tiu_offset + (size_t)g->nt * TIU_COMMAND_BYTES + TIU_TAIL_BYTES;
 }
 
-/* Mark a group's last commands and write the TIU tail.  Idempotent. */
+/* Mark the last command of each list and zero-fill the TIU tail. Idempotent. */
 static void seal(tpu_context *ctx, const tpu_group *g) {
   if (g->nd) {
     unsigned char *last = (unsigned char *)ctx->config.tdma.cpu +
@@ -349,10 +374,9 @@ static void seal(tpu_context *ctx, const tpu_group *g) {
   }
 }
 
-/* The group the next command of an engine goes into.  A group ends when
- * either engine reaches the limit; the next starts after it, its TIU list
- * on the next 256-byte boundary.  Waits never cross groups: each group ends
- * before the next starts. */
+/* Select or allocate the group for the next command. A new group starts when
+ * either engine reaches group_limit, aligning the next TIU list to 256 bytes.
+ * Wait IDs do not cross groups because groups execute sequentially. */
 static int slot(tpu_context *ctx, bool tiu, tpu_group **out) {
   int rc = tpui_building(ctx);
   if (rc != TPU_OK) return rc;
@@ -406,9 +430,8 @@ int tpui_emit_dma(tpu_context *ctx, const uint32_t words[16], tpu_view *local,
   if (rc != TPU_OK) return rc;
   tpu_view *r = local ? track(ctx, local) : NULL;
 
-  /* Serial: after every TIU command so far.  Overlap: after the TIU
-   * commands that write a tensor this reads, or touch one it writes.  Waits
-   * never decrease along a list, as in the SDK. */
+  /* Without TPU_OVERLAP, wait on all prior TIU commands; with TPU_OVERLAP,
+   * wait only on conflicting TIU ops on this tensor. Keep waits monotonic. */
   uint32_t wait = g->nt;
   if (ctx->config.flags & TPU_OVERLAP) {
     wait = 0;
@@ -419,7 +442,7 @@ int tpui_emit_dma(tpu_context *ctx, const uint32_t words[16], tpu_view *local,
   const uint32_t id = g->nd + 1u;
   unsigned char *cmd = (unsigned char *)ctx->config.tdma.cpu + g->tdma_offset +
                        (size_t)g->nd * TDMA_COMMAND_BYTES;
-  if (g->nd) { /* a prepare may have failed after the batch was sealed */
+  if (g->nd) { /* clear end flag if a prior submit failed after sealing */
     unsigned char *prev = cmd - TDMA_COMMAND_BYTES;
     prev[0] = (unsigned char)(prev[0] & ~TDMA_END);
   }
@@ -463,8 +486,8 @@ int tpui_emit_tiu(tpu_context *ctx, const uint32_t logical[28],
     unsigned char *prev = cmd - TIU_COMMAND_BYTES + TIU_CONTROL_BYTE;
     *prev = (unsigned char)(*prev & ~TIU_END);
   }
-  /* Blocks of four words go out in the order 6, 1, 2, 3, 4, 5, 0, each
-   * tagged with its logical position. */
+  /* Emit four-word blocks in hardware wire order 6, 1, 2, 3, 4, 5, 0, tagging
+   * word 3 of each block with its logical block index. */
   for (unsigned i = 0; i < 28; ++i) {
     const unsigned wire = i < 4u ? i + 24u : (i >= 24u ? i - 24u : i);
     uint32_t val = logical[i];

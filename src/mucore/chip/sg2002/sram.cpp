@@ -1,14 +1,15 @@
-// SG2002: vacating the SRAM for the TPU and putting µBL back (sram.hpp), and
-// the big core's job queue in the DDR (big_core.S runs its loop).
+// SG2002 SRAM vacation/restoration for the TPU (sram.hpp) and DDR-resident
+// big-core job queue (big_core.S).
 //
-// Both cores run with their data caches off, so what one writes to the DDR or
-// the SRAM the other reads there once a fence has pushed it out of the
-// writer's store buffer.  Each field of the control block is written by one
-// core only, except state, which passes between them as in µBL's park block.
+// Both C906 cores run with D-cache enabled (non-coherent 64-byte lines). BigCtl
+// partitions small-core-written fields (Line 3) and big-core-written fields
+// (Line 4) onto separate cache lines so neither core's write-backs can clobber
+// the other's state. All cross-core and SRAM-handoff transfers use explicit
+// per-line cache maintenance (mucore/arch/riscv64/cache.hpp).
 
 // clang-format off
-// board.h first: mubl_config.h and mubl_sg2002.h read its settings, and
-// sram.hpp's mucore/mubl/sg2002.hpp then finds them set.
+// Include board.h first so mubl_config.h, mubl_sg2002.h, and
+// mucore/mubl/sg2002.hpp see the board memory-map macros.
 #include "mubl/board.h"
 #include "mubl_config.h"
 #include "mubl_sg2002.h"
@@ -18,32 +19,45 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "mucore/arch/riscv64/mmio.hpp"
+#include "mucore/arch/riscv64/cache.hpp"
 #include "mucore/chip/sg2002/chip.hpp"
 
 namespace {
 
-// The control block big_core.S and the loop below share with the small core.
-// Offsets up to stack_top are big_core.S's CTL_*.
-struct BigCtl {
-  uint64_t ra;         // µBL's loop: saved by big_core.S on entry
-  uint64_t sp;         //
-  uint64_t s[12];      //
-  uint64_t gp;         //
-  uint64_t tp;         //
-  uint64_t mtvec;      //
-  uint64_t stack_top;  // the loop's stack, in the DDR
-  uint32_t cmd;        // small core: kCmdRejoin
-  uint32_t loop;       // big core: kLoopServing, then kLoopLeaving
-  uint32_t state;      // MUBL_SG2002_BIG_IDLE ..., as in µBL's park block
-  uint32_t jobs;       // big core: jobs finished or ended by a trap
-  uint64_t entry;      // small core: the job
-  uint64_t arg;        //
-  uint64_t result;     // big core
-  uint64_t mcause;     // big core: the trap that ended a job
-  uint64_t mepc;       //
-  uint64_t mtval;      //
-  uint32_t traps;      // big core: every trap here, jobs' or not
+// Shared control block between big_core.S / big-core loop and small core.
+// Offsets through stack_top must match CTL_* in big_core.S.
+struct alignas(64) BigCtl {
+  // Lines 0..2 (0..191): µBL context saved/restored by big_core.S with D-cache
+  // disabled, plus immutable DDR stack_top initialized before vacate().
+  uint64_t ra;
+  uint64_t sp;
+  uint64_t s[12];
+  uint64_t gp;
+  uint64_t tp;
+  uint64_t mtvec;
+  uint64_t mstatus;
+  uint64_t mhcr;
+  uint64_t mhint;
+  uint64_t stack_top;
+  uint64_t pad_ctx[3];
+
+  // Line 3 (192..255): written exclusively by the small core.
+  alignas(64) uint32_t cmd;  // 0 or kCmdRejoin
+  uint32_t req_seq;          // incremented by small core per posted job
+  uint64_t entry;            // job function address
+  uint64_t arg;
+  uint64_t pad_req[5];
+
+  // Line 4 (256..319): written exclusively by the big core after init.
+  alignas(64) uint32_t loop;  // kLoopServing / kLoopLeaving
+  uint32_t ack_seq;           // matches req_seq when job finishes or traps
+  uint32_t state;             // MUBL_SG2002_BIG_* state
+  uint32_t jobs;              // completed or faulted job count
+  uint64_t result;            // job return value
+  uint64_t mcause;            // fault CSRs from trapped job
+  uint64_t mepc;
+  uint64_t mtval;
+  uint32_t traps;  // total trap count in DDR loop
   uint32_t reserved;
 };
 
@@ -53,26 +67,44 @@ static_assert(offsetof(BigCtl, s) == 16, "big_core.S CTL_S0");
 static_assert(offsetof(BigCtl, gp) == 112, "big_core.S CTL_GP");
 static_assert(offsetof(BigCtl, tp) == 120, "big_core.S CTL_TP");
 static_assert(offsetof(BigCtl, mtvec) == 128, "big_core.S CTL_MTVEC");
-static_assert(offsetof(BigCtl, stack_top) == 136, "big_core.S CTL_STACK");
+static_assert(offsetof(BigCtl, mstatus) == 136, "big_core.S CTL_MSTATUS");
+static_assert(offsetof(BigCtl, mhcr) == 144, "big_core.S CTL_MHCR");
+static_assert(offsetof(BigCtl, mhint) == 152, "big_core.S CTL_MHINT");
+static_assert(offsetof(BigCtl, stack_top) == 160, "big_core.S CTL_STACK");
+static_assert(offsetof(BigCtl, cmd) == 192, "request line alignment");
+static_assert(offsetof(BigCtl, loop) == 256, "response line alignment");
+static_assert(sizeof(BigCtl) == 320, "BigCtl spans five 64-byte lines");
+
+// Single-line job descriptor passed to mucore_sg2002_big_run_cached when SRAM
+// is not vacated (written by small core, read by big core with D-cache off).
+struct alignas(64) ParkJob {
+  uint64_t entry;
+  uint64_t arg;
+  uint64_t pad[6];
+};
+static_assert(sizeof(ParkJob) == 64, "ParkJob spans one cache line");
 
 constexpr uint32_t kCmdRejoin = 0x4E494F4AU;    // "JOIN"
 constexpr uint32_t kLoopServing = 0x56524553U;  // "SERV"
 constexpr uint32_t kLoopLeaving = 0x45564145U;  // "EAVE"
-// What big_core.S returns to µBL's loop when it rejoins (REJOINED, "RJOIN").
+// Return value passed back to µBL's poll loop on rejoin (REJOINED, "RJOIN").
 constexpr uint64_t kRejoined = 0x4E494F4A52ULL;
 
 constexpr uint64_t kTicksPerUs = mucore::chip::time_hz / 1000000U;
-constexpr uint64_t kPollTicks = 2U * kTicksPerUs;         // as µBL's loop: 2 us
+constexpr uint64_t kPollTicks = 2U * kTicksPerUs;         // 2 us poll interval
 constexpr uint64_t kRejoinTicks = 100000U * kTicksPerUs;  // 100 ms
 
 }  // namespace
 
 extern "C" {
-// The control block and the loop's stack: in the DDR, as all of µcore.
+// Control block, park-job descriptor, and stack for big-core execution.
+// Aligned to 64-byte cache lines to avoid sharing lines with small-core .bss.
 BigCtl mucore_sg2002_big_ctl{};
-alignas(16) uint8_t mucore_sg2002_big_stack[16384];
+ParkJob mucore_sg2002_park_job{};
+alignas(64) uint8_t mucore_sg2002_big_stack[16384];
 
 // big_core.S
+uint64_t mucore_sg2002_big_run_cached(uint64_t park_job_ptr);
 uint64_t mucore_sg2002_big_enter(uint64_t ctl);
 }
 
@@ -86,43 +118,41 @@ uint64_t now() {
   return t;
 }
 
-void fence() { __asm volatile("fence rw, rw" ::: "memory"); }
-
 }  // namespace
 
-// ---- The big core's side ----------------------------------------------------
+// ---- Big-core side ----------------------------------------------------------
 
-// big_core.S, on the big core and its DDR stack: serve µcore's queue until
-// told to rejoin µBL's loop.  Only the control block is touched here.
+// Called from big_core.S on the big core with DDR stack and D-cache enabled.
+// Serves µcore's job queue until kCmdRejoin is requested.
 extern "C" __attribute__((used)) void mucore_sg2002_big_loop(
     volatile BigCtl* c) {
+  uint32_t last_seq = c->ack_seq;
   c->loop = kLoopServing;
-  fence();
+  mucore::cache::dcache_clean(&c->loop, mucore::cache::kLineBytes);
   for (;;) {
+    mucore::cache::dcache_invalidate(&c->cmd, mucore::cache::kLineBytes);
     if (c->cmd == kCmdRejoin) {
       c->loop = kLoopLeaving;
-      fence();
+      mucore::cache::dcache_clean(&c->loop, mucore::cache::kLineBytes);
       return;
     }
-    if (c->state == MUBL_SG2002_BIG_POSTED) {
+    const uint32_t seq = c->req_seq;
+    if (seq != last_seq) {
+      const uintptr_t entry = static_cast<uintptr_t>(c->entry);
+      const uint64_t arg = c->arg;
       c->state = MUBL_SG2002_BIG_BUSY;
-      fence();
-      __asm volatile(
-          "fence.i\n"
-          ".4byte 0x0100000b\n"  // th.icache.iall: the job may be new code
-          ".4byte 0x01a0000b\n"  // th.sync.i
-          ::
-              : "memory");
-      // The job's address, as posted: the queue's point.
+      mucore::cache::dcache_clean(&c->loop, mucore::cache::kLineBytes);
+      mucore::cache::icache_invalidate_all();
+      // Convert posted job entry address back to a function pointer.
       // NOLINTNEXTLINE(performance-no-int-to-ptr)
-      const auto job = reinterpret_cast<uint64_t (*)(uint64_t)>(
-          static_cast<uintptr_t>(c->entry));
-      const uint64_t result = job(c->arg);
+      const auto job = reinterpret_cast<uint64_t (*)(uint64_t)>(entry);
+      const uint64_t result = job(arg);
       c->result = result;
       c->jobs = c->jobs + 1U;
-      fence();
       c->state = MUBL_SG2002_BIG_DONE_;
-      fence();
+      c->ack_seq = seq;
+      last_seq = seq;
+      mucore::cache::dcache_clean(&c->loop, mucore::cache::kLineBytes);
     }
     const uint64_t until = now() + kPollTicks;
     while (now() < until) {
@@ -130,48 +160,55 @@ extern "C" __attribute__((used)) void mucore_sg2002_big_loop(
   }
 }
 
-// big_core.S's trap vector, on a fresh stack: a job (or the loop) trapped.
-extern "C" __attribute__((used)) void mucore_sg2002_big_trapped(
+// Invoked from big_core.S trap handler on a fresh stack. Returns 1 to restart
+// the job loop if a job was running, or 0 to halt if the loop itself trapped.
+extern "C" __attribute__((used)) uint32_t mucore_sg2002_big_trapped(
     volatile BigCtl* c, uint64_t mcause, uint64_t mepc, uint64_t mtval) {
   c->traps = c->traps + 1U;
-  if (c->state != MUBL_SG2002_BIG_BUSY) return;  // not a job's: carry on
   c->mcause = mcause;
   c->mepc = mepc;
   c->mtval = mtval;
+  if (c->state != MUBL_SG2002_BIG_BUSY) {
+    c->loop = kLoopLeaving;
+    mucore::cache::dcache_clean(&c->loop, mucore::cache::kLineBytes);
+    return 0U;
+  }
+  mucore::cache::dcache_invalidate(&c->cmd, mucore::cache::kLineBytes);
   c->jobs = c->jobs + 1U;
-  fence();
   c->state = MUBL_SG2002_BIG_FAULT_;
-  fence();
+  c->ack_seq = c->req_seq;
+  mucore::cache::dcache_clean(&c->loop, mucore::cache::kLineBytes);
+  return 1U;
 }
 
-// ---- The small core's side --------------------------------------------------
+// ---- Small-core side --------------------------------------------------------
 
 namespace mucore::sg2002 {
 
 namespace {
 
-// µBL's parts of the SRAM, each copied whole to the DDR.
+// µBL SRAM region descriptor backed up to DDR while SRAM is vacated.
 struct Part {
   uintptr_t base;
   size_t words;
   uint64_t* copy;
-  uint64_t sum;  // of the copy, to catch the DDR changing under it
+  uint64_t sum;  // FNV-1a checksum of DDR backup copy
 };
 
 constexpr uintptr_t kSramBase = 0x0C000000U;
 constexpr uintptr_t kSramEnd = kSramBase + 0x40000U;
-constexpr size_t kLowBytes = (MUBL_RAM_RESERVED + 7U) & ~size_t{7U};
+constexpr size_t kLowBytes = (MUBL_RAM_RESERVED + 63U) & ~size_t{63U};
 
-static_assert(MUBL_FLASH_BASE == kSramBase && MUBL_BL_SIZE % 8U == 0U,
-              "µBL is the first part of the SRAM");
-static_assert(MUBL_RAM_BASE % 8U == 0U &&
+static_assert(MUBL_FLASH_BASE == kSramBase && MUBL_BL_SIZE % 64U == 0U,
+              "µBL is the first part of the SRAM and cache-line sized");
+static_assert(MUBL_RAM_BASE % 64U == 0U &&
                   MUBL_RAM_BASE >= MUBL_FLASH_BASE + MUBL_BL_SIZE &&
                   MUBL_RAM_BASE + kLowBytes <= MUBL_SG2002_PARK_ADDR,
               "the handoff block lies between µBL and the park block");
-static_assert(MUBL_SG2002_PARK_ADDR % 8U == 0U &&
-                  MUBL_SG2002_PARK_SIZE % 8U == 0U &&
+static_assert(MUBL_SG2002_PARK_ADDR % 64U == 0U &&
+                  MUBL_SG2002_PARK_SIZE % 64U == 0U &&
                   MUBL_SG2002_PARK_ADDR + MUBL_SG2002_PARK_SIZE <= kSramEnd,
-              "the park block lies in the SRAM");
+              "the park block lies in the SRAM and is cache-line aligned");
 
 uint64_t g_bl_copy[MUBL_BL_SIZE / 8U];
 uint64_t g_low_copy[kLowBytes / 8U];
@@ -184,15 +221,16 @@ Part g_parts[] = {
 };
 Part& g_low = g_parts[1];
 
-bool g_moved = false;    // the big core was sent to the DDR loop
-bool g_vacated = false;  // ... and µBL's parts are copied: the SRAM is free
+bool g_moved = false;    // big core migrated to DDR loop
+bool g_vacated = false;  // µBL SRAM regions backed up; SRAM available for user
 bool g_restoring = false;
-mubl::Sg2002Ddr g_ddr{};  // the DDR record, kept from before vacate()
+uint32_t g_req_seq = 0;  // last job sequence posted to DDR queue
+mubl::Sg2002Ddr g_ddr{};  // DDR descriptor cached prior to vacate()
 sram::ParkCounts g_counts{};
 sram::Quiesce g_quiesce = nullptr;
 void* g_quiesce_ctx = nullptr;
 
-// The parts' fixed addresses are the point.
+// Fixed physical SRAM region base addresses.
 // NOLINTBEGIN(performance-no-int-to-ptr)
 volatile uint64_t* sram_words(const Part& p) {
   return reinterpret_cast<volatile uint64_t*>(p.base);
@@ -209,6 +247,7 @@ uint64_t checksum(const uint64_t* w, size_t n) {
 }
 
 void take_copy(Part& p) {
+  cache::dcache_invalidate(p.base, p.words * 8U);
   const volatile uint64_t* s = sram_words(p);
   for (size_t i = 0; i < p.words; i++) p.copy[i] = s[i];
   p.sum = checksum(p.copy, p.words);
@@ -217,10 +256,11 @@ void take_copy(Part& p) {
 void put_back(const Part& p) {
   volatile uint64_t* s = sram_words(p);
   for (size_t i = 0; i < p.words; i++) s[i] = p.copy[i];
-  fence();
+  cache::dcache_clean_invalidate(p.base, p.words * 8U);
 }
 
 bool same(const Part& p) {
+  cache::dcache_invalidate(p.base, p.words * 8U);
   const volatile uint64_t* s = sram_words(p);
   for (size_t i = 0; i < p.words; i++) {
     if (s[i] != p.copy[i]) return false;
@@ -233,11 +273,28 @@ bool stop_user(bool wait) {
 }
 
 sram::ParkCounts live_counts() {
+  mubl_sg2002_park_sync();
   const volatile mubl_sg2002_park_t* p = mubl_sg2002_park();
   sram::ParkCounts c;
   c.jobs = p->jobs;
   c.little_faults = p->little_faults;
   return c;
+}
+
+// Signal the DDR big-core loop to rejoin µBL's SRAM loop and wait until the
+// park block reports completion or fault.
+bool rejoin_big() {
+  volatile BigCtl* c = ctl();
+  c->cmd = kCmdRejoin;
+  cache::dcache_clean(&c->cmd, cache::kLineBytes);
+  const uint64_t until = now() + kRejoinTicks;
+  for (;;) {
+    uint64_t result = 0;
+    const int st = mubl_sg2002_big_poll(&result);
+    if (st == MUBL_SG2002_BIG_FAULT) return true;
+    if (st == MUBL_SG2002_BIG_DONE && result == kRejoined) return true;
+    if (now() >= until) return false;
+  }
 }
 
 }  // namespace
@@ -264,7 +321,7 @@ const char* status_name(Status s) {
 
 Status vacate(uint32_t timeout_us) {
   if (g_vacated) return Status::ok;
-  if (g_moved) return Status::big_timeout;  // an earlier move never started
+  if (g_moved) return Status::big_timeout;  // previous migration timed out
   const mubl::Sg2002Ddr d = mubl::sg2002_ddr();
   if (!d) return Status::no_ddr;
   const uint64_t until = now() + uint64_t{timeout_us} * kTicksPerUs;
@@ -276,34 +333,46 @@ Status vacate(uint32_t timeout_us) {
 
   volatile BigCtl* c = ctl();
   c->cmd = 0U;
+  c->req_seq = 0U;
+  c->entry = 0U;
+  c->arg = 0U;
   c->loop = 0U;
+  c->ack_seq = 0U;
   c->state = MUBL_SG2002_BIG_IDLE;
   c->jobs = 0U;
   c->traps = 0U;
   c->stack_top = reinterpret_cast<uintptr_t>(mucore_sg2002_big_stack) +
                  sizeof(mucore_sg2002_big_stack);
-  fence();
-  g_moved = true;  // from here a reset must bring the big core back
+  g_req_seq = 0U;
+  // Flush and evict BigCtl so small core retains no dirty lines in Lines 0..4
+  // and big core reads fresh state directly from DDR.
+  cache::dcache_clean_invalidate(&mucore_sg2002_big_ctl, sizeof(BigCtl));
+  g_moved = true;  // restore() must return the big core from this point onward
   if (!mubl_sg2002_big_run(mucore_sg2002_big_enter,
                            reinterpret_cast<uintptr_t>(c))) {
     g_moved = false;
     return Status::big_busy;
   }
-  while (c->loop != kLoopServing) {
+  for (;;) {
+    cache::dcache_invalidate(&c->loop, cache::kLineBytes);
+    if (c->loop == kLoopServing) break;
     if (mubl_sg2002_big_poll(nullptr) == MUBL_SG2002_BIG_FAULT) {
-      g_moved = false;  // it trapped on entry: µBL's loop has it again
+      g_moved = false;  // trapped on entry; big core remains in µBL's loop
       return Status::big_fault;
     }
     if (now() >= until) {
-      c->cmd = kCmdRejoin;  // should it start after all, it comes back
-      fence();
+      c->cmd = kCmdRejoin;  // request immediate return if the job starts late
+      cache::dcache_clean(&c->cmd, cache::kLineBytes);
       return Status::big_timeout;
     }
   }
-  // The big core runs from the DDR now and leaves the SRAM alone: copy µBL.
+  // Big core now executes from DDR without touching SRAM; back up µBL.
   for (Part& p : g_parts) {
     take_copy(p);
-    if (!same(p)) return Status::copy_error;
+    if (!same(p)) {
+      if (rejoin_big()) g_moved = false;
+      return Status::copy_error;
+    }
   }
   g_vacated = true;
   return Status::ok;
@@ -328,25 +397,15 @@ bool restore() {
     for (const Part& p : g_parts) put_back(p);
     for (const Part& p : g_parts) {
       if (!same(p)) {
-        put_back(p);  // once more: a late write of the user's
+        put_back(p);  // retry once in case of a trailing write from SRAM user
         if (!same(p)) return false;
       }
     }
   }
-  volatile BigCtl* c = ctl();
-  c->cmd = kCmdRejoin;
-  fence();
-  const volatile mubl_sg2002_park_t* p = mubl_sg2002_park();
-  const uint64_t until = now() + kRejoinTicks;
-  for (;;) {
-    const uint32_t s = p->state;
-    fence();
-    if (s == MUBL_SG2002_BIG_FAULT_) break;  // in µBL's loop all the same
-    if (s == MUBL_SG2002_BIG_DONE_ && p->result == kRejoined) break;
-    if (now() >= until) return false;
-  }
+  if (!rejoin_big()) return false;
   g_vacated = false;
   g_moved = false;
+  g_restoring = false;
   return true;
 }
 
@@ -363,21 +422,28 @@ bool in_ddr() { return g_vacated; }
 bool ready() {
   if (!g_vacated) return mubl_sg2002_big_ready();
   const volatile BigCtl* c = ctl();
-  const uint32_t s = c->state;
-  return c->loop == kLoopServing &&
-         (s == MUBL_SG2002_BIG_IDLE || s == MUBL_SG2002_BIG_DONE_ ||
-          s == MUBL_SG2002_BIG_FAULT_);
+  cache::dcache_invalidate(&c->loop, cache::kLineBytes);
+  return c->loop == kLoopServing && c->ack_seq == g_req_seq;
 }
 
 bool run(Job job, uint64_t arg) {
-  if (!g_vacated) return mubl_sg2002_big_run(job, arg);
+  if (!g_vacated) {
+    if (!mubl_sg2002_big_ready()) return false;
+    mucore_sg2002_park_job.entry = reinterpret_cast<uintptr_t>(job);
+    mucore_sg2002_park_job.arg = arg;
+    cache::dcache_clean(&mucore_sg2002_park_job, sizeof(ParkJob));
+    return mubl_sg2002_big_run(
+        mucore_sg2002_big_run_cached,
+        reinterpret_cast<uintptr_t>(&mucore_sg2002_park_job));
+  }
   if (!ready()) return false;
   volatile BigCtl* c = ctl();
+  const uint32_t next = g_req_seq + 1U;
   c->entry = reinterpret_cast<uintptr_t>(job);
   c->arg = arg;
-  fence();
-  c->state = MUBL_SG2002_BIG_POSTED;
-  fence();
+  c->req_seq = next;
+  cache::dcache_clean(&c->cmd, cache::kLineBytes);
+  g_req_seq = next;
   return true;
 }
 
@@ -393,8 +459,9 @@ Poll poll(uint64_t* result) {
     }
   }
   const volatile BigCtl* c = ctl();
+  cache::dcache_invalidate(&c->loop, cache::kLineBytes);
+  if (c->ack_seq != g_req_seq) return Poll::running;
   const uint32_t s = c->state;
-  fence();
   if (s == MUBL_SG2002_BIG_DONE_) {
     if (result != nullptr) *result = c->result;
     return Poll::done;
@@ -405,12 +472,14 @@ Poll poll(uint64_t* result) {
 Trap last_trap() {
   Trap t;
   if (!g_vacated) {
+    mubl_sg2002_park_sync();
     const volatile mubl_sg2002_park_t* p = mubl_sg2002_park();
     t.mcause = p->mcause;
     t.mepc = p->mepc;
     t.mtval = p->mtval;
   } else {
     const volatile BigCtl* c = ctl();
+    cache::dcache_invalidate(&c->loop, cache::kLineBytes);
     t.mcause = c->mcause;
     t.mepc = c->mepc;
     t.mtval = c->mtval;
@@ -418,30 +487,43 @@ Trap last_trap() {
   return t;
 }
 
-uint32_t jobs() { return g_vacated ? ctl()->jobs : live_counts().jobs; }
+uint32_t jobs() {
+  if (!g_vacated) return live_counts().jobs;
+  const volatile BigCtl* c = ctl();
+  cache::dcache_invalidate(&c->loop, cache::kLineBytes);
+  return c->jobs;
+}
 
 }  // namespace big
 
 }  // namespace mucore::sg2002
 
-// ---- The handoff block while the SRAM is lent (mucore/mubl/mubl.cpp) --------
+// ---- Handoff-block access while SRAM is vacated (mucore/mubl/mubl.cpp) ------
 //
-// Its own copy goes in before each access and comes back after, with the
-// SRAM's user stopped in between; restore() puts the last copy back for µBL.
+// Quiesce the SRAM user, copy the handoff region back to SRAM before access,
+// and re-snapshot it afterward so restore() preserves any updates. When SRAM is
+// not vacated, maintain D-cache coherency for the SRAM handoff block directly.
 
 namespace mucore::sg2002 {
 namespace {
 
 bool handoff_begin() {
-  if (!g_vacated) return true;
+  if (!g_vacated) {
+    cache::dcache_invalidate(MUBL_HANDOFF_ADDR, MUBL_HANDOFF_SIZE);
+    return true;
+  }
   if (!stop_user(true)) return false;
+  if (checksum(g_low.copy, g_low.words) != g_low.sum) return false;
   put_back(g_low);
   return true;
 }
 
 void handoff_end() {
-  if (!g_vacated) return;
-  fence();
+  if (!g_vacated) {
+    cache::dcache_clean_invalidate(MUBL_HANDOFF_ADDR, MUBL_HANDOFF_SIZE);
+    return;
+  }
+  cache::dcache_clean_invalidate(g_low.base, g_low.words * 8U);
   take_copy(g_low);
 }
 

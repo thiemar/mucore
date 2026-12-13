@@ -1,8 +1,9 @@
-// C906 (RV64) start-up after µBL (trap.S Reset_Handler has set the stack and
-// turned the FPU on): copy .data, clear .bss, pick up the last fault, set up
-// interrupts, run the constructors.
+// C906 (RV64) runtime initialization (invoked by Reset_Handler in trap.S after
+// stack and FPU setup): enables L1 D-cache, copies .data, clears .bss, checks
+// previous fault state, initializes interrupts, and runs static constructors.
 #include <cstdint>
 
+#include "mucore/arch/riscv64/cache.hpp"
 #include "mucore/arch/riscv64/fault.hpp"
 #include "mucore/arch/riscv64/irq.hpp"
 #include "mucore/hal/platform.hpp"
@@ -10,7 +11,7 @@
 extern "C" {
 extern uint64_t _sidata, _sdata, _edata;
 extern uint64_t _sbss, _ebss;
-// The linker script's names for the constructor tables (an ABI convention).
+// Linker-defined constructor array symbols (standard ABI).
 // NOLINTBEGIN(bugprone-reserved-identifier)
 extern void (*__preinit_array_start[])();
 extern void (*__preinit_array_end[])();
@@ -23,8 +24,8 @@ void mucore_riscv64_init();
 
 namespace {
 
-// Volatile, so these loops are never turned into calls to memcpy/memset before
-// .data exists.
+// Volatile accesses prevent the compiler from replacing these loops with
+// memcpy/memset calls before .data is initialized.
 void copy_words(volatile uint64_t* dst, const uint64_t* end,
                 const volatile uint64_t* src) {
   while (dst < end) *dst++ = *src++;
@@ -37,6 +38,7 @@ void zero_words(volatile uint64_t* dst, const uint64_t* end) {
 }  // namespace
 
 extern "C" void mucore_riscv64_init() {
+  mucore::cache::dcache_enable();
   copy_words(&_sdata, &_edata, &_sidata);
   zero_words(&_sbss, &_ebss);
   __asm volatile("fence rw, rw" ::: "memory");

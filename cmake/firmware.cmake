@@ -1,8 +1,8 @@
 # Reusable firmware image builder for µcore projects (STM32F3/F4/G4/H7, GD32E230, ESP32-C3 and SG2002):
 #   - Supports boards with local boards/<board>/mubl/board.h (generating memory.ld and optionally
 #     building µBL + combined factory image), external µBL metadata in board.cmake, ESP32-C3
-#     mask-ROM Direct Boot / 0xE9 builds, and SG2002 applications in the DDR after µBL (the combined
-#     image is then an SD card fip.bin, whose application µBL copies from the SRAM to the DDR).
+#     mask-ROM Direct Boot / 0xE9 builds, and SG2002 applications running in DDR after µBL
+#     (the combined image is an SD-card fip.bin whose application µBL copies from SRAM to DDR).
 #   - Compiles µcore startup/fault/irq/chip drivers, optional TinyUSB or bare-metal Wi-Fi PHY/MAC,
 #     and application sources.
 #   - Verifies single-precision float only, fault/trap vectors, and ELF/memory/image boundaries.
@@ -56,7 +56,7 @@ function(mucore_add_firmware)
 
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
-    # MUCORE_MUBL_DIR builds against another µBL checkout than the submodule (µBL work in progress).
+    # MUCORE_MUBL_DIR overrides the third_party/mubl submodule path.
     set(_mubl_dir "${MUCORE_THIRD_PARTY}/mubl")
     if(MUCORE_MUBL_DIR)
         set(_mubl_dir "${MUCORE_MUBL_DIR}")
@@ -239,13 +239,18 @@ function(mucore_add_firmware)
             set(MUCORE_MEMORY_INCLUDE "INCLUDE \"${_memory_ld}\"")
         endif()
     elseif(FW_CHIP STREQUAL "sg2002")
-        # The application shares µBL's map of the SRAM and the DDR: always from mubl/board.h.
+        # SG2002 applications share µBL's SRAM/DDR memory map from mubl/board.h.
         if(NOT FW_BOOTLOADER STREQUAL "mubl" OR NOT _has_mubl_board_h)
             message(FATAL_ERROR "mucore_add_firmware: SG2002 applications run after µBL and need boards/${FW_BOARD}/mubl/board.h")
         endif()
         set(_use_memory_ld TRUE)
+        set(_sg_mem_cpp_args "")
+        if(MUCORE_MIN_STACK)
+            list(APPEND _sg_mem_cpp_args "-DMUCORE_MIN_STACK_SIZE=${MUCORE_MIN_STACK}")
+        endif()
         add_custom_command(OUTPUT "${_memory_ld}"
             COMMAND ${CMAKE_C_COMPILER} -E -P -x c
+                    ${_sg_mem_cpp_args}
                     -I "${_mubl_board_dir}"
                     -I "${_mubl_dir}/src"
                     "${MUCORE_ROOT}/src/mucore/chip/sg2002/memory.ld.S"
@@ -379,7 +384,7 @@ function(mucore_add_firmware)
         ${MUCORE_WARNINGS}
         $<$<COMPILE_LANGUAGE:CXX>:${_fw_cxx_flags}>
     )
-    # Chips without a C library for their architecture (MUCORE_CHIP_NOSTDLIB) link none at all.
+    # Chips without a target C library (MUCORE_CHIP_NOSTDLIB) link with -nostdlib.
     if(MUCORE_CHIP_NOSTDLIB)
         set(_fw_libc_link_options -nostdlib)
         set(_fw_libm "")
@@ -546,7 +551,7 @@ function(mucore_add_firmware)
     if(DEFINED FW_BOOTLOADER_MAX_SIZE)
         set(_bl_max "${FW_BOOTLOADER_MAX_SIZE}")
     endif()
-    # SG2002: µBL is BL2 of fip.bin, the image the boot ROM loads (SD card or USB).
+    # SG2002: µBL is packaged as BL2 in fip.bin for boot ROM loading (SD card or USB).
     set(_bl_extra_cmds "")
     set(_bl_extra_byproducts "")
     if(FW_CHIP STREQUAL "sg2002")
@@ -575,9 +580,9 @@ function(mucore_add_firmware)
         VERBATIM
     )
 
-    # SG2002: the combined image is an SD card fip.bin with µBL and the application after it, at
-    # MUBL_BL_SIZE from the start of µBL (COMBINED_APP_OFFSET overrides), in µBL's staging window
-    # (160 KiB), from where µBL's big core copies it to the DDR at a cold start.
+    # SG2002: combined image is an SD-card fip.bin containing µBL followed by the application at
+    # MUBL_BL_SIZE (or COMBINED_APP_OFFSET) within the 160 KiB SRAM staging window; µBL copies it
+    # to DDR on cold boot.
     if(FW_CHIP STREQUAL "sg2002")
         if(FW_COMBINED_IMAGE)
             if(DEFINED FW_COMBINED_APP_OFFSET)
@@ -591,11 +596,26 @@ function(mucore_add_firmware)
                 endif()
                 math(EXPR _sg_app_offset "${_sg_bl_size}" OUTPUT_FORMAT HEXADECIMAL)
             endif()
+            set(_sg_app_end_args "")
+            file(STRINGS "${_mubl_board_dir}/board.h" _sg_flash_base REGEX "^#define MUBL_FLASH_BASE ")
+            file(STRINGS "${_mubl_board_dir}/board.h" _sg_stage_addr REGEX "^#define MUBL_SG2002_STAGE_ADDR ")
+            file(STRINGS "${_mubl_board_dir}/board.h" _sg_stage_size REGEX "^#define MUBL_SG2002_STAGE_SIZE ")
+            if(_sg_flash_base AND _sg_stage_addr AND _sg_stage_size)
+                string(REGEX REPLACE "^#define MUBL_FLASH_BASE +([^/]*).*$" "\\1" _sg_flash_base "${_sg_flash_base}")
+                string(REGEX REPLACE "^#define MUBL_SG2002_STAGE_ADDR +([^/]*).*$" "\\1" _sg_stage_addr "${_sg_stage_addr}")
+                string(REGEX REPLACE "^#define MUBL_SG2002_STAGE_SIZE +([^/]*).*$" "\\1" _sg_stage_size "${_sg_stage_size}")
+                string(STRIP "${_sg_flash_base}" _sg_flash_base)
+                string(STRIP "${_sg_stage_addr}" _sg_stage_addr)
+                string(STRIP "${_sg_stage_size}" _sg_stage_size)
+                math(EXPR _sg_app_end "(${_sg_stage_addr}) - (${_sg_flash_base}) + (${_sg_stage_size})" OUTPUT_FORMAT HEXADECIMAL)
+                set(_sg_app_end_args --app-end ${_sg_app_end})
+            endif()
             add_custom_target(${FW_TARGET}_combined ALL
                 COMMAND ${Python3_EXECUTABLE} "${_mubl_dir}/tools/sg2002_fip.py" make
                         -o "${CMAKE_BINARY_DIR}/${FW_OUTPUT_NAME}-fip.bin"
                         --bl2 "${CMAKE_BINARY_DIR}/${FW_BOOTLOADER_NAME}.bin"
                         --app "${_app_bin}" --app-offset ${_sg_app_offset}
+                        ${_sg_app_end_args}
                 DEPENDS bootloader ${FW_TARGET}
                 BYPRODUCTS "${CMAKE_BINARY_DIR}/${FW_OUTPUT_NAME}-fip.bin"
                 COMMENT "Building ${FW_OUTPUT_NAME}-fip.bin (µBL + stamped app, for the SD card)"

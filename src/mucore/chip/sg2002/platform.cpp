@@ -1,22 +1,19 @@
-// SG2002 platform primitives on the small C906: the time CSR as the time base,
-// the 1 kHz scheduler tick on the CLINT timer, watchdog 0, the eFuse serial
-// number, and the reset.
+// SG2002 platform primitives on the small C906: 25 MHz time CSR timebase,
+// 1 kHz CLINT scheduler tick, watchdog 0, eFuse serial number, and reset.
 //
-// The reset is the small core's own: it resets itself (SOFT_CPUAC_RSTN) and µBL
-// starts again from the SRAM, while the DDR keeps the application and its
-// .noinit.  If the SRAM was lent to the TPU, sram::restore() first stops the
-// TPU, puts µBL back and returns the big core to µBL's loop; should that fail,
-// the reset is a chip reset by watchdog 0.  µBL boots the application after
-// its boot delay unless asked to stay, or while a USB host is attached
-// (MUBL_USB_STAY: a host then sends the protocol's BOOT).  Watchdog 0 resets
-// the whole chip instead: the boot ROM then loads fip.bin from the SD card, or
-// waits for a host over USB, µBL trains the DDR again (which clears it), and
-// only an application that travels in fip.bin comes back.
+// platform::reset() resets the small core via SOFT_CPUAC_RSTN so µBL restarts
+// from SRAM while DDR retains the application and .noinit. If SRAM was vacated
+// for the TPU, sram::restore() stops the TPU, restores µBL to SRAM, and
+// returns the big core to µBL's poll loop; if restore fails, reset escalates
+// to a full-chip reset via watchdog 0. Watchdog 0 resets the entire SoC: the
+// boot ROM reloads fip.bin from SD or USB, and µBL retrains DDR (clearing its
+// contents).
 #include "mucore/hal/platform.hpp"
 
 #include <atomic>
 #include <cstdint>
 
+#include "mucore/arch/riscv64/cache.hpp"
 #include "mucore/arch/riscv64/fault.hpp"
 #include "mucore/arch/riscv64/irq.hpp"
 #include "mucore/arch/riscv64/mmio.hpp"
@@ -30,16 +27,15 @@ namespace {
 
 constexpr uint64_t kTickPeriod = chip::time_hz / 1000U;  // 1 kHz
 
-uint64_t due = 0;  // the compare value set for the next tick
+uint64_t due = 0;  // compare value for next tick
 std::atomic<uint32_t> late{0};
 
-// Interrupts off, above every PLIC source.  The timer interrupt stays asserted
-// while the time is at or past the compare value, so a tick that ran late by
-// more than a period is followed at once by the next: the scheduler sees every
-// tick.
+// Runs with interrupts disabled at higher priority than PLIC sources. The
+// timer interrupt remains asserted while mtime >= mtimecmp, so a delayed tick
+// re-enters immediately until caught up.
 void tick_isr() {
   const uint64_t t = now();
-  if (t < due) {  // the compare write had not reached the timer yet
+  if (t < due) {  // prior compare write had not yet taken effect
     irq::timer_set_compare(due);
     return;
   }
@@ -78,22 +74,21 @@ constexpr uint32_t kTicksPerUs = chip::time_hz / 1000000U;
 constexpr uint32_t kSoftwareReset = 0x52535754U;  // "SWRS"
 constexpr uint32_t kStarted = 0x53545254U;        // "STRT"
 
-// .noinit: the reason for the next start, kept across the small core's reset.
+// .noinit marker preserving reset cause across small-core resets.
 __attribute__((section(".noinit"))) uint32_t next_start;
 
 enum class Cause : uint8_t { power_on, software, restart };
 
 Cause start_cause = Cause::power_on;
 
-// Read the reason for this start and arm the one for the next (a constructor:
-// before main).
+// Capture the cause of this boot and arm next_start before main().
 struct NoteStartCause {
   NoteStartCause() {
     if (next_start == kSoftwareReset) {
       start_cause = Cause::software;
     } else if (next_start == kStarted) {
-      // µBL ran again without a reset of ours (its own restart, or a fault
-      // of µBL's): the DDR kept its contents.  A chip reset clears the DDR.
+      // Small core re-entered µBL without platform::reset() (e.g., µBL restart
+      // or fault) while DDR remained intact. Full-chip resets clear DDR.
       start_cause = Cause::restart;
     } else {
       start_cause = Cause::power_on;
@@ -116,8 +111,7 @@ void delay_us(uint32_t us) {
 
 size_t unique_id(uint8_t* out, size_t max) {
   if (out == nullptr || max == 0U) return 0U;
-  // FTSN1..FTSN4 in order, each little-endian: the bytes µBL's USB serial
-  // number shows.
+  // FTSN1..FTSN4 in little-endian order, matching µBL's USB serial number.
   size_t n = 0;
   for (uintptr_t w = 0; w < 4U && n < max; w++) {
     const uint32_t v = mmio::read(regs::efuse_ftsn1 + 4U * w);
@@ -129,8 +123,8 @@ size_t unique_id(uint8_t* out, size_t max) {
 }
 
 void watchdog_start(uint32_t timeout_ms) {
-  // The period is 2^(16 + TOP) crystal cycles: the first at least timeout_ms
-  // (2.6 ms .. 86 s).
+  // Timeout period is 2^(16 + TOP) crystal cycles (2.6 ms..86 s); pick the
+  // smallest TOP meeting timeout_ms.
   const uint64_t want =
       static_cast<uint64_t>(timeout_ms) * (chip::time_hz / 1000U);
   uint32_t top = 0;
@@ -138,7 +132,7 @@ void watchdog_start(uint32_t timeout_ms) {
   mmio::set_bits(regs::top_sys_ctrl, regs::sys_ctrl_wdt0_reset);
   mmio::write(regs::wdt0 + regs::wdt_torr, top | (top << 4U));
   mmio::write(regs::wdt0 + regs::wdt_cr,
-              (7U << 2U) | 1U);  // reset at once, 256-cycle pulse
+              (7U << 2U) | 1U);  // immediate system reset, 256-cycle pulse
   mmio::write_now(regs::wdt0 + regs::wdt_crr, regs::wdt_kick);
 }
 
@@ -148,8 +142,8 @@ void watchdog_kick() {
 
 namespace {
 
-// Watchdog 0 at its shortest period (2^16 crystal cycles, 2.6 ms): the chip
-// resets.
+// Trigger a full-chip reset using watchdog 0 at its shortest period
+// (2^16 crystal cycles, ~2.6 ms).
 [[noreturn]] void chip_reset() {
   mmio::set_bits(regs::top_sys_ctrl, regs::sys_ctrl_wdt0_reset);
   mmio::write(regs::wdt0 + regs::wdt_torr, 0U);
@@ -164,10 +158,12 @@ namespace {
 
 [[noreturn]] void reset() {
   __asm volatile("csrci mstatus, 8" ::: "memory");
-  watchdog_kick();  // a running watchdog waits for the restore
+  watchdog_kick();  // prevent watchdog expiry while restoring SRAM
   if (!sg2002::sram::restore()) chip_reset();
   next_start = kSoftwareReset;
-  mmio::fence();
+  // Flush all dirty lines (.noinit next_start, fault::retained) to DDR and
+  // disable D-cache before resetting the small core into µBL.
+  cache::dcache_disable();
   mmio::write_now(regs::soft_cpuac_rstn,
                   regs::cpu_rst_all & ~regs::cpu_rst_small_c906);
   for (;;) {

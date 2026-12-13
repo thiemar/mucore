@@ -1,10 +1,11 @@
-// SG2002: the TPU driver's platform on the small C906 (tpu_port.hpp).
+// SG2002 TPU driver platform layer for the small C906 (see tpu_port.hpp).
 
 #include "mucore/chip/sg2002/tpu_port.hpp"
 
 #include <atomic>
 #include <cstdint>
 
+#include "mucore/arch/riscv64/cache.hpp"
 #include "mucore/arch/riscv64/irq.hpp"
 #include "mucore/arch/riscv64/mmio.hpp"
 #include "mucore/chip/sg2002/sram.hpp"
@@ -13,41 +14,39 @@ namespace mucore::sg2002::tpu {
 
 namespace {
 
-// Shared controller words: serialized read-modify-writes that keep every
-// other bit (the reference's external clock and reset registers).
+// Shared SoC clock-gate and reset registers (read-modify-write preserves
+// unrelated peripheral bits).
 constexpr uintptr_t kClockGates = 0x03002000U;
-constexpr uint32_t kGateAxi = 1U << 4U;     // TPU/AXI gate
-constexpr uint32_t kGateFabric = 1U << 5U;  // TPU fabric gate
+constexpr uint32_t kGateAxi = 1U << 4U;     // TPU/AXI clock gate
+constexpr uint32_t kGateFabric = 1U << 5U;  // TPU fabric clock gate
 constexpr uint32_t kGates = kGateAxi | kGateFabric;
-constexpr uintptr_t kResets = 0x03003000U;  // active low
+constexpr uintptr_t kResets = 0x03003000U;  // active-low peripheral resets
 constexpr uint32_t kResetTdma = 1U << 7U;
 constexpr uint32_t kResetTpu = 1U << 8U;
 constexpr uint32_t kResetSubsystem = 1U << 9U;
 constexpr uint32_t kResetAll = kResetTdma | kResetTpu | kResetSubsystem;
 constexpr uint32_t kResetOrder[3] = {kResetTdma, kResetTpu, kResetSubsystem};
-// The TDMA's status word (tpu_drain), read for the counts only.
+// TDMA status register read for post-reset diagnostics.
 constexpr uintptr_t kTdmaStatus = TPU_TDMA_BASE + 0x0ecU;
-// The small core's PLIC source for the TDMA's interrupt.
+// Small-core PLIC source ID for TDMA completion.
 constexpr int kTdmaIrq = 52;
-// How long arm() lets a latched request reach its handler: the small core
-// takes a device interrupt within about 2.2 us.
+// Wait window in arm() for a previously latched request to reach on_tdma_irq()
+// (measured interrupt latency is ~2.2 us on the small C906).
 constexpr uint32_t kStaleWaitUs = 10U;
-// mhcr (T-Head): bit 1 enables the data cache.
-constexpr uint64_t kMhcrDe = 1U << 1U;
 
 struct Port {
   Options options;
   bool open = false;
-  bool clocked = false;    // keep_clocked: the first claim has run
-  bool in_flight = false;  // claimed and not released
+  bool clocked = false;    // keep_clocked: initial claim gated and reset TPU
+  bool in_flight = false;  // claimed by prepare(), not yet released
   bool request_at_open = false;
   uint32_t initial_gates = 0;
   Counts counts;
 };
 
 Port g;
-// Shared with the interrupt handler, which alone writes the two counts.  The
-// main loop sets g_armed only with the source masked; the handler clears it.
+// Shared with on_tdma_irq(), which exclusively increments the two counters.
+// Main loop sets g_armed only while source 52 is silenced; ISR clears it.
 std::atomic<bool> g_armed{false};
 std::atomic<uint32_t> g_interrupts{0};
 std::atomic<uint32_t> g_stale{0};
@@ -64,46 +63,35 @@ void wait_us(uint32_t us) {
   }
 }
 
-uint64_t mhcr() {
-  uint64_t v = 0;
-  __asm volatile("csrr %0, 0x7c1" : "=r"(v));
-  return v;
-}
+void sync() { cache::sync(); }
 
-// Orders this core's loads and stores to the DDR and the device pages around
-// a handover.  With the data cache off, nothing more is needed than the store
-// buffer drained; th.sync.s also waits for the bus to finish them.
-void sync() {
-  __asm volatile(
-      "fence iorw, iorw\n"
-      ".4byte 0x0190000b\n"  // th.sync.s
-      ::
-          : "memory");
+void update_reg(uintptr_t addr, uint32_t clear_mask, uint32_t set_mask) {
+  irq::with_ceiling(0U, [&]() {
+    const uint32_t v = (mmio::read(addr) & ~clear_mask) | set_mask;
+    mmio::write_now(addr, v);
+  });
 }
 
 void gates_on() {
-  // AXI then fabric, each ordered before the next access.
-  mmio::write_now(kClockGates, mmio::read(kClockGates) | kGateAxi);
-  mmio::write_now(kClockGates, mmio::read(kClockGates) | kGateFabric);
+  // Enable AXI clock gate before fabric clock gate.
+  update_reg(kClockGates, 0U, kGateAxi);
+  update_reg(kClockGates, 0U, kGateFabric);
 }
 
 void gates_restore() {
-  // AXI first, then fabric: back to what open() found.
-  uint32_t v = mmio::read(kClockGates);
-  v = (v & ~kGateAxi) | (g.initial_gates & kGateAxi);
-  mmio::write_now(kClockGates, v);
-  v = (v & ~kGateFabric) | (g.initial_gates & kGateFabric);
-  mmio::write_now(kClockGates, v);
+  // Restore AXI and fabric clock gates to the values captured in open().
+  update_reg(kClockGates, kGateAxi, g.initial_gates & kGateAxi);
+  update_reg(kClockGates, kGateFabric, g.initial_gates & kGateFabric);
 }
 
-// Clear 7, 8 and 9 in that order, one at a time, then set them in the same
-// order; true if all three read back set.
+// Assert resets 7, 8, 9 sequentially, then deassert in the same order.
+// Returns true if all three reset bits read back deasserted.
 bool reset_pulse() {
   for (const uint32_t bit : kResetOrder) {
-    mmio::write_now(kResets, mmio::read(kResets) & ~bit);
+    update_reg(kResets, bit, 0U);
   }
   for (const uint32_t bit : kResetOrder) {
-    mmio::write_now(kResets, mmio::read(kResets) | bit);
+    update_reg(kResets, 0U, bit);
   }
   ++g.counts.resets;
   const bool released = (mmio::read(kResets) & kResetAll) == kResetAll;
@@ -113,19 +101,22 @@ bool reset_pulse() {
 
 void hold_reset() {
   for (const uint32_t bit : kResetOrder) {
-    mmio::write_now(kResets, mmio::read(kResets) & ~bit);
+    update_reg(kResets, bit, 0U);
   }
 }
 
 bool prepare(void* /*user*/) {
-  if (!sram::vacated()) return false;
-  if (g.in_flight) {  // a job holds the TPU: its engines may be busy
+  if (!g.open || !sram::vacated()) return false;
+  if (g.in_flight) {  // active job owns the TPU
     ++g.counts.refused;
     return false;
   }
   if (!g.options.keep_clocked || !g.clocked) {
     gates_on();
-    if (!reset_pulse()) return false;
+    if (!reset_pulse()) {
+      gates_restore();
+      return false;
+    }
     g.clocked = true;
   }
   g.in_flight = true;
@@ -133,11 +124,13 @@ bool prepare(void* /*user*/) {
   return true;
 }
 
-// Silenced, never disabled: a claim must stay completable (irq.hpp).
+// Silence rather than disable so an in-progress PLIC claim can still complete.
 void disarm() {
   irq::silence(kTdmaIrq);
   g_armed.store(false, std::memory_order_relaxed);
 }
+
+void disarm_cb(void* /*user*/) { disarm(); }
 
 void release(void* /*user*/) {
   disarm();
@@ -151,7 +144,7 @@ void release(void* /*user*/) {
 bool recover(void* /*user*/) {
   disarm();
   ++g.counts.recoveries;
-  // With clocks live; never gate them as an abort.
+  // Pulse resets with clocks running; do not gate clocks to abort transfers.
   const bool reset = reset_pulse();
   if (g.options.recovery != Recovery::reset_and_settle || !reset) return false;
   wait_us(g.options.settle_us);
@@ -171,18 +164,48 @@ void barrier(void* /*user*/) {
   __asm volatile("fence iorw, iorw" ::: "memory");
 }
 
-void cache(void* /*user*/, tpu_cache_op /*op*/, const tpu_buffer* /*range*/) {
-  // open() refused a data cache, so every operation is the same.
-  sync();
+void cache(void* /*user*/, tpu_cache_op op, const tpu_buffer* range) {
+  if (range == nullptr || range->bytes == 0U) {
+    sync();
+    return;
+  }
+  const auto addr = reinterpret_cast<uintptr_t>(range->cpu);
+  switch (op) {
+    case TPU_CLEAN:
+      cache::dcache_clean(addr, range->bytes);
+      break;
+    case TPU_CLEAN_INVALIDATE:
+      cache::dcache_clean_invalidate(addr, range->bytes);
+      break;
+    case TPU_INVALIDATE:
+      cache::dcache_invalidate(addr, range->bytes);
+      break;
+  }
 }
 
 uint32_t ticks(void* /*user*/) { return static_cast<uint32_t>(now()); }
 
-void idle(void* /*user*/) { wait_us(1U); }
+void idle(void* /*user*/) {
+  if (g.options.irq && g_armed.load(std::memory_order_relaxed)) {
+    // Mask interrupts around the g_armed check so a completion IRQ cannot slip
+    // in before wfi; RISC-V wfi still wakes on pending enabled interrupts
+    // (either TDMA completion or the 1 kHz CLINT timer tick).
+    uint64_t mstatus = 0;
+    __asm volatile("csrrci %0, mstatus, 8" : "=r"(mstatus)::"memory");
+    if (g_armed.load(std::memory_order_relaxed)) {
+      __asm volatile("wfi" ::: "memory");
+    }
+    if ((mstatus & 8U) != 0U) {
+      __asm volatile("csrsi mstatus, 8" ::: "memory");
+    }
+    return;
+  }
+  wait_us(1U);
+}
 
-// One-shot (tpu_port.hpp): silenced before the completion, because the line
-// stays high until the driver's poll acknowledges the event.  Not disabled:
-// the PLIC would ignore the completion and leave the source claimed.
+// One-shot ISR (see tpu_port.hpp): silence source 52 before PLIC completion
+// because the TDMA line stays high until polling acknowledges it. Do not
+// disable the source, or PLIC completion is ignored.
 void on_tdma_irq() {
   irq::silence(kTdmaIrq);
   if (g_armed.load(std::memory_order_relaxed)) {
@@ -195,12 +218,9 @@ void on_tdma_irq() {
   }
 }
 
-// The driver's arm call: both engines stopped and their events acknowledged,
-// so the line is low.  A request latched since the source was last armed (the
-// last interrupt's completion, made with its line still high) is taken first,
-// unarmed: the line being low now, its completion latches nothing.  One that
-// is still latched after that means the line is high, or this context masks
-// the interrupt; the group then runs unarmed.
+// Arm PLIC source 52 before starting a group (with engines idle and prior
+// events acknowledged). Drain any previously latched request unarmed first;
+// if the pending bit does not clear, run the group unarmed.
 void arm(void* /*user*/) {
   if (!g.options.irq) return;
   g_armed.store(false, std::memory_order_relaxed);
@@ -220,12 +240,9 @@ void arm(void* /*user*/) {
   irq::enable(kTdmaIrq, irq::prio_device);
 }
 
-// The SRAM's user hook (sram.hpp): stop the engines at once.  A job in
-// flight is lost; its poll will time out and its recovery follows options.
-// The SRAM's user stopping (sram.hpp): true once the TPU no longer touches
-// the SRAM.  A job in flight is stopped, and its engines reset, only once its
-// TDMA has drained; otherwise they are left alone and the SRAM stays the
-// TPU's.
+// SRAM quiesce hook (sram.hpp): drain TDMA before resetting engines so SRAM
+// can be safely accessed by µBL or restored on reset. Returns false if TDMA
+// fails to drain, leaving the hardware untouched.
 bool quiesce(void* /*ctx*/, bool wait) {
   if (!g.in_flight) return true;
   disarm();
@@ -236,16 +253,19 @@ bool quiesce(void* /*ctx*/, bool wait) {
   }
   ++g.counts.aborts;
   hold_reset();
-  // The engines' last writes into the SRAM land before it is taken.
+  // Allow any final SRAM writes to settle before handing SRAM back.
   wait_us(20U);
   sync();
-  g.clocked = false;  // keep_clocked: the next claim resets again
-  // After a handoff access µcore carries on: release the resets so that the
-  // job's polls read quiet engines.  Before a reset, leave them held.
+  g.clocked = false;  // force full clock/reset setup on next claim
+  // For temporary handoff accesses (wait == true), release resets so polls
+  // observe idle engines; before platform reset (wait == false), hold reset.
   if (wait) {
     for (const uint32_t bit : kResetOrder) {
-      mmio::write_now(kResets, mmio::read(kResets) | bit);
+      update_reg(kResets, 0U, bit);
     }
+    ++g.counts.resets;
+    const bool released = (mmio::read(kResets) & kResetAll) == kResetAll;
+    if (!released) return false;
     g.counts.reset_status = mmio::read(kTdmaStatus);
   }
   return true;
@@ -261,8 +281,8 @@ const char* status_name(Status s) {
       return "no DDR";
     case Status::sram_busy:
       return "SRAM not vacated";
-    case Status::dcache_on:
-      return "data cache on";
+    case Status::invalid_options:
+      return "invalid options";
     case Status::already_open:
       return "already open";
   }
@@ -271,7 +291,7 @@ const char* status_name(Status s) {
 
 Status open(const Options& options) {
   if (g.open) return Status::already_open;
-  if ((mhcr() & kMhcrDe) != 0U) return Status::dcache_on;
+  if (options.drain_us < TPU_DRAIN_READS) return Status::invalid_options;
   if (!sram::ddr()) return Status::no_ddr;
   if (!sram::vacated() && sram::vacate(options.vacate_us) != sram::Status::ok) {
     return Status::sram_busy;
@@ -281,7 +301,7 @@ Status open(const Options& options) {
   g.clocked = false;
   g.in_flight = false;
   sram::set_user(quiesce, nullptr);
-  // Silent until arm(): the line may be high already (tpu_port.hpp).
+  // Keep source 52 silenced until arm(); the line may already be pending.
   g.request_at_open = irq::is_pending(kTdmaIrq);
   irq::set_handler(kTdmaIrq, on_tdma_irq);
   disarm();
@@ -291,14 +311,31 @@ Status open(const Options& options) {
 
 bool is_open() { return g.open; }
 
+bool close() {
+  if (!g.open) return true;
+  if (g.in_flight) return false;
+  disarm();
+  irq::disable(kTdmaIrq);
+  irq::set_handler(kTdmaIrq, nullptr);
+  if (g.clocked) {
+    gates_restore();
+    g.clocked = false;
+  }
+  sram::set_user(nullptr, nullptr);
+  g.open = false;
+  return sram::restore();
+}
+
 bool set_options(const Options& options) {
-  if (!g.open || g.in_flight) return false;
-  // Leaving keep_clocked: hand the gates back now, not at the next release.
+  if (!g.open || g.in_flight || options.drain_us < TPU_DRAIN_READS) {
+    return false;
+  }
+  // Restore clock gates immediately when disabling keep_clocked.
   if (g.options.keep_clocked && !options.keep_clocked) gates_restore();
   const uint32_t vacate_us = g.options.vacate_us;
   g.options = options;
-  g.options.vacate_us = vacate_us;  // applies at open() only
-  g.clocked = false;                // the next claim gates and resets afresh
+  g.options.vacate_us = vacate_us;  // applies to open() only
+  g.clocked = false;                // force clock/reset setup on next claim
   return true;
 }
 
@@ -315,6 +352,7 @@ tpu_platform platform() {
   p.ticks = ticks;
   p.idle = idle;
   p.arm = arm;
+  p.disarm = disarm_cb;
   return p;
 }
 

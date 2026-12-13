@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Cross-compile test for the SG2002: the LicheeRV Nano bring-up app (tests/licheervnano), µBL and
-the SD card image that carries both.
+"""Cross-compile verification for SG2002: builds tests/licheervnano, µBL, and
+the combined SD-card fip.bin image.
 
-Needs a GCC that targets RV64 (riscv64-unknown-elf-, riscv-none-elf-, or Espressif's
-riscv32-esp-elf-, which compiles RV64 code; cmake/riscv64-elf.cmake finds it) and a µBL with the
-SG2002 port: third_party/mubl, or the checkout MUCORE_MUBL_DIR names.  Without either it skips.
+Requires an RV64-capable RISC-V GCC (riscv64-unknown-elf-, riscv-none-elf-, or
+riscv32-esp-elf-; discovered by cmake/riscv64-elf.cmake) and a µBL checkout
+containing the SG2002 port (third_party/mubl or MUCORE_MUBL_DIR). Skips if
+either is unavailable unless --require-toolchain is passed.
 """
 
 from __future__ import annotations
@@ -21,11 +22,11 @@ MUCORE_ROOT = Path(__file__).resolve().parent.parent
 APP_DIR = MUCORE_ROOT / "tests" / "licheervnano"
 PREFIXES = ("riscv64-unknown-elf-", "riscv-none-elf-", "riscv32-esp-elf-")
 
-# tests/licheervnano/mubl/board.h: µBL keeps to the SRAM; the application runs from the DDR.
+# Memory map from tests/licheervnano/mubl/board.h (µBL in SRAM, app in DDR).
 APP_BASE = 0x80000000  # MUBL_APP_BASE
 APP_SIZE = 1024 * 1024  # MUBL_APP_SIZE
-RAM_END = 0x90000000  # MUBL_SG2002_APP_RAM_BASE + MUBL_SG2002_APP_RAM_SIZE: the top of the DDR
-STAGE_OFFSET = 0x8000  # MUBL_SG2002_STAGE_ADDR - MUBL_FLASH_BASE: the application in fip.bin
+RAM_END = 0x90000000  # MUBL_SG2002_APP_RAM_BASE + MUBL_SG2002_APP_RAM_SIZE (top of DDR)
+STAGE_OFFSET = 0x8000  # MUBL_SG2002_STAGE_ADDR - MUBL_FLASH_BASE (app offset in fip.bin)
 AP_DESC_MAGIC = b"\x40\xa2\xe4\xf1\x64\x68\x91\x06"
 
 
@@ -84,7 +85,7 @@ def main() -> int:
             check=True,
             env=env,
         )
-        # The post-build steps run check_float_only, check_fault_vectors and check_firmware.
+        # Post-build hooks run check_float_only, check_fault_vectors, and check_firmware.
         subprocess.run([cmake, "--build", str(bdir), "-j4"], check=True, env=env)
 
         app = (bdir / "licheervnano_bringup.bin").read_bytes()
@@ -93,21 +94,21 @@ def main() -> int:
         for name in ("licheervnano_bringup.elf", "licheervnano_bringup.apj", "mubl-fip.bin"):
             assert (bdir / name).is_file(), f"missing {name}"
 
-        # memory.ld comes from tests/licheervnano/mubl/board.h.
+        # Verify memory.ld generated from tests/licheervnano/mubl/board.h.
         mem_ld = (bdir / "memory.ld").read_text(encoding="utf-8")
         assert "ORIGIN = 0x80000000, LENGTH = (1024 * 1024)" in mem_ld, mem_ld
         assert "ORIGIN = 0x80100000, LENGTH = (255 * 1024 * 1024)" in mem_ld, mem_ld
 
-        # µBL's image header: initial SP at the top of RAM, an even entry inside the image, then
-        # the descriptor at offset 8.
+        # Verify µBL image header: initial SP at top of RAM, even entry within
+        # image, and application descriptor at offset 8.
         sp, entry = struct.unpack_from("<II", app, 0)
         assert sp == RAM_END, f"initial SP {sp:#x}"
         assert APP_BASE <= entry < APP_BASE + len(app) and entry % 2 == 0, f"entry {entry:#x}"
         assert app[8:16] == AP_DESC_MAGIC, "descriptor not at offset 8"
         assert len(app) <= APP_SIZE
 
-        # The SD card image: µBL as BL2, the application in the staging window MUBL_BL_SIZE
-        # (32 KiB) after it, which µBL copies to the DDR at a cold start.
+        # Verify SD-card fip.bin: µBL as BL2, application staged at MUBL_BL_SIZE
+        # (32 KiB) for cold-boot copy to DDR.
         subprocess.run(
             [sys.executable, str(mubl / "tools" / "sg2002_fip.py"), "info",
              str(bdir / "licheervnano_bringup-fip.bin")],

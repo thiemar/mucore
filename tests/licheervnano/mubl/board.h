@@ -1,39 +1,35 @@
 /*
- * µcore bring-up target (tests/licheervnano), the same board as µBL's
- * boards/licheervnano: the two must agree, since this application runs after a
- * µBL built from either.
+ * µcore bring-up target configuration (tests/licheervnano); keep synchronized
+ * with µBL's boards/licheervnano/board.h so images interoperate across both.
  *
- * Sipeed LicheeRV Nano: Sophgo SG2002 (big C906 or A53, small C906), USB-C
- * device port, no flash on the board (its boot medium is the micro-SD card).
+ * Target: Sipeed LicheeRV Nano (Sophgo SG2002: big C906/A53 + small C906,
+ * USB-C device port, micro-SD boot, no onboard NOR flash).
  *
- * µBL is BL2 of fip.bin: the boot ROM loads it into the TPU SRAM and starts it
- * on the big C906 (from an SD card, or over USB from tools/sg2002_usb_boot.py
- * when there is none).  µBL sets the clocks, starts the small C906 and runs
- * there from the SRAM; the big core trains the DDR (board.mk: DDR3-1866) and
- * then waits for jobs (app/mubl_sg2002.h).  The application runs from the DDR,
- * which µBL writes and checks once training has succeeded.  The DDR keeps the
- * application across a restart of the small core but not across a reset of
- * the chip, which trains it again: an application can travel in fip.bin after
- * µBL (tools/sg2002_fip.py make --app), in the SRAM's staging window, and the
- * big core copies it to the DDR at a cold start.
+ * Boot flow: µBL is packaged as BL2 in fip.bin and loaded into TPU SRAM on the
+ * big C906 by the boot ROM (from micro-SD or USB via sg2002_usb_boot.py). µBL
+ * configures clocks, releases the small C906 to run the bootloader from SRAM,
+ * and trains DDR3-1866 on the big C906 before entering the park loop
+ * (app/mubl_sg2002.h). Applications execute from DDR; an image packaged in
+ * fip.bin (sg2002_fip.py make --app) is staged in SRAM and copied to DDR on
+ * cold boot. DDR survives small-core resets but is cleared on full-chip reset.
  *
- * TPU SRAM, 256 KiB at 0x0C000000, which is also the TPU's local memory: µcore
- * takes it over to run the TPU (mucore/chip/sg2002/sram.hpp) and puts µBL
- * and the park block back before it resets the small core into µBL.
- *   0x0C000000   32 KiB  µBL
- *   0x0C008000  160 KiB  staging window: an application in fip.bin
- *   0x0C030000   60 KiB  RAM: handoff block, µBL's data and stack
- *   0x0C03F000    4 KiB  park block: the big core's job queue and stack, and
- *                        the DDR record (mucore/mubl/sg2002.hpp)
- * DDR, in the SG2002's package: 256 MiB at 0x80000000.
+ * TPU SRAM (256 KiB at 0x0C000000, shared with TPU local memory; µcore vacates
+ * SRAM for TPU use via mucore/chip/sg2002/sram.hpp and restores µBL before
+ * small-core reset):
+ *   0x0C000000   32 KiB  µBL bootloader
+ *   0x0C008000  160 KiB  fip.bin application staging window
+ *   0x0C030000   60 KiB  handoff block, µBL data and stack
+ *   0x0C03F000    4 KiB  big-core park block, stack, and DDR status record
+ *
+ * SiP DDR3 (256 MiB at 0x80000000):
  *   0x80000000    1 MiB  application image
  *   0x80100000  255 MiB  application RAM (MUBL_STACK_RAM)
  *
- * Pins (Sipeed's board files, LicheeRV-Nano-Build: u-boot cvi_board_init.c and
- * the device tree): user LED on GPIOA14, active high, pad mux PINMUX + 0x38 = 3
- * (GPIO); it is also the reset of the optional ST7789 display.  The user key
- * (GPIOA30, active low) is not used as a hold input: its pad mux is in the
- * SG2002 pin table (sophgo-hardware, 04_SG2002_PINOUT.xlsx), not yet checked.
+ * Pins (from Sipeed LicheeRV-Nano-Build):
+ *   User LED: GPIOA14, active high, PINMUX + 0x38 = 3 (shared with optional
+ *   ST7789 display reset).
+ *   User key: GPIOA30, active low (not configured as MUBL_HOLD_PIN; pinmux
+ *   unverified on hardware).
  */
 #define MUBL_FAMILY MUBL_FAMILY_SG2002
 #define MUBL_BOARD_NAME "ch.e76.mubl.licheervnano"
@@ -47,7 +43,7 @@
 #define MUBL_RAM_SIZE (60 * 1024)
 #define MUBL_SG2002_PARK_ADDR 0x0C03F000
 #define MUBL_SG2002_PARK_SIZE 0x1000
-/* fip.bin's --app: MUBL_FLASH_BASE + MUBL_BL_SIZE */
+/* Staging window for fip.bin --app: MUBL_FLASH_BASE + MUBL_BL_SIZE */
 #define MUBL_SG2002_STAGE_ADDR 0x0C008000
 #define MUBL_SG2002_STAGE_SIZE (160 * 1024)
 #define MUBL_SG2002_APP_RAM_BASE 0x80100000
@@ -55,7 +51,7 @@
 #define MUBL_STACK_RAM       \
   {MUBL_SG2002_APP_RAM_BASE, \
    MUBL_SG2002_APP_RAM_BASE + MUBL_SG2002_APP_RAM_SIZE}
-/* The DDR's size: µBL reports any other size it probes as an error. */
+/* Expected SiP DDR capacity; mismatches report MUBL_SG2002_DDR_SIZE_ERROR. */
 #define MUBL_SG2002_DDR_EXPECTED_MIB 256
 
 #define MUBL_USB 1

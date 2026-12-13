@@ -1,22 +1,20 @@
-// SG2002: the SRAM µBL keeps, and handing it to the TPU.
+// SG2002 SRAM management for TPU handoff and big-core job dispatch.
 //
-// The 256 KiB SRAM at 0x0C000000 is the TPU's local memory and also where µBL
-// lives: µBL's code (which the small core starts from at every reset), its
-// handoff block, and the park block where the big C906 waits for jobs in a
-// loop of µBL's code.  µcore itself runs from the DDR.  Before the TPU may
-// write the SRAM, vacate() moves the big core to a loop in the DDR
-// (big_core.S) and copies µBL's three parts to the DDR; restore() puts them
-// back, returns the big core to µBL's loop and lets the small core reset into
-// µBL.  platform::reset() calls it (and makes the reset a chip reset by
-// watchdog 0 if it fails), so every reset path keeps µBL.
+// The 256 KiB SRAM at 0x0C000000 serves as TPU local memory and also holds µBL
+// (code booted on small-core reset, handoff block, and big-core park block).
+// µcore executes from DDR. Before the TPU accesses SRAM, vacate() migrates the
+// big core to a DDR poll loop (big_core.S) and saves µBL's three SRAM regions
+// to DDR. restore() quiesces the SRAM user, copies µBL back to SRAM, and
+// returns the big core to µBL's poll loop so the small core can safely reset
+// into µBL. platform::reset() calls restore() and falls back to a watchdog
+// chip reset on failure.
 //
-// The handoff block keeps working while the SRAM is lent: µcore's mubl.cpp
-// brackets each access with mucore_mubl_handoff_begin/end, which stop the
-// SRAM's user (its quiesce function, waiting for work in flight), put the
-// block's own copy in place, and take the copy back after.  If the user
-// cannot stop, the access is refused.
+// While SRAM is vacated, mubl.cpp brackets handoff-block accesses with
+// mucore_mubl_handoff_begin/end, which quiesce the active SRAM user, restore
+// the handoff region temporarily, and save it back afterward. Access is
+// refused if the user cannot quiesce.
 //
-// Main-loop use only: none of this is safe from an interrupt handler.
+// Main-loop use only; not ISR-safe.
 #pragma once
 
 #include <cstdint>
@@ -29,53 +27,55 @@ namespace sram {
 
 enum class Status : uint8_t {
   ok,
-  no_ddr,       // µBL reports no usable DDR
-  big_busy,     // the big core did not come free for the move in time
-  big_fault,    // the move trapped on the big core
-  big_timeout,  // the big core did not start the move in time
-  copy_error,   // the copy of µBL's parts did not read back the same
+  no_ddr,       // µBL reported no usable DDR
+  big_busy,     // big core did not become idle before timeout
+  big_fault,    // migration job trapped on the big core
+  big_timeout,  // big core did not enter the DDR loop before timeout
+  copy_error,   // SRAM backup readback verification failed
 };
 
 const char* status_name(Status s);
 
-// Moves the big core to the DDR and copies µBL's parts out of the SRAM.  Once
-// it returns ok the SRAM is free for one user (the TPU) until restore().
+// Migrate the big core to DDR and back up µBL's SRAM regions. Once this
+// returns Status::ok, SRAM is available to a single user (TPU) until restore().
 Status vacate(uint32_t timeout_us);
 bool vacated();
 
-// The SRAM's user: quiesce(ctx, wait) stops its access to the SRAM, at once or
-// (wait) when the work in flight ends or its own deadline passes, and is true
-// once it has; false if it could not stop safely, the SRAM still in use.
-// wait: the user carries on after (a handoff access), not a reset.  Called
-// before µBL's parts go back and around each handoff-block access.
+// Registered SRAM user quiesce hook. quiesce(ctx, wait) stops SRAM accesses
+// immediately or (when wait is true) waits for in-flight work up to its
+// timeout, returning true once SRAM is idle and false if stopping failed.
+// wait is true for temporary handoff-block accesses and false before reset.
 using Quiesce = bool (*)(void* ctx, bool wait);
 void set_user(Quiesce quiesce, void* ctx);
 
-// Stops the user, puts µBL's parts back and returns the big core to µBL's loop
-// (waiting for any job it runs).  True if the small core may now reset into
-// µBL; false if µBL could not be restored or the user could not stop (only a
-// chip reset is safe).  At most once: a second call (a fault while restoring)
-// returns false.
+// Quiesce the SRAM user, restore µBL's regions to SRAM, and return the big
+// core to µBL's poll loop (waiting for any running job). Returns true if the
+// small core may reset into µBL, or false if restore failed or the user could
+// not stop (requiring a full-chip reset). Re-entrant calls (e.g., on fault
+// during restore) return false.
 bool restore();
 
-// The DDR µBL trained: from its park block, as it was before vacate().
+// Trained DDR descriptor cached from µBL's park block prior to vacate().
 mubl::Sg2002Ddr ddr();
 
-// µBL's own counts from its park block (frozen while the SRAM is lent).
+// µBL park-block counters (cached while SRAM is vacated).
 struct ParkCounts {
-  uint32_t jobs = 0;           // jobs µBL's loop ran
-  uint32_t little_faults = 0;  // traps in µBL on the small core
+  uint32_t jobs = 0;           // jobs executed by µBL's big-core loop
+  uint32_t little_faults = 0;  // small-core faults recorded by µBL
 };
 ParkCounts park_counts();
 
 }  // namespace sram
 
-// Jobs on the big C906: through µBL's queue (app/mubl_sg2002.h) until the SRAM
-// is vacated, then through µcore's own in the DDR.  A job is a function
-// uint64_t job(uint64_t) in machine mode, interrupts off, instruction cache on
-// (invalidated before each job) and data cache off; integer only.  A job that
-// traps is abandoned (poll() says fault).  A job still running delays a reset
-// by up to 100 ms, after which the reset is a chip reset.
+// Big C906 job dispatch via µBL's park block (app/mubl_sg2002.h) before
+// vacate(), and via µcore's DDR control block afterward. Jobs run as
+// uint64_t job(uint64_t) in M-mode with interrupts disabled, I-cache enabled
+// (invalidated per job), D-cache enabled (64-byte lines), and single-precision
+// FPU enabled. Because the two C906 cores are not hardware cache-coherent, any
+// DDR buffers passed through `arg` must be cleaned/invalidated explicitly using
+// mucore::cache helpers. Trapping jobs are aborted and reported as Poll::fault.
+// A running job delays restore() by up to 100 ms before escalating to a chip
+// reset.
 namespace big {
 
 enum class Poll : uint8_t { running, done, fault };
@@ -88,12 +88,12 @@ struct Trap {
 
 using Job = uint64_t (*)(uint64_t);
 
-bool ready();  // free for a job
+bool ready();  // true if the big core can accept a job
 bool run(Job job, uint64_t arg);
 Poll poll(uint64_t* result);
 Trap last_trap();
-uint32_t jobs();  // jobs run by the queue in use
-bool in_ddr();    // µcore's queue (the SRAM is vacated)
+uint32_t jobs();  // jobs completed on the active queue
+bool in_ddr();    // true when using µcore's DDR queue (SRAM vacated)
 
 }  // namespace big
 

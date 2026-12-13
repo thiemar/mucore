@@ -1,5 +1,6 @@
 #include "mucore/arch/riscv64/fault.hpp"
 
+#include "mucore/arch/riscv64/cache.hpp"
 #include "mucore/hal/platform.hpp"
 
 namespace mucore::fault {
@@ -7,8 +8,7 @@ namespace mucore::fault {
 namespace {
 
 constexpr uint32_t kMagicValue = 0xFA017EC0U;
-// .noinit: kept across the reset that follows a fault (the chip's reset keeps
-// the RAM).
+// Retained across small-core resets (DDR contents persist until chip reset).
 __attribute__((section(".noinit"))) Record retained;
 Record previous;
 bool have_previous = false;
@@ -17,7 +17,7 @@ bool have_previous = false;
 
 extern "C" __attribute__((weak)) void mucore_on_fault() {}
 
-// trap.S exception_entry: interrupts off, a valid stack.
+// Called from trap.S exception_entry with interrupts masked and a valid stack.
 extern "C" [[noreturn]] __attribute__((used)) void mucore_riscv64_fault_record(
     uint64_t fault_sp, uint64_t fault_ra) {
   mucore_on_fault();
@@ -39,7 +39,7 @@ extern "C" [[noreturn]] __attribute__((used)) void mucore_riscv64_fault_record(
       mcause,      mtval,
       count,
   };
-  __asm volatile("fence rw, rw" ::: "memory");
+  cache::dcache_clean(&retained, sizeof(retained));
   platform::reset();
 }
 

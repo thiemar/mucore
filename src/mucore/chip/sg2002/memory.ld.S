@@ -1,7 +1,7 @@
 /*
- * SG2002 application memory from boards/<board>/mubl/board.h, shared with µBL: FLASH is the image
- * region µBL writes, RAM the board's application RAM.  Both are in the DDR, which the big core has
- * trained by the time µBL starts the application; µBL keeps to the SRAM.
+ * SG2002 application memory regions derived from boards/<board>/mubl/board.h:
+ * FLASH is the DDR application image region written by µBL, and RAM is the
+ * board's DDR runtime RAM region. µBL remains in SRAM.
  */
 #include "board.h"
 #include "mubl_config.h"

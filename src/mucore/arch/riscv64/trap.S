@@ -1,15 +1,17 @@
-/* C906 (RV64): the image header µBL starts the application from, Reset_Handler, and the vectored
- * machine trap table.
+/* C906 (RV64) startup: µBL two-word image header, Reset_Handler, and vectored
+ * machine-mode trap table.
  *
- * µBL jumps to the header's entry with the header's stack pointer, on the small core, interrupts
- * off, instruction cache on and data cache off.  Interrupts are nested by PLIC priority (irq.cpp),
- * and rate groups use single-precision floats, so the trampoline also saves the caller-saved FP
- * registers and fcsr.  Only single precision is ever used (check_float_only.py), so fsw/flw keep
- * the whole value.
+ * µBL enters Reset_Handler on the small C906 with interrupts disabled, I-cache
+ * enabled, and D-cache disabled; mucore_riscv64_init enables D-cache. Nested
+ * interrupts use PLIC priority thresholds (irq.cpp). Because rate groups
+ * execute single-precision floating-point code, irq_entry saves caller-saved
+ * FP registers plus fcsr whenever mstatus.FS is Clean or Dirty (bit 14 set)
+ * and resets FS to Initial before dispatching so integer-only nested ISRs skip
+ * FP save/restore (fsw/flw suffices because double-precision arithmetic is
+ * prohibited).
  */
 
-    /* The header µBL checks (image.c) and starts (hal_start_app): initial stack pointer and entry
-     * address, 32 bits each. */
+    /* Two-word µBL image header (initial SP and entry address, 32 bits each). */
     .section .image_header, "a"
     .word _estack
     .word Reset_Handler
@@ -21,9 +23,11 @@
 Reset_Handler:
     csrci mstatus, 8
     la sp, _estack
-    li t0, 0x2000                   /* mstatus.FS = Initial: the FPU on */
+    li t0, 0x2000                   /* mstatus.FS = Initial (enable FPU) */
     csrs mstatus, t0
     fscsr zero
+    li t0, 0x4000                   /* reset mstatus.FS back to Initial */
+    csrc mstatus, t0
     call mucore_riscv64_init
     call main
     tail mucore_riscv64_main_returned
@@ -43,29 +47,24 @@ _vector_table:
     .size _vector_table, . - _vector_table
     .option pop
 
-    /* Exceptions (mtvec entry 0), interrupts already off: record the fault and reset.  A stack
-     * pointer outside the stack (an overflow) is replaced, so the record cannot fault again. */
+    /* Synchronous exceptions (mtvec index 0, interrupts masked): record fault and
+     * reset. Always switch sp to _estack so fault recording has a clean stack. */
     .balign 4
     .global exception_entry
     .type exception_entry, @function
 exception_entry:
     mv a0, sp
     mv a1, ra
-    la t0, _stack_limit
-    addi t0, t0, 64
-    bltu sp, t0, 1f
-    la t0, _estack
-    bgtu sp, t0, 1f
-    j 2f
-1:
     la sp, _estack
-2:
     andi sp, sp, -16
     tail mucore_riscv64_fault_record
     .size exception_entry, . - exception_entry
 
-    /* Interrupts (mtvec entries 1..31).  Frame: ra, t0-t2, a0-a7, t3-t6 (0..127), mepc (128),
-     * mstatus (136), ft0-ft7, fa0-fa7, ft8-ft11 (144..223), fcsr (224); 240 bytes. */
+    /* Interrupts (mtvec indices 1..31). Frame layout (240 bytes, 16-byte aligned):
+     * ra, t0-t2, a0-a7, t3-t6 (0..127), mepc (128), mstatus (136),
+     * ft0-ft7, fa0-fa7, ft8-ft11 (144..223), fcsr (224).
+     * FP registers are saved/restored only when interrupted mstatus.FS is
+     * Clean or Dirty (bit 14 set). */
     .balign 4
     .global irq_entry
     .type irq_entry, @function
@@ -91,6 +90,9 @@ irq_entry:
     sd t0, 128(sp)
     csrr t0, mstatus
     sd t0, 136(sp)
+    srli t1, t0, 14
+    andi t1, t1, 1
+    beqz t1, 1f
     fsw ft0, 144(sp)
     fsw ft1, 148(sp)
     fsw ft2, 152(sp)
@@ -111,15 +113,21 @@ irq_entry:
     fsw ft9, 212(sp)
     fsw ft10, 216(sp)
     fsw ft11, 220(sp)
-    frcsr t0
-    sw t0, 224(sp)
-
+    frcsr t1
+    sw t1, 224(sp)
+    li t1, 0x4000                   /* mstatus.FS = Initial for ISR body */
+    csrc mstatus, t1
+1:
     csrr a0, mcause
     call mucore_riscv64_irq_dispatch
 
-    /* The dispatcher returns with interrupts off. */
-    lw t0, 224(sp)
-    fscsr t0
+    /* Dispatcher returns with interrupts masked. */
+    ld t0, 136(sp)
+    srli t1, t0, 14
+    andi t1, t1, 1
+    beqz t1, 2f
+    lw t1, 224(sp)
+    fscsr t1
     flw ft0, 144(sp)
     flw ft1, 148(sp)
     flw ft2, 152(sp)
@@ -140,7 +148,7 @@ irq_entry:
     flw ft9, 212(sp)
     flw ft10, 216(sp)
     flw ft11, 220(sp)
-    ld t0, 136(sp)
+2:
     csrw mstatus, t0
     ld t0, 128(sp)
     csrw mepc, t0

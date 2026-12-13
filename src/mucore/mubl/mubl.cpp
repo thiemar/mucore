@@ -27,11 +27,10 @@
 MUBL_DEFINE_APP_DESCRIPTOR(MUCORE_APP_GIT_HASH, MUCORE_APP_VERSION_MAJOR,
                            MUCORE_APP_VERSION_MINOR, MUBL_BOARD_ID);
 
-// µBL's handoff block is RAM a chip may lend to a DMA master between uses (the
-// SG2002 lends its SRAM to the TPU, chip/sg2002/sram.cpp): around each access
-// the chip stops that master and puts the block's own copy in place, then
-// takes the copy back.  begin is false, and the access skipped, if the master
-// cannot be stopped safely.  Most chips need neither.
+// Weak hooks for targets whose handoff-block RAM is shared with a DMA master
+// (e.g., SG2002 SRAM vacated for the TPU in chip/sg2002/sram.cpp). begin()
+// quiesces the DMA master and restores the handoff region; end() snapshots
+// changes back. If begin() returns false, the access is skipped.
 extern "C" __attribute__((weak)) bool mucore_mubl_handoff_begin() {
   return true;
 }
@@ -41,8 +40,8 @@ namespace mucore::mubl {
 
 namespace {
 
-// Runs f between the chip's handoff hooks; false, without running it, if the
-// chip refused the access.
+// Execute f bracketed by handoff hooks; return false without invoking f if
+// mucore_mubl_handoff_begin() fails.
 template <typename F>
 bool with_handoff(F&& f) {
   if (!mucore_mubl_handoff_begin()) return false;

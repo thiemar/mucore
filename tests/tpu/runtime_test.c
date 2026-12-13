@@ -1,5 +1,5 @@
-/* An ordered model of the TPU's two register pages, independent of the
- * driver's register names.  It scripts status; it does not emulate DMA
+/* Host register-model tests for TPU job sequencing, cache maintenance,
+ * interrupts, faults, draining, and inline copies. Does not emulate DMA
  * payloads or arithmetic. */
 #include "fixture.h"
 
@@ -16,8 +16,9 @@ typedef struct {
   size_t bytes;
 } cache_record;
 
-/* The mixed example, without profiling.  The model starts with preserved
- * bits set, a stale TIU completion, stale lanes and a stale high address. */
+/* Expected MMIO write sequence for a mixed TDMA+TIU batch starting from
+ * non-zero preserved bits, stale TIU completion, stale lanes, and stale high
+ * address. */
 static const write_pair mixed[] = {{DMA + 0x070, 0},
                                    {DMA + 0x074, 0},
                                    {DMA + 0x078, 0},
@@ -48,7 +49,7 @@ static const write_pair mixed[] = {{DMA + 0x070, 0},
                                    {DMA + 0x008, 0xffff0000},
                                    {TIU + 0x100, 0xc0c0006b}};
 
-/* The inline copy's words (tests/tpu/transfer_test.c's `linear`). */
+/* Expected inline copy words (matching `linear` in transfer_test.c). */
 static const uint32_t linear[16] = {
     0x0000048d, 0x00000028, 0,          0,          0x00010001, 1,
     0x00010001, 64,         0x00010001, 0x00010001, 0x00010001, 0x82111000,
@@ -65,7 +66,7 @@ typedef struct {
   uint32_t event, completed_id, tiu_id;
   uint32_t ticks, tick_step;
   unsigned prepared, released, recovered, recovery_acks, idles;
-  unsigned arms;
+  unsigned arms, disarms;
   size_t arm_writes[8]; /* the write count at each arm */
   unsigned cleaned, handed, reclaimed;
   unsigned read_dma, read_tiu, ack_step;
@@ -74,8 +75,8 @@ typedef struct {
   bool fail_prepare, deny_recovery, stale_dma, stale_tiu;
   bool skip_event, short_tiu, no_done, sticky_event, fast, shape_after_ack;
   bool stale_dma_id, stale_tiu_id;
-  /* D+0x0EC: the scripted words, then idle (0x1F); busy forever if
-   * never_drains. */
+  /* D+0x0EC scripted reads followed by idle (0x1F), or busy forever if
+   * never_drains is set. */
   uint32_t status_script[8];
   unsigned status_n, status_at, status_reads;
   bool never_drains;
@@ -115,7 +116,7 @@ static void release(void *user) {
 static bool recover(void *user) {
   model *m = user;
   CHECK(m->prepared && !m->released && !m->mmio_pending);
-  /* Only after the TDMA was asked to stop and seen to drain. */
+  /* Must be called only after TDMA stop was requested and drain completed. */
   CHECK(status_drained(m) && !(m->dma_ctrl & 1u));
   ++m->recovered;
   return !m->deny_recovery;
@@ -138,8 +139,7 @@ static void idle(void *user) {
   ++m->idles;
 }
 
-/* Both engines stopped and their IDs reset, the last write the event
- * acknowledgement, and no cause left pending. */
+/* Verify engines are idle with reset IDs and cleared events before arming. */
 static void arm(void *user) {
   model *m = user;
   CHECK(m->prepared && !m->released && !m->mmio_pending && !m->cache_pending);
@@ -156,7 +156,13 @@ static void arm(void *user) {
   ++m->arms;
 }
 
-/* Whole lines inside one of the three buffers, the CPU address matching. */
+static void disarm(void *user) {
+  model *m = user;
+  ++m->disarms;
+}
+
+/* Verify cache maintenance covers whole 64-byte lines inside one of the three
+ * buffers with matching CPU/bus offsets. */
 static void cache(void *user, tpu_cache_op op, const tpu_buffer *range) {
   model *m = user;
   CHECK(m->prepared && !m->released && !m->fail_prepare);
@@ -330,7 +336,8 @@ static void setup(tpu_context *ctx, model *m, tpu_config config, bool begin) {
                                .cache = cache,
                                .ticks = ticks,
                                .idle = idle,
-                               .arm = arm};
+                               .arm = arm,
+                               .disarm = disarm};
   config.poll_limit = 8;
   config.drain_limit = 200;
   m->buffers[0] = config.data;
@@ -379,6 +386,7 @@ static void check_mixed(void) {
   CHECK(!m.released && !m.reclaimed);
   CHECK(tpu_wait(&ctx) == TPU_OK);
   CHECK(ctx.state == TPU_IDLE && m.reclaimed == 1 && m.released == 1);
+  CHECK(m.disarms == 1);
   CHECK(op_is(&m, 4, TPU_INVALIDATE, 0x82111000, 128) && m.nops == 5);
   CHECK(m.idles == 3);
   CHECK(tpu_wait(&ctx) == TPU_ESTATE);
@@ -412,8 +420,7 @@ static void check_one_engine(void) {
   CHECK(tpu_wait(&ctx) == TPU_OK);
   CHECK(m.nwrites == 23 && ctx.diag.raw == 0x10020);
 
-  /* The TIU alone, through the internal emitter: no local data is assumed
-   * to survive a reset. */
+  /* TIU-only batch via internal emitter (no local data preserved on reset). */
   m = fresh_model();
   config = fixture();
   config.tiu.bus = UINT64_C(0xde82000200);
@@ -524,14 +531,15 @@ static void check_faults(void) {
     check_quarantine(&ctx, &m, 1);
   }
 
-  for (int i = 0; i < 2; ++i) {
+  for (int i = 0; i < 3; ++i) {
     model m = fresh_model();
     setup(&ctx, &m, fixture(), true);
     build_copy(&ctx);
     m.sticky_event = i == 0;
-    m.completed_id = i == 0 ? 2u : 1u;
+    m.completed_id = i == 0 ? 2u : (i == 1 ? 1u : 3u);
     CHECK(tpu_submit(&ctx, 20) == TPU_OK);
     CHECK(tpu_wait(&ctx) == TPU_EIO);
+    CHECK(m.disarms == 1);
     CHECK(ctx.diag.dma_id == m.completed_id);
     CHECK((ctx.diag.after_ack != 0) == m.sticky_event);
     check_quarantine(&ctx, &m, i == 0 ? 1u : 0u);
@@ -562,7 +570,7 @@ static void check_timeouts(void) {
     check_quarantine(&ctx, &m, 0);
   }
 
-  /* A job that has finished is accepted however late the poll. */
+  /* Accept a completed job even if the poll occurs past the deadline. */
   model m = fresh_model();
   setup(&ctx, &m, fixture(), true);
   build_copy(&ctx);
@@ -573,15 +581,14 @@ static void check_timeouts(void) {
   CHECK(ctx.state == TPU_IDLE && m.released == 1);
 }
 
-/* Recovery resets nothing until the TDMA has drained: it asks the TDMA to
- * stop, then waits for TPU_DRAIN_READS quiet status reads in a row (bits 1-4
- * set, 5-6 clear), bounded by the drain limit, with the platform's idle hook
- * between reads. */
+/* Verify recovery drains TDMA before resetting: clear D_ENABLE and require
+ * TPU_DRAIN_READS consecutive idle status reads (bits 4:1 set, 6:5 clear),
+ * bounded by drain_limit, invoking idle() between reads. */
 static void check_drain(void) {
   static tpu_context ctx;
   static const uint32_t busy[] = {0x78, 0x38, 0x78, 0x38, 0x78};
-  /* Quiet, quiet, then bit 1 clear and bit 6 set break the run; upper bits
-   * and bit 0 do not matter. */
+  /* Idle reads interrupted by bit 1 clear and bit 6 set reset the run counter;
+   * bit 0 and bits 31:7 are masked out. */
   static const uint32_t flicker[] = {0x78, 0x1f, 0x1e,       0x1d,
                                      0x5e, 0x1e, 0xffffff9f, 0x1f};
   for (int i = 0; i < 2; ++i) {
@@ -598,16 +605,14 @@ static void check_drain(void) {
     const unsigned idles = m.idles;
     m.skip_event = true;
     CHECK(tpu_recover(&ctx) == TPU_OK);
-    /* Both scripts end their last loud read at the fifth: the run starts at
-     * the sixth. */
+    /* Both scripts end their last active read on sample 5; idle starts at 6. */
     const unsigned polls = 5u + TPU_DRAIN_READS;
     CHECK(ctx.diag.drain_polls == polls && m.status_reads == reads + polls);
     CHECK(m.idles == idles + polls - 1u && m.recovered == 1);
     CHECK(ctx.state == TPU_IDLE && m.released == 1);
   }
 
-  /* Never drained: no acknowledgement, no reset, the job's resources kept;
-   * recovery succeeds once the TDMA drains. */
+  /* Drain timeout: no ack/reset; buffers stay quarantined until drain works. */
   model m = fresh_model();
   setup(&ctx, &m, fixture(), true); /* a drain limit of 200 */
   build_copy(&ctx);
@@ -627,8 +632,7 @@ static void check_drain(void) {
   CHECK(m.recovered == 1 && m.recovery_acks == 1 && m.released == 1);
   CHECK(ctx.diag.drain_polls == TPU_DRAIN_READS);
 
-  /* A drain bound too short ever to see the end is refused; without one the
-   * poll limit serves. */
+  /* Reject drain limits below TPU_DRAIN_READS; 0 falls back to poll_limit. */
   tpu_config c = fixture();
   c.port = ctx.config.port;
   c.poll_limit = TPU_DRAIN_READS - 1u;
@@ -641,15 +645,17 @@ static void check_drain(void) {
   c.drain_limit = 0;
   CHECK(tpu_init(&ctx, &c) == TPU_OK);
 
-  /* No port, or one without its register hooks: not drained. */
+  /* No port, missing register hooks, or limit below TPU_DRAIN_READS: not
+   * drained and D_CTRL untouched. */
   CHECK(tpu_drain(NULL, 100, NULL) == 0);
   tpu_platform bare = {0};
   CHECK(tpu_drain(&bare, 100, NULL) == 0);
+  const size_t writes_before = m.nwrites;
+  CHECK(tpu_drain(&ctx.config.port, TPU_DRAIN_READS - 1u, NULL) == 0);
+  CHECK(m.nwrites == writes_before);
 }
 
-/* A group limit of one: three groups, one engine each; local data lives
- * on between them, IDs restart and the bases are written once. */
-/* The hook is optional. */
+/* Verify arm callback is optional. */
 static void check_without_arm(void) {
   model m = fresh_model();
   static tpu_context ctx;
@@ -662,6 +668,8 @@ static void check_without_arm(void) {
   CHECK(m.nwrites == sizeof(mixed) / sizeof(mixed[0]));
 }
 
+/* Group limit of 1: three single-engine groups preserving local SRAM,
+ * resetting IDs per group, and writing array bases once per job. */
 static void check_groups(void) {
   model m = fresh_model();
   static tpu_context ctx;
@@ -686,15 +694,28 @@ static void check_groups(void) {
   CHECK(tpu_poll(&ctx) == TPU_OK);
   CHECK(ctx.state == TPU_IDLE && ctx.diag.group == 2);
   CHECK(m.nwrites == 49 && m.released == 1 && m.reclaimed == 1);
-  /* Once per group, each after its own acknowledgement (arm checks that). */
-  CHECK(m.arms == 3 && m.arm_writes[0] == 17);
-  CHECK(m.arm_writes[0] < m.arm_writes[1] && m.arm_writes[1] < m.arm_writes[2]);
+  /* Armed only on groups with TDMA commands (groups 0 and 2, not group 1). */
+  CHECK(m.arms == 2 && m.arm_writes[0] == 17);
+  CHECK(m.arm_writes[0] < m.arm_writes[1]);
   unsigned id_resets = 0, bases = 0;
   for (size_t i = 0; i < m.nwrites; ++i) {
     id_resets += m.writes[i].address == DMA && m.writes[i].value == 4u;
     bases += m.writes[i].address == DMA + 0x70;
   }
   CHECK(id_resets == 3 && bases == 1);
+
+  /* Shared deadline expires between groups: group 1 is not launched. */
+  m = fresh_model();
+  setup(&ctx, &m, config, true);
+  build_copy(&ctx);
+  m.completed_id = 1;
+  m.fast = true;
+  CHECK(tpu_submit(&ctx, 5) == TPU_OK);
+  m.ticks += 100;
+  CHECK(tpu_poll(&ctx) == TPU_ETIMEOUT);
+  CHECK(ctx.running == 0 && !m.tiu_started);
+  m.skip_event = true;
+  check_quarantine(&ctx, &m, 0);
 
   /* A fault in a later group names it. */
   m = fresh_model();
@@ -710,7 +731,7 @@ static void check_groups(void) {
   check_quarantine(&ctx, &m, 0);
 }
 
-/* Inline copies: sixteen words to the inline slots, no list, ID zero. */
+/* Inline (PIO) copies: 16 words written to D_INLINE, no list, ID 0. */
 static void check_inline(void) {
   model m = fresh_model();
   static tpu_context ctx;
@@ -764,8 +785,8 @@ static void check_inline(void) {
   CHECK(tpu_pio_copy(&ctx, 0x1000, 0, 64, 20) == TPU_ESTATE);
 }
 
-/* An arming read that holds only the ignored shape bit is recorded and
- * read again; any effective cause refuses the start. */
+/* An arming read with only the ignored shape bit set is logged and re-read;
+ * any effective pending cause fails launch. */
 static void check_arming(void) {
   model m = fresh_model();
   static tpu_context ctx;

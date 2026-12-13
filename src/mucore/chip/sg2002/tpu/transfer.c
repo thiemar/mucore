@@ -1,7 +1,7 @@
-/* SG2002 TDMA commands: DDR copies, tensor and matrix loads and stores, fills
- * and the transpose.  The scheduler (batch.c) owns IDs, waits, valid,
- * barrier and end-of-group flags.  Base selector 0 holds zero, so global
- * addresses are bus addresses. */
+/* SG2002 TDMA command encoding: DDR copies, tensor and matrix loads/stores,
+ * fills, and N/C transpose. batch.c manages IDs, waits, valid, barrier, and
+ * end-of-group flags. Base selector 0 is zero so global addresses are direct
+ * bus addresses. */
 #include "tpu_internal.h"
 
 enum {
@@ -9,8 +9,8 @@ enum {
   DMA_BF16 = TDMA_DST_FMT(TDMA_FMT_BF16) | TDMA_SRC_FMT(TDMA_FMT_BF16)
 };
 
-/* Unused shape and stride fields keep a nonzero default, including on the
- * source of a fill and in general byte mode. */
+/* Unused shape and stride fields take non-zero defaults (including fill
+ * sources and general byte mode). */
 static tpui_endpoint unit(uint64_t addr) {
   const tpui_endpoint e = {addr, 1, 1, 1, 1, 1, 1, 1};
   return e;
@@ -46,8 +46,8 @@ static int transfer(tpu_context *ctx, uint32_t control, uint32_t format,
   return tpui_emit_dma(ctx, words, local, writes_local);
 }
 
-/* The final row ends after its payload.  Padding between rows belongs to
- * the enclosing span for bounds and overlap checks. */
+/* Final row ends after its payload; inter-row padding is included in the
+ * enclosing span for bounds and overlap checks. */
 static uint64_t rectangle_bytes(const tpui_endpoint *side) {
   return (uint64_t)(side->h - 1u) * side->hs + side->w;
 }
@@ -83,8 +83,8 @@ int tpu_memcpy_2d(tpu_context *ctx, size_t dst, uint32_t dst_pitch, size_t src,
     return TPU_EINVAL;
   if (rows > UINT16_MAX || src_pitch > UINT16_MAX || dst_pitch > UINT16_MAX)
     return TPU_ERANGE;
-  /* Each pitch bounds width.  Both pitches and rows fit in 16 bits, so
-   * their products fit a 32-bit batch stride. */
+  /* Pitch bounds width; pitches and rows fit in 16 bits, so rows * pitch fits
+   * in a 32-bit batch stride. */
   const tpui_endpoint in = {0, 1,        1, rows, width, rows * src_pitch,
                             1, src_pitch};
   const tpui_endpoint out = {0, 1,        1, rows, width, rows * dst_pitch,
@@ -98,8 +98,8 @@ static uint32_t formats(tpu_dtype type) {
   return DMA_BYTE | (sign ? TDMA_INT8_SIGN : 0u);
 }
 
-/* A global tensor, packed or with the caller's strides; shape.n counts every
- * plane.  A store must not write any byte twice. */
+/* Validate a packed or strided global tensor; shape.n counts all byte planes.
+ * Stores reject overlapping strides that would write any byte twice. */
 static int global_tensor(tpu_context *ctx, tpui_endpoint *out, size_t offset,
                          tpu_shape shape, tpu_dtype type,
                          const tpu_strides *strides, bool write,
@@ -145,16 +145,17 @@ static tpui_endpoint local_tensor(const tpu_view *view) {
   return e;
 }
 
-/* Matrix mode: global C and W are rows and columns with the C stride the row
- * pitch, local C and W the column tiles, source N the row count.  A U16 or
- * I16 matrix moves as twice the rows: low bytes, then high. */
+/* Matrix mode: global C and W encode rows and columns with C stride as row
+ * pitch, local C and W encode column tiles, and source N is row count.
+ * Multi-plane matrices (U16, I16, I32) transfer successive byte planes as
+ * consecutive row blocks. */
 static int matrix_copy(tpu_context *ctx, tpu_view *view, size_t offset,
                        uint32_t pitch, bool store) {
   const uint32_t eb = tpui_element_bytes(view->dtype);
   const uint32_t rows = view->shape.n * tpui_planes(view->dtype);
   const uint64_t row = (uint64_t)view->cols * eb;
   if (pitch < row) return TPU_EINVAL;
-  if (rows > UINT16_MAX || row > UINT16_MAX ||
+  if ((pitch & (eb - 1u)) != 0u || rows > UINT16_MAX || row > UINT16_MAX ||
       (uint64_t)rows * pitch > UINT32_MAX)
     return TPU_ERANGE;
   const uint64_t span = (uint64_t)(rows - 1u) * pitch + row;
@@ -171,7 +172,7 @@ static int matrix_copy(tpu_context *ctx, tpu_view *view, size_t offset,
     rc = transfer(ctx, TDMA_DIR_LOAD, fmt, &l, &g, 0, view, true);
   if (rc != TPU_OK) return rc;
   tpui_record(ctx, g.addr, span, store);
-  if (!store) tpui_root(ctx, view)->ready = true;
+  if (!store) tpui_root(ctx, view)->ready = tpui_plane_mask(view->dtype);
   return TPU_OK;
 }
 
@@ -192,13 +193,13 @@ static int tensor_copy(tpu_context *ctx, tpu_tensor local, size_t offset,
   const uint32_t planes = tpui_planes(view->dtype);
   if (transpose && view->packed) return TPU_EINVAL;
   if (transpose) {
-    /* The implicit destination N is source C.  A second plane cannot be
+    /* Implicit destination N equals source C, so extra byte planes cannot be
      * folded into the transposed N dimension. */
     if (planes > 1u) return TPU_ENOTSUP;
     shape.n = l.c;
     shape.c = l.n;
   } else if (planes > 1u) {
-    /* Both sides hold the planes in turn, each N batch strides on. */
+    /* Both sides lay out successive byte planes N batch strides apart. */
     if (shape.n > UINT16_MAX / planes) return TPU_ERANGE;
     shape.n *= planes;
     l.n = shape.n;
@@ -218,7 +219,7 @@ static int tensor_copy(tpu_context *ctx, tpu_tensor local, size_t offset,
                   &g, 0, view, true);
   if (rc != TPU_OK) return rc;
   tpui_record(ctx, g.addr, span, store);
-  if (!store) tpui_root(ctx, view)->ready = true;
+  if (!store) tpui_root(ctx, view)->ready = tpui_plane_mask(view->dtype);
   return TPU_OK;
 }
 
@@ -275,7 +276,7 @@ static int check_fill(tpu_dtype type, uint32_t bits) {
 static int fill(tpu_context *ctx, uint32_t direction, const tpui_endpoint *dst,
                 tpu_dtype type, uint32_t bits, tpu_view *local) {
   tpui_endpoint src = unit(0);
-  src.n = dst->n; /* The wire format has no separate destination N. */
+  src.n = dst->n; /* wire format uses source N for both endpoints */
   return transfer(ctx, direction, formats(type) | TDMA_SPEC_FILL, dst, &src,
                   (uint16_t)bits, local, true);
 }
@@ -289,7 +290,7 @@ int tpu_fill(tpu_context *ctx, tpu_tensor dst, uint32_t bits) {
   if (rc != TPU_OK) return rc;
   const tpui_endpoint l = local_tensor(view);
   rc = fill(ctx, TDMA_DIR_LOAD, &l, view->dtype, bits, view);
-  if (rc == TPU_OK) tpui_root(ctx, view)->ready = true;
+  if (rc == TPU_OK) tpui_root(ctx, view)->ready = tpui_plane_mask(view->dtype);
   return rc;
 }
 

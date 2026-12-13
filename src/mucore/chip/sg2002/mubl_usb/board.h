@@ -1,8 +1,7 @@
 /*
- * The board's µBL settings (mubl/board.h in the board directory) for µBL's USB
- * driver built into a µcore application (chip.cmake): the application presents
- * its own product string (MUCORE_USB_PRODUCT), so a host tells it from the
- * bootloader, and keeps a larger transmit ring.
+ * Board configuration shim for µBL's USB driver compiled into a µcore
+ * application (chip.cmake): overrides MUBL_USB_PRODUCT to distinguish the
+ * application from the bootloader and increases the transmit ring size.
  */
 #include "mubl/board.h"
 

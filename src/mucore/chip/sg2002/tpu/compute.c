@@ -1,5 +1,5 @@
-/* SG2002 TIU commands.  Indices are logical word positions.  The scheduler
- * (batch.c) owns enables, IDs, waits, block tags, reordering and group ends. */
+/* SG2002 TIU command encoding. Array indices are logical word positions;
+ * batch.c manages enables, IDs, waits, tags, reordering, and group ends. */
 #include "tpu_internal.h"
 
 enum tiu_class { CONVOLUTION = 0, WINDOW = 1, MATRIX = 2, ELEMENTWISE = 3 };
@@ -22,12 +22,11 @@ enum vector_op {
 
 enum window_op { W_MAX = 0, W_AVG = 1, W_DEPTHWISE = 2, W_MIN = 3 };
 
-/* Stride modes.  Vectors give every stride (3).  Convolution-like commands
- * give the result's and let the TIU derive the input's (0), the weights'
- * (1) and the bias's (2).  Matrix multiply derives all of them (0).  On
- * SG2002 silicon mode 0 read aligned tensors, and modes 1 and 2 packed ones
- * (tpu_alloc_packed).  Mode 2 read a packed bias whatever words 25-27 held,
- * and neither mode 0 nor mode 3 read an aligned one. */
+/* Stride modes: vector commands supply explicit strides (mode 3); convolutions
+ * supply result strides (mode 3) and let hardware derive input (mode 0,
+ * aligned), weights (mode 1, packed), and bias (mode 2, packed); matrix
+ * multiply derives all operands (mode 0). Hardware mode 2 always reads a
+ * packed bias regardless of words 25-27. */
 #define EXPLICIT_STRIDES TIU_STRIDES(3u, 3u, 3u, 3u)
 #define CONV_STRIDES TIU_STRIDES(3u, 0u, 1u, 2u)
 
@@ -59,7 +58,7 @@ static tpu_shape shape_of(uint32_t n, uint32_t c, uint32_t h, uint32_t w) {
   return s;
 }
 
-/* Local allocation checks storage.  Apply the TIU's narrower limits here. */
+/* Enforce narrower TIU dimension and stride limits beyond local allocation. */
 static int operand(tpu_context *ctx, tpu_tensor handle, bool read,
                    tpu_view **v) {
   int rc = tpui_resolve(ctx, handle, read, v);
@@ -75,8 +74,7 @@ static int operand(tpu_context *ctx, tpu_tensor handle, bool read,
   return TPU_OK;
 }
 
-/* Operand b may be packed only where `weights` says it is a convolution's
- * weights. */
+/* Operand b may be packed only when `weights` is true (convolution weights). */
 static int resolve(tpu_context *ctx, operands *op, bool accumulate,
                    tpu_tensor dst, tpu_tensor a, const tpu_tensor *b,
                    bool weights) {
@@ -89,18 +87,18 @@ static int resolve(tpu_context *ctx, operands *op, bool accumulate,
     rc = operand(ctx, *b, true, &op->b);
     if (rc != TPU_OK) return rc;
   }
-  /* A packed tensor is only ever a convolution's weights or bias. */
+  /* Packed tensors are valid only as convolution weights or bias. */
   if (op->dst->packed || op->a->packed || (op->b && op->b->packed && !weights))
     return TPU_EINVAL;
-  /* No command writes storage it reads as an operand. */
+  /* Output storage must not alias any input operand. */
   const tpu_view *d = tpui_root(ctx, op->dst);
   if (d == tpui_root(ctx, op->a) || (op->b && d == tpui_root(ctx, op->b)))
     return TPU_EINVAL;
   return TPU_OK;
 }
 
-/* Keep the field table's unused stride, shift and sign defaults.  Every
- * address and shape field is replaced below. */
+/* Initialize TIU descriptor with hardware defaults for unused stride, shift,
+ * and sign fields. Address and shape fields are populated below. */
 static void begin_command(uint32_t w[28], const operands *op, uint32_t kind,
                           uint32_t unit, bool immediate) {
   const tpu_dtype out = op->dst->dtype;
@@ -136,7 +134,7 @@ static void begin_command(uint32_t w[28], const operands *op, uint32_t kind,
 
 static void shapes(uint32_t w[28], tpu_shape out, tpu_shape a, tpu_shape b,
                    tpu_shape bias) {
-  /* out.h, b.n and b.w each span two words.  Keep the window steps. */
+  /* out.h, b.n, and b.w span two words; preserve step fields in w[7]. */
   w[6] = out.n | (out.c << 12) | ((out.h & 255u) << 24);
   w[7] |= (out.h >> 8) | (out.w << 4);
   w[11] = a.n | (a.c << 12);
@@ -153,8 +151,7 @@ static void addresses(uint32_t w[28], uint32_t modes, uint32_t out, uint32_t a,
   w[10] = bias | modes;
 }
 
-/* The B stride is only used for a second byte plane, or for the four planes
- * of a 32-bit partial sum. */
+/* B-stride is used for multi-plane dtypes (U16/I16/I32 partial sums). */
 static uint32_t plane_step(const tpu_view *v) {
   return paired(v->dtype) ? v->plane_stride : 16u;
 }
@@ -193,24 +190,26 @@ static bool accumulates(const tpu_output *o) {
   return o && (o->ps32 == TPU_PS32_MIDDLE || o->ps32 == TPU_PS32_FINISH);
 }
 
-/* The destination type: `type` unsplit, I32 while a partial sum builds, and
- * at the finish a `type` alias of the I32 sum. */
+/* Validate destination dtype: `type` unsplit, I32 during partial-sum
+ * accumulation, and a `type` alias of an I32 root at TPU_PS32_FINISH. */
 static int result_type(tpu_context *ctx, const tpu_view *dst, tpu_dtype type,
                        const tpu_output *o) {
   const tpu_ps32 ps = o ? o->ps32 : TPU_PS32_OFF;
   if (ps == TPU_PS32_OFF) return dst->dtype == type ? TPU_OK : TPU_EINVAL;
   if (type == TPU_BF16 || tpui_planes(type) > 1u) return TPU_EINVAL;
-  if (ps == TPU_PS32_FINISH)
-    return dst->dtype == type && tpui_root(ctx, dst)->dtype == TPU_I32
-               ? TPU_OK
-               : TPU_EINVAL;
+  if (ps == TPU_PS32_FINISH) {
+    const tpu_view *root = tpui_root(ctx, dst);
+    if (dst->dtype != type || root->dtype != TPU_I32) return TPU_EINVAL;
+    if ((root->ready & tpui_plane_mask(TPU_I32)) != tpui_plane_mask(TPU_I32))
+      return TPU_ESTATE;
+    return TPU_OK;
+  }
   return dst->dtype == TPU_I32 ? TPU_OK : TPU_EINVAL;
 }
 
-/* Apply the result options a command class allows.  The bias is operand
- * 2: I16 (a low byte plane, then a high one), or in channel mode I32 (four
- * planes).  On SG2002 silicon channel mode added an I32 bias to the sum
- * before the multiplier and read an I16 one as garbage (runs 24 and 25). */
+/* Apply allowed output options. Operand 2 (bias) is I16 in standard mode or
+ * I32 in per-channel mode (hardware expects 4 byte planes in per-channel mode
+ * and misreads I16 biases). */
 static int output(tpu_context *ctx, uint32_t w[28], const tpu_output *o,
                   unsigned allowed, tpu_dtype input, const tpu_view *dst,
                   tpu_view **bias) {
@@ -219,14 +218,13 @@ static int output(tpu_context *ctx, uint32_t w[28], const tpu_output *o,
   if (!used) return TPU_OK;
   if (used & ~allowed) return TPU_EINVAL;
   if (o->shift > 31u || (unsigned)o->ps32 > 3u) return TPU_ERANGE;
-  /* On SG2002 silicon a multiplier without opt_chl_quan left a matrix
-   * product unscaled: refuse it rather than ignore it. */
+  /* Hardware ignores quan_m when opt_chl_quan is clear; reject non-zero
+   * multipliers without per_channel rather than silently ignoring them. */
   if (o->multiplier && !o->per_channel) return TPU_EINVAL;
-  /* BF16 results take ReLU only: the shift, bias and channel mode's Q31
-   * multiplier are integer steps. */
+  /* BF16 supports ReLU only; shift, bias, and Q31 scaling are integer-only. */
   if (input == TPU_BF16 && (o->shift || o->has_bias || o->per_channel))
     return TPU_EINVAL;
-  /* While a partial sum builds: no bias, ReLU, shift or channel mode. */
+  /* Intermediate partial-sum stages disallow bias, ReLU, shift, and quant. */
   if ((o->ps32 == TPU_PS32_START || o->ps32 == TPU_PS32_MIDDLE) &&
       (o->shift || o->relu || o->has_bias || o->per_channel))
     return TPU_EINVAL;
@@ -238,8 +236,7 @@ static int output(tpu_context *ctx, uint32_t w[28], const tpu_output *o,
         tpui_root(ctx, b) == tpui_root(ctx, dst))
       return TPU_EINVAL;
     w[0] = (w[0] & ~TIU_OPERANDS(3u)) | TIU_OPERANDS(3u);
-    /* The bias's strides.  Convolutions (mode 2) and matrix multiply
-     * (mode 0) derive them, so these only restate them. */
+    /* Populate bias strides (convolutions use mode 2, matmul uses mode 0). */
     w[25] = b->n_stride | (b->c_stride << 16);
     w[26] = b->h_stride | (b->w_stride << 16);
     w[27] = b->plane_stride;
@@ -247,20 +244,20 @@ static int output(tpu_context *ctx, uint32_t w[28], const tpu_output *o,
   w[0] = (w[0] & ~TIU_RES_SHIFT(63u)) | TIU_RES_SHIFT(o->shift);
   if (o->relu) w[3] |= TIU_RELU;
   w[3] |= TIU_PS32(o->ps32);
-  if (o->ps32 != TPU_PS32_OFF) /* the sum's planes are its root's */
+  if (o->ps32 != TPU_PS32_OFF) /* partial-sum plane stride from I32 root */
     w[18] = (w[18] & 0xffffu) | (tpui_root(ctx, dst)->plane_stride << 16);
   w[2] = o->multiplier;
   if (o->per_channel) w[0] |= TIU_CHL_QUAN;
   return TPU_OK;
 }
 
-/* A command that writes dst waits for every engine access to it, so dst
- * never needs listing as a read (MAC, partial sums). */
+/* Writing dst synchronizes against all prior engine accesses to dst, so dst
+ * does not need to be listed in reads (for MAC or partial sums). */
 static int finish(tpu_context *ctx, const uint32_t w[28], tpu_view *r0,
                   tpu_view *r1, tpu_view *r2, tpu_view *dst) {
   tpu_view *const reads[3] = {r0, r1, r2};
   int rc = tpui_emit_tiu(ctx, w, reads, dst);
-  if (rc == TPU_OK) tpui_root(ctx, dst)->ready = true;
+  if (rc == TPU_OK) tpui_root(ctx, dst)->ready = tpui_plane_mask(dst->dtype);
   return rc;
 }
 
@@ -273,9 +270,8 @@ static bool vector_formats(enum vector_op unit, const operands *op) {
   const tpu_dtype a = op->a->dtype;
   const tpu_dtype out = op->dst->dtype;
   if (a == TPU_I32 || out == TPU_I32) return false;
-  /* On SG2002 silicon I16 data shifted (positive counts left, negative
-   * right) and I8 data stalled the TIU until reset.  U16 is untried.
-   * Only I16 data is accepted. */
+  /* Hardware stalls the TIU on I8 vector shift; U16 is untested. Accept only
+   * I16 data with I8 shift counts (positive left, negative right). */
   if (unit == V_SHIFT)
     return a == TPU_I16 && out == a && op->b->dtype == TPU_I8;
   if (op->b && op->b->dtype != a) return false;
@@ -330,11 +326,9 @@ static int vector(tpu_context *ctx, enum vector_op unit, tpu_tensor dst,
   addresses(w, EXPLICIT_STRIDES | (immediate ? TIU_OPD1_CONST : 0u),
             op.dst->offset, op.a->offset, op.b ? op.b->offset : bits, 0);
   vector_strides(w, &op);
-  /* On SG2002 silicon a product written to 16 bits came out raw: the
-   * right shift and ReLU were ignored whatever the left shift, shift type,
-   * result addition or segmentation fields held, while MAC applied both.
-   * Refuse them rather than ignore them; MAC into a zeroed accumulator
-   * (a product by 0 zeroes one) gives that result. */
+  /* Widened 16-bit vector multiply ignores right shift and ReLU on hardware,
+   * whereas V_MAC applies both. Reject shift/ReLU on widened multiply; callers
+   * can use tpu_vector_mac_ex into a zeroed accumulator instead. */
   const bool raw = unit == V_MUL && paired(op.dst->dtype);
   tpu_view *bias;
   rc = output(
@@ -342,7 +336,6 @@ static int vector(tpu_context *ctx, enum vector_op unit, tpu_tensor dst,
       unit == V_MAC || (unit == V_MUL && !raw) ? OUT_SHIFT | OUT_RELU : 0u,
       type, op.dst, &bias);
   if (rc != TPU_OK) return rc;
-  /* Silicon has run every format and option accepted here (README.md). */
   return finish(ctx, w, op.a, op.b, NULL, op.dst);
 }
 
@@ -430,15 +423,15 @@ int tpu_vector_ge(tpu_context *ctx, tpu_tensor dst, tpu_tensor a,
   return vector(ctx, V_GE, dst, a, &b, 0, NULL);
 }
 
-/* A matrix's columns: tiled storage from tpu_alloc_matrix or tpu_matrix_at,
- * or a (rows, 1, 1, cols) tensor, one tile per row. */
+/* Return matrix column count for tiled matrices or single-tile (rows,1,1,cols)
+ * tensors. */
 static uint32_t columns(const tpu_view *v) {
   if (v->cols) return v->cols;
   return v->shape.c == 1u && v->shape.h == 1u ? v->shape.w : 0u;
 }
 
-/* Matrices are tiled: one row per batch, column tiles on consecutive
- * channels.  Operand 1's width is the used width of the last left tile. */
+/* Tiled matrix multiply: one row per batch, column tiles across channels.
+ * Operand 1 width encodes the active columns in the final left-matrix tile. */
 static int matmul(tpu_context *ctx, tpu_tensor dst, tpu_tensor a, tpu_tensor b,
                   const tpu_dtype *want, const tpu_output *o) {
   operands op;
@@ -449,20 +442,20 @@ static int matmul(tpu_context *ctx, tpu_tensor dst, tpu_tensor a, tpu_tensor b,
   const tpu_view *d = op.dst;
   const tpu_dtype type = l->dtype;
   if ((want && type != *want) || (type != TPU_I8 && type != TPU_BF16) ||
-      r->dtype != type || result_type(ctx, d, type, o) != TPU_OK)
+      r->dtype != type)
     return TPU_EINVAL;
-  /* The result's columns are the right matrix's, tile for tile.  The left
-   * matrix's tiles run along K and may be another width. */
+  rc = result_type(ctx, d, type, o);
+  if (rc != TPU_OK) return rc;
+  /* Output uses the right matrix's tile width; left tiles span K and may use
+   * a different tile width. */
   const uint32_t tile = r->shape.w;
   const uint32_t k = columns(l);
   if (!k || !columns(r) || columns(d) != columns(r) || d->shape.w != tile ||
       l->shape.n != d->shape.n || k != r->shape.n)
     return TPU_EINVAL;
-  /* A left matrix of one tile must fill it.  On SG2002 silicon spare
-   * columns in a single left tile left every row after the first wrong, and
-   * in channel mode every row zero or the TPU wedged (K of 1 and 2), while
-   * full single tiles and every layout of several tiles ran (runs 22 to 28).
-   * tpu_matrix_at's default tile fits rows shorter than 16 bytes. */
+  /* Reject single-tile left matrices with unused trailing columns: hardware
+   * corrupts rows > 0, zeroes outputs in per-channel mode, and stalls for
+   * K = 1 or 2. tpu_matrix_at() defaults tile width to min(cols, 16/eb). */
   if (l->shape.c == 1u && k < l->shape.w) return TPU_EINVAL;
 
   uint32_t w[28];
@@ -501,16 +494,14 @@ int tpu_matmul_ex(tpu_context *ctx, tpu_tensor dst, tpu_tensor a, tpu_tensor b,
 
 enum conv_kind { ONE_D, TWO_D, DEPTHWISE };
 
-/* The layout stride modes 1 and 2 derive: each channel's elements straight
- * after the last on its lane. */
+/* Check packed channel layout expected by TIU implicit stride modes 1 and 2. */
 static bool unrounded(const tpu_view *v) {
   return v->c_stride == v->shape.h * v->h_stride;
 }
 
 static bool window_fits(uint32_t input, uint32_t output, uint32_t kernel,
                         uint32_t step, uint32_t dilation, uint32_t padding) {
-  /* Shapes and parameters are already bounded.  The largest span is
-   * (4095 - 1) * 16 + 1.  Check the subtraction before dividing. */
+  /* Shapes and parameters are bounded; max span is (4063 - 1) * 16 + 1. */
   const uint32_t span = (kernel - 1u) * dilation + 1u;
   return input + padding >= span &&
          (input + padding - span) / step + 1u == output;
@@ -533,10 +524,11 @@ static int conv(tpu_context *ctx, tpu_tensor dst, tpu_tensor input,
   const tpu_shape x = op.a->shape;
   const tpu_dtype type = op.a->dtype;
   const bool depth = kind == DEPTHWISE;
-  if (paired(type) || type == TPU_I32 || op.b->dtype != type ||
-      result_type(ctx, op.dst, type, o) != TPU_OK || d.n != x.n ||
+  if (paired(type) || type == TPU_I32 || op.b->dtype != type || d.n != x.n ||
       (depth && d.c != x.c))
     return TPU_EINVAL;
+  rc = result_type(ctx, op.dst, type, o);
+  if (rc != TPU_OK) return rc;
   if (kind == ONE_D && (x.h != 1u || p->kh != 1u || p->step_y != 1u ||
                         p->dilation_y != 1u || p->top || p->bottom))
     return TPU_EINVAL;
@@ -546,15 +538,14 @@ static int conv(tpu_context *ctx, tpu_tensor dst, tpu_tensor input,
                    p->top + p->bottom))
     return TPU_EINVAL;
 
-  /* Ordinary convolution describes packed (1,OC,KH*KW,IC) storage as
-   * (IC,OC,KH,KW).  Depthwise uses one filter per channel. */
+  /* Standard convolution maps packed (1, OC, KH*KW, IC) weights to hardware
+   * kernel shape (IC, OC, KH, KW); depthwise uses one filter per channel. */
   const tpu_shape kernel = shape_of(depth ? 1u : x.c, d.c, p->kh, p->kw);
   const tpu_shape storage =
       depth ? kernel : shape_of(1, d.c, p->kh * p->kw, x.c);
   if (!same_shape(op.b->shape, storage)) return TPU_EINVAL;
-  /* Stride mode 1 reads the weights packed.  Aligned weights read the same
-   * where each lane holds one channel or the channels fill whole 16-byte
-   * blocks. */
+  /* Stride mode 1 expects packed weights; aligned weights are identical only
+   * when OC <= 8 or each channel is a multiple of 16 bytes. */
   if (op.b->shape.c > TPU_LANES && !unrounded(op.b)) return TPU_EINVAL;
 
   uint32_t w[28];
@@ -565,32 +556,34 @@ static int conv(tpu_context *ctx, tpu_tensor dst, tpu_tensor input,
       (p->top << 16) | (p->bottom << 20) | (p->left << 24) | (p->right << 28);
   w[7] = (p->step_x << 16) | (p->step_y << 21);
   result_strides(w, op.dst);
-  /* On SG2002 silicon a convolution in channel mode left quan_m unused and
-   * read per-channel values from elsewhere, in a layout no probe has pinned
-   * down (runs 24 and 25), and every depthwise partial sum's finish stalled
-   * the TIU, whatever its options (runs 23 to 25): both are refused. */
+  /* Reject per-channel quantization on convolutions (hardware ignores quan_m)
+   * and partial sums on depthwise convolutions (TPU_PS32_FINISH stalls TIU). */
   tpu_view *bias;
   rc = output(
       ctx, w, o,
       OUT_SHIFT | OUT_RELU | OUT_BIAS | (depth ? 0u : (unsigned)OUT_PS32), type,
       op.dst, &bias);
   if (rc != TPU_OK) return rc;
-  /* Stride mode 2 reads the bias packed: its high plane follows its low by
-   * a lane's channels, however few. */
+  /* Stride mode 2 requires packed bias (high byte plane immediately follows
+   * low byte plane per lane). */
   if (bias &&
       (!unrounded(bias) || !same_shape(bias->shape, shape_of(1, d.c, 1, 1))))
     return TPU_EINVAL;
   shapes(w, d, x, kernel, bias ? bias->shape : shape_of(1, 1, 1, 16));
   addresses(w, CONV_STRIDES, op.dst->offset, op.a->offset, op.b->offset,
             bias ? bias->offset : 0u);
-  /* Silicon has run I8, U8 and BF16 with every option accepted here
-   * (README.md). */
   return finish(ctx, w, op.a, op.b, bias, op.dst);
 }
 
 int tpu_conv1d(tpu_context *ctx, tpu_tensor dst, tpu_tensor input,
                tpu_tensor weights, const tpu_conv_params *params) {
   return conv(ctx, dst, input, weights, params, ONE_D, NULL);
+}
+
+int tpu_conv1d_ex(tpu_context *ctx, tpu_tensor dst, tpu_tensor input,
+                  tpu_tensor weights, const tpu_conv_params *params,
+                  const tpu_output *output) {
+  return conv(ctx, dst, input, weights, params, ONE_D, output);
 }
 
 int tpu_conv2d(tpu_context *ctx, tpu_tensor dst, tpu_tensor input,
@@ -615,11 +608,10 @@ int tpu_depthwise_conv_ex(tpu_context *ctx, tpu_tensor dst, tpu_tensor input,
   return conv(ctx, dst, input, weights, params, DEPTHWISE, output);
 }
 
-/* Padding for a window: the type's least value for maximum pooling, its
- * greatest for minimum pooling, zero for the average.  On SG2002 silicon a
- * BF16 window that reached an infinite pad value gave 0x7f7f whatever its
- * inputs, and finite pad values took part as values: BF16 pads with the
- * largest finite magnitudes. */
+/* Window pad values: type minimum for max pooling, maximum for min pooling,
+ * and zero for average pooling. BF16 uses largest finite magnitudes because
+ * infinite pad values cause SG2002 hardware to return 0x7f7f for affected
+ * windows. */
 static uint32_t pad_value(tpu_dtype type, enum window_op unit) {
   if (unit == W_MAX)
     return type == TPU_U8 ? 0u : (type == TPU_I8 ? 0xff80u : 0xff7fu);
@@ -628,8 +620,8 @@ static uint32_t pad_value(tpu_dtype type, enum window_op unit) {
   return 0;
 }
 
-/* Pooling: one operand (two for the average, whose multiplier is an
- * immediate operand 1).  The window's height and width are operand 1's. */
+/* Pooling: 1 operand for max/min; 2 operands for average (multiplier encoded
+ * as immediate operand 1). Window dimensions are encoded in operand 1 shape. */
 static int pool(tpu_context *ctx, tpu_tensor dst, tpu_tensor src,
                 const tpu_pool_params *p, enum window_op unit,
                 uint32_t multiplier, const tpu_output *o) {
@@ -669,7 +661,6 @@ static int pool(tpu_context *ctx, tpu_tensor dst, tpu_tensor src,
   tpu_view *bias;
   rc = output(ctx, w, o, avg ? OUT_SHIFT | OUT_RELU : 0u, type, op.dst, &bias);
   if (rc != TPU_OK) return rc;
-  /* Silicon has run every type and option accepted here (README.md). */
   return finish(ctx, w, op.a, NULL, NULL, op.dst);
 }
 

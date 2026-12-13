@@ -1,5 +1,4 @@
-// C906 (RV64) fault capture: a record in .noinit RAM that survives the reset
-// after a fault.
+// C906 (RV64) synchronous fault capture stored in .noinit RAM across resets.
 #pragma once
 
 #include <cstdint>
@@ -22,9 +21,8 @@ void check_previous();
 const Record* last();
 
 extern "C" {
-// Optional application hook, called at the start of every synchronous fault
-// (interrupts off, a valid stack) before the fault is recorded and the core
-// resets.
+// Optional application hook invoked on synchronous faults (interrupts masked,
+// valid stack) before recording CSRs and resetting.
 void mucore_on_fault();
 
 void exception_entry();

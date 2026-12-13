@@ -1,10 +1,9 @@
-// The TPU driver on silicon (tpu_suite.hpp).
+// On-target SG2002 TPU hardware verification suite (see tpu_suite.hpp).
 //
-// Every check fills its DDR area with a guard byte, writes its inputs, runs
-// one job and compares the whole area with what it expects, guards included.
-// The driver accepts an encoding once a test of it has passed here
-// (README.md), and refuses what silicon got wrong.  Lines marked "probe"
-// report what the silicon did where nothing says, such as overflow.
+// Each check fills its DDR arena with a guard byte, writes inputs, executes a
+// single job, and compares the entire arena (including guards) against
+// expected bytes. Checks cover accepted encodings and rejected requests;
+// probes report hardware behavior for unspecified semantics (such as overflow).
 #include "tpu_suite.hpp"
 
 #include <algorithm>
@@ -14,6 +13,7 @@
 #include <cstring>
 
 #include "mucore/arch/irq.hpp"
+#include "mucore/arch/riscv64/cache.hpp"
 #include "mucore/chip/sg2002/tpu/tpu.h"
 #include "mucore/chip/sg2002/tpu_port.hpp"
 #include "mucore/hal/platform.hpp"
@@ -43,7 +43,7 @@ void flush() {
   g_io->kick();
 }
 
-// ---- Memory: µcore's .bss is in the DDR (uncached on the small core) --------
+// ---- Memory: µcore .bss resides in cached DDR on the small C906 -------------
 
 constexpr size_t kDataBytes = 1U << 20U;
 constexpr size_t kWantBytes = 512U << 10U;
@@ -53,8 +53,8 @@ alignas(64) uint8_t g_tdma[64U << 10U];
 alignas(256) uint8_t g_tiu[64U << 10U];
 tpu_context g_ctx;
 
-// The small checks' layout in config.data: inputs at kSrc and kAux, outputs
-// from kDst, guards everywhere else below kArea.
+// Small-check layout in config.data: inputs at kSrc/kAux, outputs at kDst,
+// guard bytes everywhere else below kArea.
 constexpr size_t kSrc = 0x1000;
 constexpr size_t kAux = 0x9000;
 constexpr size_t kDst = 0x11000;
@@ -74,8 +74,7 @@ constexpr uint32_t kShortTimeout = 1250000U;  // 50 ms
 unsigned g_pass = 0;
 unsigned g_fail = 0;
 unsigned g_probe = 0;
-// A recovery found the TDMA not draining: the engines are left alone and the
-// rest of the TPU's tests skipped.
+// Set if TDMA fails to drain during recovery; remaining tests are skipped.
 bool g_offline = false;
 
 const char* rc_name(int rc) {
@@ -122,15 +121,15 @@ bool init(uint32_t flags, uint32_t group_limit = 0U) {
   c.dram = port::dram();
   c.cache_line = port::cache_line;
   c.flags = flags;
-  c.poll_limit = 2000000U;  // idle() waits 1 us: 2 s at least
-  c.drain_limit = 250000U;  // about 1 s, well inside the watchdog's 5.4 s
+  c.poll_limit = 2000000U;  // idle() waits 1 us (>= 2 s total)
+  c.drain_limit = 250000U;  // ~1 s, within the 4 s watchdog timeout
   c.group_limit = group_limit;
   const int rc = tpu_init(&g_ctx, &c);
   if (rc != TPU_OK) out("tpu: init: %s\r\n", rc_name(rc));
   return rc == TPU_OK;
 }
 
-// The first failure of a sequence of driver calls.
+// Capture the first non-OK status in a sequence of builder calls.
 struct Build {
   int rc = TPU_OK;
   void operator()(int r) {
@@ -190,8 +189,8 @@ int32_t top_bit(uint32_t v) {
   return t;
 }
 
-// BF16 bits of m x 2^e, rounded to nearest even (as BF16 arithmetic did on
-// silicon): exact when m has at most eight significant bits.
+// BF16 encoding of m * 2^e with round-to-nearest-even (exact when m fits in
+// 8 significant bits).
 uint32_t bf16_of(int32_t m, int32_t e) {
   if (m == 0) return 0U;
   const bool negative = m < 0;
@@ -278,9 +277,8 @@ void verdict(const char* name, const char* what, uint32_t us,
   flush();
 }
 
-// Results at base + i, with a high byte `plane` bytes on if plane, that are
-// g_pre[i] shifted right, then ReLU if relu: how many miss under each
-// rounding.  Said when a test of shifted results fails.
+// Count mismatches under each rounding mode for shifted results stored at
+// base + i (with optional high byte plane `plane` bytes later).
 void rounding_misses(const char* name, size_t base, size_t plane, size_t n,
                      bool relu) {
   n = std::min(n, kPre);
@@ -362,11 +360,9 @@ bool run_batch(const char* name, int build, uint32_t* us = nullptr) {
   return finish(name, tpu_submit(&g_ctx, kTimeout), t0, us);
 }
 
-// A probe's job: true if it ran; the caller then reads the outputs, accepts
-// them as expected (accept) and reports (probe_done).  Probes ask what
-// silicon does where nothing says, and one stopped the CPU (no timeout; the
-// watchdog reset the chip), so each step is reported before it is taken: a
-// job still running after kProbeWatchUs is shown register by register.
+// Execute a characterization probe with per-step tracing and register dumps if
+// the job has not completed within kProbeWatchUs, so a hardware stall produces
+// diagnostics before the watchdog fires.
 constexpr uint32_t kProbeWatchUs = 100000U;
 
 void trace(const char* name, const char* step) {
@@ -450,9 +446,8 @@ void dump(const char* name, size_t at, size_t n) {
   flush();
 }
 
-// Results at base + i, with a high byte `plane` bytes on if plane, that are
-// g_pre[i].value in a type of 8 or 16 bits: how many beyond the type's range
-// saturated or wrapped, and whether those within it came out right.
+// Classify 8- or 16-bit probe outputs against g_pre[i].value (in-range
+// accuracy, saturation, or wraparound) and report the summary.
 void range_done(const char* name, size_t base, size_t plane, size_t n,
                 bool is_signed) {
   const int32_t bits = plane != 0U ? 16 : 8;
@@ -667,7 +662,7 @@ void specials() {
   b(tpu_store(&g_ctx, kDst, t));
   run_batch("transpose N and C", b.rc);
 
-  // I8 sets the TDMA's sign bit: fills of I8, and of BF16 in DDR.
+  // Signed I8 fills (TDMA_INT8_SIGN set) and global BF16 fill.
   guard();
   for (size_t i = 0; i < 64; ++i) want(kDst + i, 0xa7);
   for (size_t i = 0; i < 90; ++i) want(kDst + 0x100 + i, 0x81);
@@ -683,7 +678,7 @@ void specials() {
                     0xbf80));
   run_batch("fill I8 local and global, BF16 global", b.rc);
 
-  // The same transposition of I8, and of BF16.
+  // N/C transpose for I8 and BF16.
   guard();
   for (size_t c = 0; c < 3; ++c) {
     for (size_t n = 0; n < 2; ++n) {
@@ -835,8 +830,8 @@ void vectors() {
   for (size_t i = 0; i < 5; ++i) b(tpu_store(&g_ctx, kDst + 0x200U * i, o[i]));
   run_batch("max, min, and, or, xor", b.rc);
 
-  // Shift I16 by signed I8 counts: positive left, negative right.  Values
-  // are multiples of four within 12 bits, so every shift by -2..2 is exact.
+  // Shift I16 by signed I8 counts (positive left, negative right). Values are
+  // multiples of 4 within 12 bits so shifts in -2..2 are exact.
   guard();
   for (size_t i = 0; i < 128; ++i) {
     const int32_t v = 4 * (static_cast<int32_t>((i * 29U) % 401U) - 200);
@@ -1403,12 +1398,10 @@ void convolutions() {
   b(tpu_store(&g_ctx, kDst, y));
   run_batch("depthwise 8 channels, 3x3", b.rc);
 
-  // Kernels, steps, padding and dilation that differ by axis; then the
-  // result options; then lanes of two and three channels (inputs of 25
-  // bytes a channel, aligned to 32; packed weights of 108 and 9 bytes a
-  // channel; the bias's planes three bytes apart), two batches, and a wider
-  // input.  Parameters: kh, kw, steps y x, dilations y x, padding top,
-  // bottom, left, right.
+  // Asymmetric kernels, strides, padding, and dilation; output options;
+  // multi-channel lanes (12-20 channels with aligned inputs, packed weights,
+  // and packed biases); multi-batch and wider spatial shapes.
+  // Params: kh, kw, step_y/x, dilation_y/x, pad top/bottom/left/right.
   const tpu_conv_params k3{3, 3, 1, 1, 1, 1, 0, 0, 0, 0};
   const ConvCase cases[] = {
       {"conv2d 2x3, step y1 x2, pad 1 0 0 2", 2, 5, 7, 3,
@@ -1748,7 +1741,7 @@ void wider_shapes() {
   matmul_bf16_tiled();
 }
 
-// ---- Encodings opened after runs 21 and 22 ----------------------------------
+// ---- Extended vector, convolution, pooling, and matmul coverage -------------
 
 const tpu_shape kVec{1, 8, 1, 16};    // 128 elements, one channel a lane
 constexpr tpu_dtype kNone = TPU_I32;  // no second operand
@@ -1949,7 +1942,7 @@ void vector_sums() {
     return Element{as_int(i), as_int(i / 2U), as_int(i - i / 2U)};
   });
   check("sub U16 to U8", vector_job(TPU_U16, TPU_U16, TPU_U8, op_sub), 128);
-  // Below zero an unsigned difference is the type's maximum (run 22).
+  // Unsigned subtraction underflow saturates to the unsigned maximum on SG2002.
   elements(TPU_U16, TPU_U16, TPU_U16, [](size_t i) {
     const int32_t p = as_int((i * 3711U) % 65536U);
     const int32_t q = as_int((i * 4567U + 999U) % 65536U);
@@ -2014,8 +2007,8 @@ void vector_products() {
 
 // Right shifts (rounding half up, as elsewhere) and ReLU on products.
 void vector_options() {
-  // A product written to 16 bits came out raw, without the shift or ReLU:
-  // MAC into zeros applies them (refusals() has the requests refused).
+  // Widened 16-bit multiply ignores shift/ReLU on hardware; verify MAC into a
+  // zeroed accumulator instead (widened mul with shift/ReLU is in refusals()).
   tpu_output o{};
   o.shift = 3;
   elements(TPU_U8, TPU_U8, TPU_U16, [](size_t i) {
@@ -2597,10 +2590,10 @@ void lookups() {
   lookup_bf16();
 }
 
-// Encodings a gate held until runs 21 and 22 passed them.
+// Extended vector, lookup, convolution, pooling, and BF16 matmul tests.
 void widened() {
   if (!init(0)) return;
-  out("tpu: encodings opened after runs 21 and 22\r\n");
+  out("tpu: extended encodings\r\n");
   flush();
   vector_bytes();
   vector_sums();
@@ -2627,10 +2620,10 @@ void refused(const char* name, int rc) {
   }
 }
 
-// Requests refused whatever the flags.
+// Verify all driver-rejected encodings return TPU_EINVAL.
 void refusals() {
   if (!init(0)) return;
-  // A shift of I8 data stalled the TIU until reset.
+  // I8 vector shift stalls the TIU until reset.
   const tpu_shape s{1, 8, 1, 16};
   tpu_tensor d8{};
   tpu_tensor n8{};
@@ -2645,8 +2638,7 @@ void refusals() {
   int rc = b.rc == TPU_OK ? tpu_vector_shift(&g_ctx, r8, d8, n8) : b.rc;
   refused("shift of I8 data refused", rc);
 
-  // A multiplier without channel mode left a matrix product unscaled (sums
-  // -2, 1, 1, -2, 1 came out unchanged with 0x40000000).
+  // Non-zero multiplier without per_channel is ignored by hardware.
   tpu_output quant{};
   quant.multiplier = 0x40000000U;
   tpu_tensor a{};
@@ -2662,8 +2654,7 @@ void refusals() {
   rc = b.rc == TPU_OK ? tpu_matmul_ex(&g_ctx, d, a, m, &quant) : b.rc;
   refused("matmul multiplier alone refused", rc);
 
-  // A product written to 16 bits came out raw: no shift, no ReLU (MAC into
-  // zeros applies them).
+  // Widened 16-bit multiply ignores shift and ReLU (use MAC into zeros).
   tpu_output s3{};
   s3.shift = 3;
   refused("mul U8 to U16 >> 3 refused",
@@ -2686,8 +2677,8 @@ void refusals() {
                        return tpu_vector_mul_const_ex(&g_ctx, r, x, 0x7f, &s1);
                      }));
 
-  // Spare columns in a left matrix of one tile: every row after the first
-  // came out wrong, and in channel mode zero, or the TPU wedged.
+  // Single-tile left matrix with unused trailing columns corrupts rows > 0
+  // and stalls hardware for small K in per-channel mode.
   tpu_tensor spare{};
   tpu_tensor wide{};
   tpu_tensor product{};
@@ -2701,7 +2692,7 @@ void refusals() {
   rc = b.rc == TPU_OK ? tpu_matmul_i8(&g_ctx, product, spare, wide) : b.rc;
   refused("matmul 2x2 in a left tile of 16 refused", rc);
 
-  // Channel mode read an I16 bias as garbage; it takes an I32 one.
+  // Per-channel mode requires I32 bias (hardware misreads I16 bias).
   tpu_tensor bias16{};
   b = Build{};
   b(tpu_begin(&g_ctx));
@@ -2720,7 +2711,7 @@ void refusals() {
   rc = b.rc == TPU_OK ? tpu_matmul_ex(&g_ctx, d, a, m, &chl) : b.rc;
   refused("matmul channel mode, I16 bias refused", rc);
 
-  // A convolution in channel mode left the multiplier unused.
+  // Convolutions ignore quan_m in per-channel mode.
   const tpu_conv_params k3{3, 3, 1, 1, 1, 1, 0, 0, 0, 0};
   tpu_tensor x{};
   tpu_tensor w{};
@@ -2738,7 +2729,7 @@ void refusals() {
   rc = b.rc == TPU_OK ? tpu_conv2d_ex(&g_ctx, y, x, w, &k3, &conv_chl) : b.rc;
   refused("conv2d channel mode refused", rc);
 
-  // Every depthwise partial sum's finish stalled the TIU.
+  // Depthwise partial-sum finish stalls the TIU.
   tpu_tensor sum{};
   tpu_output start{};
   start.ps32 = TPU_PS32_START;
@@ -2817,8 +2808,7 @@ void overflow_probes() {
   }
 }
 
-// ---- Probes: what the reference leaves open
-// ----------------------------------
+// ---- Probes: unspecified hardware arithmetic semantics ----------------------
 
 // Beyond the range of the element-wise results the candidates use.
 void wide_overflow_probes() {
@@ -2906,10 +2896,7 @@ void wide_overflow_probes() {
     range_done("mac I8 to I16: overflow", kDst, 128, 128, true);
 }
 
-// ---- Wider results, short rows, kernel shapes, channel mode ----------------
-//
-// Runs 23 to 26 ran these one command a group, in case one stalled the TIU;
-// none did, and they run as any job does now.
+// ---- Multi-tile matmul, narrow kernels, per-channel mode, PS32 finish -------
 
 constexpr size_t kWideN = 40;      // result columns,
 constexpr uint32_t kWideTile = 8;  // in five tiles
@@ -2936,7 +2923,7 @@ int32_t tile_bias(size_t j) {
   return static_cast<int32_t>((j * 13U) % 61U) - 30;
 }
 
-// Products of five result tiles: every product before these fitted one.
+// Multi-tile matmul outputs (5 result tiles of width 8).
 void matmul_result_tiles() {
   int32_t sum[8 * kWideN];
   tpu_tensor a{};
@@ -3111,13 +3098,11 @@ void kernel_shapes() {
   }
 }
 
-// ---- Channel mode ----------------------------------------------------------
+// ---- Per-channel quantization mode (opt_chl_quan) ---------------------------
 //
-// A matrix product in channel mode (opt_chl_quan): with the sum S, the I32
-// bias B and the multiplier M, a signed Q31 value, the result is
-// ((S + B) x M) / 2^31 rounded half up, then shifted right rounding half
-// away from zero, saturated to I8, then ReLU.  Every element of run 28's
-// channel-mode checks followed it.
+// For accumulator sum S, I32 bias B, and signed Q31 multiplier M:
+// ((S + B) * M) / 2^31 rounded half toward +inf, right-shifted rounding half
+// away from zero, saturated to I8, then ReLU.
 
 int32_t sat8(int64_t v) {
   return v < -128 ? -128 : (v > 127 ? 127 : static_cast<int32_t>(v));
@@ -3134,9 +3119,8 @@ int32_t chl_value(int64_t s, uint32_t m, int32_t shift) {
   return sat8(rha64(rhu64(s * static_cast<int32_t>(m), 31), shift));
 }
 
-// 8 x 20 by 20 x 5 into one tile, as runs 21 to 25 ran it: only the first
-// two columns of A and rows of B are not zero, so S = (j - 2) + step x
-// (i - 4), from -22 to 17 for a step of 5 and beyond I8 for 40.
+// 8 x 20 by 20 x 5 matmul into one tile; only the first two K indices are
+// non-zero, producing S = (j - 2) + step * (i - 4).
 struct ChlRule {
   uint32_t m, shift;
   int32_t step;
@@ -3261,9 +3245,8 @@ int build_product(const Product& c, char* name, size_t name_n) {
   return b.rc;
 }
 
-// Rows shorter than a tile, plain: the default left tile is the row (runs
-// 25 and 26 found spare columns in one left tile wrong).  Then channel mode
-// over the tilings runs 24 and 26 ran, then its arithmetic.
+// Short-K matmul using default fitted left tiles, per-channel tilings, and
+// per-channel Q31 arithmetic rules.
 void channel_mode() {
   static const Product kProducts[] = {
       {2, 2, 16, 0, 16, false}, {8, 12, 16, 0, 16, false},
@@ -3291,9 +3274,9 @@ void channel_mode() {
   }
 }
 
-// K = 48 in three partial sums of 16 (2 x 5 results), the finish with an
-// I16 bias >> 2 and ReLU; then in channel mode (M = 0.5 >> 1), alone and
-// with an I32 bias and ReLU, as run 27 ran it alone in its group.
+// K = 48 in three 16-column partial sums (2 x 5 output): finish with I16 bias
+// + shift + ReLU, and per-channel finish (M = 0.5 >> 1) with and without I32
+// bias and ReLU.
 struct Finish {
   bool chl, bias, relu;
 };
@@ -3359,11 +3342,11 @@ void matmul_finish(const Finish& f) {
   if (!run_batch(name, b.rc) && b.rc == TPU_OK) dump(name, kDst, 10);
 }
 
-// Products of several result tiles, rows shorter than a tile, windows of
-// one row or column, channel mode, and partial sums' finishes with options.
+// Multi-tile matmul, short-K left tiles, narrow kernels, per-channel mode,
+// and partial-sum finish options.
 void opened() {
   if (!init(0)) return;
-  out("tpu: encodings opened after runs 23 to 27\r\n");
+  out("tpu: quantized and matrix encodings\r\n");
   flush();
   matmul_result_tiles();
   if (!g_offline) kernel_shapes();
@@ -3542,8 +3525,11 @@ void overlap() {
       b(tpu_alloc(&g_ctx, TPU_U8, s, &x[t]));
       b(tpu_alloc(&g_ctx, TPU_U8, s, &y[t]));
     }
+    b(tpu_load(&g_ctx, x[0], kBig));
     for (size_t t = 0; t < kTiles; ++t) {
-      b(tpu_load(&g_ctx, x[t], kBig + t * kTile));
+      if (t + 1U < kTiles) {
+        b(tpu_load(&g_ctx, x[t + 1U], kBig + (t + 1U) * kTile));
+      }
       b(tpu_vector_mul_const(&g_ctx, y[t], x[t], 2));
       b(tpu_store(&g_ctx, kBig + kBigOut + t * kTile, y[t]));
     }
@@ -3559,16 +3545,11 @@ void overlap() {
   }
 }
 
-// The TDMA's status word (D+0x0EC, named only in the reference) shows when
-// the TDMA has drained, and the driver's recovery and the port's stop rely on
-// it (tpu_drain): the TRM forbids resetting a block whose DMA is busy, and a
-// reset mid-transfer hung this board.  A 512 KiB copy, one descriptor, is
-// watched: the status must be loud (bits 5-6 set, or 1-4 not all set) while
-// data moves, with no quiet stretch near the drain's 64 reads, and quiet
-// once EOD is up.  Then the same copy is asked to stop a quarter of the way
-// through (ENABLE cleared, the reference's stop request), and whether it
-// stopped or ran to its end is reported.  Nothing here resets the engines
-// unless the copy has ended.
+// Verify TDMA_STATUS (D+0x0EC) drain behavior on a 512 KiB single-descriptor
+// copy: status must read active (bits 5-6 set or bits 4:1 incomplete) while
+// transferring, with no idle stretch approaching TPU_DRAIN_READS (64 reads),
+// and read idle once EOD asserts. Then verify clearing D_CTRL.ENABLE mid-copy
+// allows the active descriptor to complete before any reset.
 constexpr size_t kDrainSrc = 0;
 constexpr size_t kDrainDst = 0x80000;
 constexpr size_t kDrainBytes = 0x80000;
@@ -3583,11 +3564,11 @@ bool quiet(uint32_t status) { return (status & 0x7eU) == 0x1eU; }
 
 struct Watch {
   bool eod = false;
-  uint32_t eod_us = 0;      // the first sample with EOD up
-  uint32_t end_status = 0;  // the status after it
-  uint32_t loud[4] = {};    // distinct loud values before EOD
+  uint32_t eod_us = 0;      // first sample with EOD asserted
+  uint32_t end_status = 0;  // TDMA status after EOD
+  uint32_t loud[4] = {};    // distinct active status values seen before EOD
   size_t nloud = 0;
-  uint32_t quiet_us = 0;  // the longest quiet stretch before EOD
+  uint32_t quiet_us = 0;  // longest idle status stretch before EOD
 };
 
 // Samples D+0x008 and D+0x0EC from t0 until EOD has been up for 200 us or
@@ -3625,6 +3606,7 @@ Watch watch(uint64_t t0, uint32_t limit_us) {
 
 // The bytes copied in order from the start.
 size_t copied() {
+  mucore::cache::dcache_invalidate(g_data + kDrainDst, kDrainBytes);
   for (size_t i = 0; i < kDrainBytes; ++i) {
     if (g_data[kDrainDst + i] != g_data[kDrainSrc + i]) return i;
   }
@@ -3656,7 +3638,7 @@ void drain_probe() {
   const Watch w = rc == TPU_OK ? watch(t0, 50000U) : Watch{};
   if (rc == TPU_OK) rc = tpu_wait(&g_ctx);
   const size_t whole = copied();
-  // The loud values seen, in order.
+  // Format distinct active status values observed prior to EOD.
   char loud[16] = "none";
   for (size_t i = 0, at = 0; i < w.nloud; ++i) {
     at += static_cast<size_t>(std::snprintf(loud + at, sizeof(loud) - at,
@@ -3670,8 +3652,8 @@ void drain_probe() {
                 rc_name(rc), loud, static_cast<unsigned>(w.eod_us),
                 static_cast<unsigned>(w.end_status),
                 static_cast<unsigned>(w.quiet_us));
-  // With the port's 1 us idle hook between them, the drain's TPU_DRAIN_READS
-  // quiet reads span at least 63 us.
+  // With the port's 1 us idle callback, TPU_DRAIN_READS consecutive idle
+  // reads span at least 63 us.
   const bool ok = rc == TPU_OK && whole == kDrainBytes && w.eod &&
                   w.nloud > 0U && quiet(w.end_status) && w.quiet_us < 64U;
   verdict(name, ok ? "PASS" : "FAIL", w.eod_us, detail);
@@ -3704,8 +3686,7 @@ void drain_probe() {
   Watch s = watch(t0, 50000U);
   const size_t at_stop = copied();
   if (!s.eod) {
-    // Stopped short: write the control word back, ENABLE set, as at the
-    // start, and see whether it carries on.
+    // Stopped before EOD: re-enable D_CTRL to see if transfer resumes.
     p.write32(p.user, TPU_TDMA_BASE + 0x000U, ctrl);
     s = watch(platform::time_us(), 50000U);
   }
@@ -3727,10 +3708,9 @@ void drain_probe() {
   if (rc != TPU_OK) recover();  // ended: the DMA is idle
 }
 
-// A µBL handoff-block access while a job runs: the port stops the job for
-// the SRAM once its TDMA has drained (never mid-transfer), the access goes
-// ahead, and the job, its end lost to the reset, times out; recovery clears
-// it and the next job runs.
+// Verify µBL handoff-block access mid-job: quiesce drains TDMA before
+// resetting engines, handoff read succeeds, the aborted job times out, and
+// recovery restores normal execution.
 void handoff_mid_job() {
   if (!init(0)) return;
   const bool baseline = mucore::mubl::read_handoff().valid;
@@ -3779,8 +3759,8 @@ void handoff_mid_job() {
   reference(false);  // the engines work again
 }
 
-// A 512 KiB copy given one tick: it times out mid-transfer, recovery resets
-// the engines with clocks live, and the next job must run.
+// Submit a 512 KiB copy with a 1-tick timeout to force mid-transfer timeout,
+// verify tpu_recover drains and resets cleanly, and confirm a next job runs.
 void timeout_and_recovery() {
   if (!init(0)) return;
   Build b;
@@ -3864,8 +3844,7 @@ void run(const Io& io) {
   widened();
   opened();
   groups();
-  // Back-to-back jobs: the clocks kept, then gated and the engines reset for
-  // each job.
+  // Back-to-back jobs: keep_clocked vs. full clock-gate and reset per job.
   if (use(false, true)) {
     repeat("200 jobs, clocks kept", 200);
     out("tpu   gates while kept %02x\r\n",
@@ -3906,8 +3885,8 @@ void run(const Io& io) {
       static_cast<unsigned>(e.stale), static_cast<unsigned>(e.unarmed),
       static_cast<unsigned>(mucore::irq::unexpected_count()));
   flush();
-  // What shows the TDMA drained, then the steps that may stop the engines
-  // mid-job: a handoff and a timeout mid-transfer.  Last, the probes.
+  // Exercise TDMA drain probe, mid-job handoff quiesce, mid-transfer timeout
+  // recovery, and overflow characterization probes.
   out("tpu: draining the TDMA\r\n");
   flush();
   drain_probe();

@@ -1,12 +1,11 @@
-// Atomic read-modify-write builtins (__atomic_*) for one C906 core, by masking
+// Single-core RV64 atomic builtins (__atomic_*) implemented by masking machine
 // interrupts.
 //
-// The C906 has the A extension, but the SG2002's small core runs with its data
-// cache off, and atomics on uncached memory are not something this port relies
-// on: µcore is built without A, so GCC calls these for std::atomic
-// read-modify-write (aligned loads and stores stay inline).  They are atomic
-// against this core's interrupts only; the other core sees plain loads and
-// stores.  std::atomic_flag (__atomic_test_and_set) is not provided.
+// µcore compiles without the RISC-V 'A' extension so GCC emits calls to these
+// helpers for std::atomic read-modify-write operations (aligned loads and
+// stores remain inline). Because the two C906 cores are not cache-coherent,
+// atomicity applies only against interrupts on this core (working identically
+// on cached and uncached memory).
 #include <cstdint>
 
 namespace {
@@ -23,8 +22,7 @@ __attribute__((always_inline)) inline void irq_restore(uint64_t mstatus) {
   }
 }
 
-// The types GCC's __atomic_*_N built-ins take on LP64: the first unsigned type
-// of N bytes.
+// Unsigned parameter types for GCC __atomic_*_N libcalls on LP64.
 template <int N>
 struct Word;
 template <>
@@ -80,7 +78,7 @@ bool compare_exchange(volatile void* ptr, void* expected, T desired) {
   return ok;
 }
 
-// Returns the value before; the word becomes f(before, val).
+// Return the previous value and store f(previous, val).
 template <typename T, typename F>
 T fetch(volatile void* ptr, T val, F f) {
   const uint64_t m = irq_save();
@@ -118,8 +116,8 @@ T fetch_xor(volatile void* ptr, T val) {
 
 }  // namespace
 
-// The memory-order arguments are ignored: with interrupts masked on a single
-// core every order holds.
+// Memory-order arguments are ignored; masking interrupts on a single core
+// provides sequential consistency.
 #define MUCORE_DEFINE_ATOMICS(N)                                              \
   extern "C" {                                                                \
   Word<(N)>::type __atomic_load_##N(const volatile void* p, int) {            \
@@ -132,8 +130,12 @@ T fetch_xor(volatile void* ptr, T val) {
                                         int) {                                \
     return exchange(p, v);                                                    \
   }                                                                           \
-  bool __atomic_compare_exchange_##N(volatile void* p, void* e,               \
-                                     Word<(N)>::type d, bool, int, int) {     \
+  /* GCC's built-in declaration takes 6 args (with weak), while libatomic */  \
+  /* calls pass 5 args (ptr, expected, desired, success_mo, failure_mo). */   \
+  bool mucore_cas_##N(volatile void* p, void* e, Word<(N)>::type d, int, int) \
+      asm("__atomic_compare_exchange_" #N);                                   \
+  bool mucore_cas_##N(volatile void* p, void* e, Word<(N)>::type d, int,      \
+                      int) {                                                  \
     return compare_exchange(p, e, d);                                         \
   }                                                                           \
   Word<(N)>::type __atomic_fetch_add_##N(volatile void* p, Word<(N)>::type v, \
@@ -162,3 +164,7 @@ MUCORE_DEFINE_ATOMICS(1)
 MUCORE_DEFINE_ATOMICS(2)
 MUCORE_DEFINE_ATOMICS(4)
 MUCORE_DEFINE_ATOMICS(8)
+
+extern "C" bool __atomic_test_and_set(volatile void* p, int) {
+  return exchange<unsigned char>(p, 1U) != 0U;
+}

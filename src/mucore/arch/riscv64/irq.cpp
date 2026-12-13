@@ -1,12 +1,10 @@
-// C906 PLIC and CLINT (machine mode, context 0 of the core's own PLIC).  The
-// register layout is the RISC-V PLIC's (priority, pending, enable, threshold,
-// claim/complete) and T-Head's CLINT (msip at +0, mtimecmp at +0x4000); the
-// bases come from the chip (chip_defs.hpp).
+// C906 machine-mode PLIC (context 0) and T-Head CLINT (msip at +0, mtimecmp
+// at +0x4000) interrupt dispatcher. Base addresses come from chip_defs.hpp.
 //
-// Nothing here writes a PLIC pending word (irq.hpp says why).  Work pended in
-// software, and a source claimed while the threshold masked it, wait for the
-// CLINT software interrupt, which runs them once the threshold is below their
-// level.
+// PLIC pending words are never written by software (see irq.hpp). Software-
+// pended work and PLIC sources claimed while masked by a rising threshold are
+// dispatched from the CLINT software interrupt once the threshold drops below
+// their level.
 #include "mucore/arch/riscv64/irq.hpp"
 
 #include <atomic>
@@ -45,12 +43,12 @@ Handler timer_handler = nullptr;
 SoftHandler soft_handler = nullptr;
 std::atomic<uint32_t> unexpected{0};
 
-// Levels with software work pending (bit n: PLIC level n), the deferred
-// sources' included.  Changed with interrupts off.
+// Bitmask of PLIC levels with pending software work or deferred claims
+// (bit n = level n). Modified only with interrupts masked.
 std::atomic<uint32_t> soft_levels{0};
-// Sources claimed while the threshold masked them (dispatch): still claimed,
-// so their gateways take no new request, until the software interrupt runs
-// and completes them.  Changed with interrupts off.
+// PLIC sources claimed while masked by a concurrent threshold raise. Kept
+// claimed (preventing re-assertion) until run_soft() executes and completes
+// them. Modified only with interrupts masked.
 uint32_t deferred[kWords]{};
 
 bool valid(int source) { return source > 0 && source < chip::plic_sources; }
@@ -83,15 +81,15 @@ void interrupts_off() { __asm volatile("csrci mstatus, 8" ::: "memory"); }
 
 void count_unexpected() { unexpected.fetch_add(1U, std::memory_order_relaxed); }
 
-// Interrupts off.  The threshold, read back so that the PLIC has it before
-// interrupts come back on: a request it now masks is not taken.
+// Write PLIC threshold and read back to ensure it takes effect before
+// re-enabling interrupts. Must be called with interrupts masked.
 void put_threshold(uint32_t threshold) {
   mmio::write_now(kThreshold, threshold);
   (void)mmio::read(kThreshold);
 }
 
-// Interrupts off.  Lower the threshold and start any software work now above
-// it.
+// Lower PLIC threshold and pend the CLINT software interrupt if deferred or
+// software work is waiting above the new threshold. Interrupts must be masked.
 void lower_threshold(uint32_t threshold) {
   put_threshold(threshold);
   if ((soft_levels.load(std::memory_order_relaxed) >> (threshold + 1U)) != 0U) {
@@ -99,14 +97,14 @@ void lower_threshold(uint32_t threshold) {
   }
 }
 
-// Interrupts off: run a claimed source's handler with the threshold at its
-// priority and interrupts on, and complete it.  The caller puts the threshold
-// back.
+// Execute a claimed PLIC source's handler at its priority threshold with
+// interrupts enabled, then mask interrupts and complete the claim. Caller
+// restores the previous threshold. Must be entered with interrupts masked.
 void run_claimed(uint32_t source, uint32_t priority) {
   const Handler h = handlers[source];
   if (h == nullptr) {
-    // Completed while still enabled (silent), so that the completion counts
-    // and a later attach() finds the gateway free; then disabled.
+    // Silence and complete while still enabled so the PLIC accepts the
+    // completion and frees the gateway, then disable.
     silence(static_cast<int>(source));
     mmio::write_now(kClaim, source);
     disable(static_cast<int>(source));
@@ -120,8 +118,8 @@ void run_claimed(uint32_t source, uint32_t priority) {
   mmio::write_now(kClaim, source);
 }
 
-// Interrupts off: the deferred source above `threshold` with the highest
-// priority (0 if none, and `priority` is then `threshold`).
+// Return highest-priority deferred PLIC source strictly above `threshold`
+// (or 0 if none). Interrupts must be masked.
 uint32_t next_deferred(uint32_t threshold, uint32_t& priority) {
   uint32_t best = 0;
   priority = threshold;
@@ -139,7 +137,8 @@ uint32_t next_deferred(uint32_t threshold, uint32_t& priority) {
   return best;
 }
 
-// Interrupts off: the levels of the deferred sources.
+// Return bitmask of priority levels occupied by deferred sources. Interrupts
+// must be masked.
 uint32_t deferred_levels() {
   uint32_t levels = 0;
   for (int w = 0; w < kWords; w++) {
@@ -151,9 +150,8 @@ uint32_t deferred_levels() {
   return levels;
 }
 
-// The CLINT software interrupt (interrupts off): run the deferred sources and
-// the software work above the interrupted context's threshold, until none is
-// left above it, and note the levels still waiting.
+// CLINT software interrupt handler (entered with interrupts masked): dispatch
+// all deferred PLIC sources and software work above the interrupted threshold.
 void run_soft() {
   mmio::write_now(kMsip, 0U);
   const uint32_t threshold = mmio::read(kThreshold);
@@ -163,11 +161,10 @@ void run_soft() {
          source = next_deferred(threshold, priority)) {
       deferred[source / 32U] &= ~bit(static_cast<int>(source));
       run_claimed(source, priority);
-      put_threshold(threshold);  // the loop looks again
+      put_threshold(threshold);
     }
     uint32_t levels = soft_handler != nullptr ? soft_handler(threshold) : 0U;
-    // Sources deferred, or work pended, while the work above ran (each
-    // masked by that work's own level, not by ours).
+    // Include any deferred sources or work pended while nested handlers ran.
     levels |= deferred_levels();
     soft_levels.store(levels, std::memory_order_relaxed);
     if ((levels >> (threshold + 1U)) == 0U) break;
@@ -182,9 +179,8 @@ void init() {
   __asm volatile("csrci mstatus, 8" ::: "memory");
   __asm volatile("csrw mie, zero" ::: "memory");
 
-  // No source may interrupt; finish any claim an earlier run left open
-  // (completion counts only for an enabled source, and priority 0 keeps them
-  // silent meanwhile).
+  // Clear all priorities, complete any lingering PLIC claims from a previous
+  // run while sources are enabled at priority 0, then disable all sources.
   for (int s = 1; s < chip::plic_sources; s++) {
     mmio::write(priority_reg(static_cast<uint32_t>(s)), 0U);
     handlers[s] = nullptr;
@@ -202,8 +198,7 @@ void init() {
   }
   put_threshold(0U);
 
-  // The timer far away and its interrupt off until a tick starts; no software
-  // work.
+  // Disarm CLINT timer compare and clear any pending software interrupt.
   mmio::write(kMtimecmpHi, 0xFFFFFFFFU);
   mmio::write(kMtimecmpLo, 0xFFFFFFFFU);
   mmio::write_now(kMsip, 0U);
@@ -211,7 +206,7 @@ void init() {
   soft_handler = nullptr;
   soft_levels.store(0U, std::memory_order_relaxed);
 
-  // Vectored: exceptions at the table's entry 0, interrupt cause n at entry n.
+  // Vectored mode: synchronous exceptions at entry 0, interrupt cause n at n.
   const uintptr_t mtvec = reinterpret_cast<uintptr_t>(&_vector_table) | 1U;
   __asm volatile("csrw mtvec, %0" ::"r"(mtvec) : "memory");
   __asm volatile("csrs mie, %0" ::"r"(kMeie | kMsie) : "memory");
@@ -219,9 +214,8 @@ void init() {
   __asm volatile("csrsi mstatus, 8" ::: "memory");
 }
 
-// µcore priority as a PLIC level, 1..chip::plic_priority_max.  With the
-// SG2002's 7 levels: prio_device and above 7, 4 -> 6, 5 -> 5, 6 -> 4, 7 -> 3,
-// 8 -> 2, and 9..14 share 1.
+// Map µcore logical priority to PLIC level 1..plic_priority_max (for SG2002
+// max 7: <=3 -> 7, 4 -> 6, 5 -> 5, 6 -> 4, 7 -> 3, 8 -> 2, >=9 -> 1).
 uint32_t level_of(uint8_t prio) {
   constexpr uint32_t top = chip::plic_priority_max;
   if (prio <= prio_device) return top;
@@ -252,15 +246,25 @@ void attach(int source, Handler handler, uint8_t priority) {
 void disable(int source) {
   if (!valid(source)) return;
   const uint64_t m = irq_save();
+  const uint32_t mask = bit(source);
+  const int w = source / 32;
+  if ((deferred[w] & mask) != 0U) {
+    // Complete any deferred claim while the source is still enabled so the PLIC
+    // accepts the completion and frees the gateway before disabling.
+    deferred[w] &= ~mask;
+    mmio::write_now(kClaim, static_cast<uint32_t>(source));
+  }
   const uintptr_t reg = word_reg(kEnable, source);
-  mmio::write_now(reg, mmio::read(reg) & ~bit(source));
+  mmio::write_now(reg, mmio::read(reg) & ~mask);
   irq_restore(m);
 }
 
 void silence(int source) {
   if (!valid(source)) return;
   const uint64_t m = irq_save();
-  mmio::write(priority_reg(static_cast<uint32_t>(source)), 0U);
+  const uintptr_t preg = priority_reg(static_cast<uint32_t>(source));
+  mmio::write_now(preg, 0U);
+  (void)mmio::read(preg);
   const uintptr_t reg = word_reg(kEnable, source);
   mmio::write_now(reg, mmio::read(reg) | bit(source));
   irq_restore(m);
@@ -281,8 +285,7 @@ void set_timer_handler(Handler handler) {
 }
 
 void timer_set_compare(uint64_t time) {
-  // The high word first parked far away, so the pair never compares early while
-  // it changes.
+  // Set high word to max first to prevent a spurious compare during the update.
   mmio::write(kMtimecmpHi, 0xFFFFFFFFU);
   mmio::write(kMtimecmpLo, static_cast<uint32_t>(time));
   mmio::write_now(kMtimecmpHi, static_cast<uint32_t>(time >> 32U));
@@ -315,8 +318,8 @@ void run_at(uint32_t level, uint32_t threshold, Handler f) {
   interrupts_on();
   f();
   interrupts_off();
-  // No software interrupt for what is now above `threshold`: the soft handler
-  // that called this looks again.
+  // Restore threshold without re-pending msip; the enclosing run_soft() loop
+  // re-evaluates pending work.
   put_threshold(threshold);
 }
 
@@ -332,9 +335,8 @@ void set_threshold(uint32_t threshold) {
 
 }  // namespace detail
 
-// trap.S: every interrupt, with the interrupted code's caller-saved registers
-// on the stack and interrupts off.  A handler runs with interrupts back on
-// above its own level.
+// Entry point from trap.S with caller-saved registers stacked and interrupts
+// masked. Dispatches timer, software, and PLIC external interrupts.
 extern "C" __attribute__((used)) void mucore_riscv64_irq_dispatch(
     uint64_t mcause) {
   if (mcause == kTimerCause) {
@@ -356,18 +358,23 @@ extern "C" __attribute__((used)) void mucore_riscv64_irq_dispatch(
   }
 
   const uint32_t source = mmio::read(kClaim);
-  if (source == 0U) return;  // another context took it, or it went away
+  if (source == 0U) return;  // spurious or already claimed
   if (source >= static_cast<uint32_t>(chip::plic_sources)) {
     mmio::write_now(kClaim, source);
     count_unexpected();
     return;
   }
   const uint32_t priority = mmio::read(priority_reg(source));
+  if (priority == 0U) {
+    // Source was silenced while in flight: complete immediately so the gateway
+    // is released instead of parking at priority 0 in deferred[].
+    mmio::write_now(kClaim, source);
+    return;
+  }
   const uint32_t threshold = mmio::read(kThreshold);
   if (priority <= threshold) {
-    // Taken as the threshold rose past it: keep it claimed (its gateway takes
-    // no new request meanwhile) and run it from the software interrupt once
-    // the threshold is below its priority again.
+    // Claimed while racing with a threshold raise: defer execution and
+    // completion to run_soft() once the threshold drops below `priority`.
     deferred[source / 32U] |= bit(static_cast<int>(source));
     soft_levels.store(
         soft_levels.load(std::memory_order_relaxed) | (1U << priority),

@@ -1,7 +1,7 @@
-# Cross-compilation toolchain for bare-metal RISC-V RV64 targets (the SG2002's C906 cores).
-# Uses riscv64-unknown-elf- or xPack's riscv-none-elf- when on PATH or in a nearby toolchains/
-# directory; else Espressif's riscv32-esp-elf- GCC, which compiles RV64 code but carries only RV32
-# libraries: RV64 targets link without them (chip.cmake sets MUCORE_CHIP_NOSTDLIB).
+# Cross-compilation toolchain for bare-metal RISC-V RV64 targets (Sophgo SG2002 C906).
+# Searches PATH and nearby toolchains/ directories for riscv64-unknown-elf-, riscv-none-elf-,
+# or riscv32-esp-elf- (which also generates RV64 code; RV64 targets set MUCORE_CHIP_NOSTDLIB
+# and link no target C libraries).
 set(CMAKE_SYSTEM_NAME Generic)
 set(CMAKE_SYSTEM_PROCESSOR riscv64)
 set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)

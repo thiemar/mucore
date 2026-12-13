@@ -351,10 +351,10 @@ def check_symbol_regions(nm: str, elf: str, regions: dict[str, tuple[int, int]],
 def check_stamped_bin(bin_path: str, flash_origin: int, flash_end: int,
                       ram_origin: int, ram_end: int, expected_board_id: int,
                       arch: str = "cortex_m") -> list[str]:
-    """The image header µBL checks and starts (initial SP, entry), then the descriptor.
+    """Validate the µBL image header (initial SP and entry) and ArduPilot descriptor.
 
-    Cortex-M: the vector table's SP (8-byte aligned) and Thumb reset vector.  RV64 (SG2002): the
-    same two words from trap.S's image header, with an even entry and a 16-byte aligned SP.
+    Cortex-M expects an 8-byte-aligned SP and Thumb reset vector (bit 0 set).
+    RV64 (SG2002) expects a 16-byte-aligned SP and an even entry address (bit 0 clear).
     """
     errs: list[str] = []
     data = pathlib.Path(bin_path).read_bytes()
@@ -504,7 +504,7 @@ def check_ihex_forbidden_ranges(hex_path: str,
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    # riscv64 (SG2002) takes the FLASH/RAM path: its image runs where µBL writes it.
+    # riscv64 (SG2002) uses the standard FLASH/RAM check path.
     ap.add_argument("--arch", default="cortex_m", choices=["cortex_m", "riscv32", "riscv64"])
     ap.add_argument("--nm", default="arm-none-eabi-nm")
     ap.add_argument("--objdump", default="")

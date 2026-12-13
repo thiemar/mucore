@@ -1,13 +1,12 @@
-/* SG2002 application linker script (µcore): the image runs where µBL wrote it, in the DDR.
+/* SG2002 application linker script (µcore): image executes in place from DDR.
  *
- * FLASH (the image region) starts with the header µBL checks and starts (initial stack pointer and
- * entry, trap.S), then the application descriptor, the trap vector table (mtvec needs 256-byte
- * alignment), code and read-only data, and the initial values of .data.  RAM, the board's
- * application RAM in the DDR, holds .data, .bss, .noinit and the stack, at the top.
+ * FLASH (DDR image region) contains the µBL image header (initial stack pointer
+ * and entry point from trap.S), application descriptor, 256-byte-aligned mtvec
+ * trap vector table, code, read-only data, and .data initializers. RAM (DDR
+ * runtime region) contains .data, .bss, .noinit, and the stack at the top.
  *
- * µBL keeps to the SRAM, so nothing here is shared with it.  The DDR keeps .noinit across a reset
- * of the small core (µcore's own, and µBL's) but not across a reset of the chip, which trains the
- * DDR again and overwrites all of it.
+ * µBL resides in SRAM. DDR retains .noinit across small-core resets, but not
+ * across full-chip resets, which retrain DDR and overwrite its contents.
  */
 ENTRY(Reset_Handler)
 
@@ -72,7 +71,7 @@ SECTIONS
         . = ALIGN(8);
         *(.noinit .noinit.*)
         . = ALIGN(16);
-        _stack_limit = .;   /* the lowest a stack may reach: trap.S's fault entry checks it */
+        _stack_limit = .;   /* lower bound for stack pointer checked in trap.S */
     } > RAM
 
     ._stack_reserve (NOLOAD) :
@@ -82,7 +81,7 @@ SECTIONS
         . = ALIGN(16);
     } > RAM
 
-    ASSERT(_estack - _ebss >= _min_stack, "not enough RAM left for the stack")
+    ASSERT(_estack - _stack_limit >= _min_stack, "not enough RAM left for the stack")
     ASSERT((_estack & 15) == 0, "the stack must be 16-byte aligned")
 
     /DISCARD/ :
