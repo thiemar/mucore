@@ -26,9 +26,10 @@ Shared Cortex-M (STM32 and GD32) and RISC-V (ESP32-C3, Sophgo SG2002) embedded f
   - Core drivers: 40 MHz XTAL + 480 MHz BBPLL -> 160 MHz CPU / 80 MHz APB clock, GPIO/IO_MUX with flash-pin guards (`GPIO12..17`), 16 MHz `SYSTIMER` timebase + 1 kHz tick, `TIMG0` MWDT, eFuse MAC `unique_id`, `UsbSerialJtag` (`hal::UartPort`), `TwaiCan` (`hal::CanBus` + optional TJA1051 silent pin + 13-bit BRP), IRAM-safe `SpiFlashStorage` (`hal::FlashStorage`), and HW AES-128 block accelerator
   - Zero-RTOS, zero-heap Wi-Fi stack (`HAS_WIFI`): bare-metal `libphy.a` glue (`third_party/esp-phy-lib`), static-memory open Wi-Fi MAC DMA driver (`mucore::esp32c3::WifiMac`), and portable zero-heap 802.11g/n WPA2-PSK STA (`mucore::wifi::WifiSta`) with IEEE 802.11i PBKDF2-SHA1, PRF-384, RFC 3394 AES-KW, HW-accelerated AES-128-CCMP, GTK rotation, Vendor Action (ESP-NOW), and L2 Ethernet II framing
   - Bring-up target for **Seeed Studio XIAO ESP32-C3 + TJA1051** in `tests/esp32c3_xiao/` (`TWAI_TX=D4/GPIO6`, `TWAI_RX=D5/GPIO7`, `CAN_SILENT=D3/GPIO5`)
-- **Sophgo SG2002 drivers (`mucore::sg2002`)**, on the small C906, from SRAM, after µBL (no DDR):
+- **Sophgo SG2002 drivers (`mucore::sg2002`)**, on the small C906, from SRAM, after µBL (which trains the DDR):
   - `time` CSR timebase (25 MHz) + 1 kHz CLINT tick, watchdog 0 (resets the chip into the boot ROM), eFuse serial `unique_id`, start cause (power-on, software, restart or fault), GPIO + pad mux (`pin_from_mubl()` decodes µBL's pins), and `UsbSerial` (`hal::UartPort`) on µBL's own polled CDC-ACM driver, built into the application with its own product string
   - The big C906 runs jobs through µBL's park block (`third_party/mubl/app/mubl_sg2002.h`)
+  - The DDR µBL trained, for data: `mucore::mubl::sg2002_ddr()` (`mucore/mubl/sg2002.hpp`) gives its status (ready, still training, or why not), base and size (256 MiB at 0x80000000 on the LicheeRV Nano), uncached as µBL leaves it
   - Bring-up target for the **Sipeed LicheeRV Nano** in `tests/licheervnano/` (see [below](#5-build-and-run-the-sipeed-licheerv-nano-sg2002-bring-up-target))
 - **Bootloader & image packaging (`mucore::mubl`, `tools/esp_image.py`)**:
   - STM32 and GD32E230 µBL: wraps `third_party/mubl/app/mubl_app.h`, builds µBL, derives `memory.ld` from `boards/<board>/mubl/board.h`, stamps `.bin`, generates `.apj`, optional DroneCAN-named `.bin`, and combined factory image
@@ -131,7 +132,7 @@ python3 "$MUBL/tools/sg2002_usb_boot.py" build/licheervnano/mubl-fip.bin
 python3 uploader.py --port /dev/cu.usbmodem101 build/licheervnano/licheervnano_bringup.apj
 ```
 
-The application enumerates as "LicheeRV Nano mucore" and answers keys on that port: `i` report,
+The application enumerates as "LicheeRV Nano mucore" and answers keys on that port: `i` report (with the DDR),
 `j` a job on the big core, `p`/`q`/`u` PLIC tests, `f` fault, `r` reset, `b` back to µBL, `w`
 watchdog and `h` hang (a chip reset into the ROM).  With a USB host attached µBL stays after every
 reset until the host sends BOOT, as `uploader.py` does after an upload.  Run on a LicheeRV Nano on
@@ -146,8 +147,12 @@ reset until the host sends BOOT, as `uploader.py` does after an upload.  Run on 
   start after it says so; watchdog 0 resets the chip into the boot ROM, and `licheervnano_bringup-fip.bin`
   then boots µBL and the application over USB.
 
-What the SG2002 port does not do yet: DDR (160 KiB of application, 60 KiB of RAM), the small
-core's data cache (µBL leaves it off; memory shared with the big core needs no maintenance, at the
+On 2026-12-13, with µBL training the DDR (`mubl/board.mk`: DDR3-1866), the report read it ready:
+256 MiB at 0x80000000, 1866 MT/s, trained in 6.3 ms; the big C906 then took jobs as before.  µBL's
+own tests of the DDR are in its `docs/sg2002-ddr.md`.
+
+What the SG2002 port does not do yet: run from the DDR (the application runs from SRAM, 160 KiB
+with 60 KiB of RAM, and can use the DDR for data), the small core's data cache (µBL leaves it off; memory shared with the big core needs no maintenance, at the
 cost of speed), drivers beyond GPIO and USB, and telling a watchdog or reset-pin reset from a µBL
 restart (both are "restart", which counts as abnormal).
 

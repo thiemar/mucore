@@ -10,7 +10,8 @@
 //          ST7789's reset)
 //
 // Console keys:
-//   i  report: start cause, fault record, tick, groups, float checks, big core
+//   i  report: start cause, fault record, tick, groups, float checks, big core,
+//      the DDR µBL trained (mucore/mubl/sg2002.hpp)
 //   j  run a job on the big C906 through µBL's queue (app/mubl_sg2002.h)
 //   p  PLIC test: does a software write to a pending word set bits, or replace
 //      the word?
@@ -47,6 +48,7 @@
 #include "mucore/core/spsc_ring.hpp"
 #include "mucore/hal/platform.hpp"
 #include "mucore/mubl/mubl.hpp"
+#include "mucore/mubl/sg2002.hpp"
 
 namespace {
 
@@ -517,6 +519,27 @@ const char* link_name(uint8_t link) {
   }
 }
 
+const char* ddr_status_name(uint32_t status) {
+  switch (status) {
+    case MUBL_SG2002_DDR_OFF:
+      return "off (µBL built without it)";
+    case MUBL_SG2002_DDR_READY:
+      return "ready";
+    case MUBL_SG2002_DDR_TYPE_ERROR:
+      return "a memory µBL cannot drive";
+    case MUBL_SG2002_DDR_SIZE_ERROR:
+      return "not the board's size";
+    case MUBL_SG2002_DDR_TRAINING:
+      return "still training";
+    case MUBL_SG2002_DDR_TEST_ERROR:
+      return "failed its final test";
+    case MUBL_SG2002_DDR_TRAPPED:
+      return "the big core trapped while training";
+    default:
+      return "unknown status";
+  }
+}
+
 void report() {
   const uint64_t now_us = platform::time_us();
   out("\r\n[mucore] LicheeRV Nano bring-up %u.%u, small C906, start: %s\r\n",
@@ -582,6 +605,20 @@ void report() {
       mubl_sg2002_big_ready() ? "ready" : "not ready",
       static_cast<unsigned>(park->jobs),
       static_cast<unsigned>(park->little_faults));
+  const auto ddr = mucore::mubl::sg2002_ddr();
+  out("DDR: %s", ddr_status_name(ddr.status));
+  if (ddr) {
+    out(", %lu MiB at %08lx", static_cast<unsigned long>(ddr.bytes >> 20U),
+        static_cast<unsigned long>(ddr.base));
+  }
+  if (ddr.status != MUBL_SG2002_DDR_OFF &&
+      ddr.status != MUBL_SG2002_DDR_TRAINING) {
+    out(", %u MT/s, vendor %u, chip %05x, trained in %u us",
+        static_cast<unsigned>(ddr.rate_mt_s), static_cast<unsigned>(ddr.vendor),
+        static_cast<unsigned>(ddr.chip_id),
+        static_cast<unsigned>(ddr.train_us));
+  }
+  out("\r\n");
   out("watchdog: %s\r\n", g_watchdog ? "running (2 s)" : "off");
   out("keys: i report, j big-core job, p PLIC test, q PLIC probe, u PLIC "
       "level test, f fault, r reset, b µBL, w watchdog, h hang\r\n");
