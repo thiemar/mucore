@@ -8,8 +8,8 @@
 #include <cstring>
 #include <new>
 
-// Prevent GCC from synthesizing recursive memcpy/memset calls inside these
-// implementations.
+// Keep GCC from turning these loops back into calls to memcpy, memset or
+// strlen: inside those functions the call would recurse.
 #define MUCORE_NO_LIBCALLS \
   __attribute__((optimize("no-tree-loop-distribute-patterns")))
 
@@ -59,7 +59,7 @@ int memcmp(const void* a, const void* b, size_t n) {
   return 0;
 }
 
-size_t strlen(const char* s) {
+MUCORE_NO_LIBCALLS size_t strlen(const char* s) {
   size_t n = 0;
   while (s[n] != '\0') n++;
   return n;
