@@ -341,7 +341,8 @@ void tpui_record(tpu_context *ctx, uint64_t bus, uint64_t bytes, bool write) {
  * 4-byte aligned; emits a single sw on RV64 without strict-aliasing UB). */
 static void put32(unsigned char *dst, uint32_t v) {
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-  __builtin_memcpy(__builtin_assume_aligned(dst, 4), &v, sizeof(v));
+  typedef uint32_t __attribute__((may_alias)) alias_u32;
+  *(alias_u32 *)__builtin_assume_aligned(dst, 4) = v;
 #else
   for (unsigned i = 0; i < 4; ++i) dst[i] = (unsigned char)(v >> (8u * i));
 #endif

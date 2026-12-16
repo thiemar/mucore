@@ -224,7 +224,7 @@ Part& g_low = g_parts[1];
 bool g_moved = false;    // big core migrated to DDR loop
 bool g_vacated = false;  // µBL SRAM regions backed up; SRAM available for user
 bool g_restoring = false;
-uint32_t g_req_seq = 0;  // last job sequence posted to DDR queue
+uint32_t g_req_seq = 0;   // last job sequence posted to DDR queue
 mubl::Sg2002Ddr g_ddr{};  // DDR descriptor cached prior to vacate()
 sram::ParkCounts g_counts{};
 sram::Quiesce g_quiesce = nullptr;

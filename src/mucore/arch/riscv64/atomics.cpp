@@ -132,8 +132,8 @@ T fetch_xor(volatile void* ptr, T val) {
   }                                                                           \
   /* GCC's built-in declaration takes 6 args (with weak), while libatomic */  \
   /* calls pass 5 args (ptr, expected, desired, success_mo, failure_mo). */   \
-  bool mucore_cas_##N(volatile void* p, void* e, Word<(N)>::type d, int, int) \
-      asm("__atomic_compare_exchange_" #N);                                   \
+  bool mucore_cas_##N(volatile void* p, void* e, Word<(N)>::type d, int,      \
+                      int) asm("__atomic_compare_exchange_" #N);              \
   bool mucore_cas_##N(volatile void* p, void* e, Word<(N)>::type d, int,      \
                       int) {                                                  \
     return compare_exchange(p, e, d);                                         \

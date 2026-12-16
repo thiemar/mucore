@@ -127,8 +127,8 @@ void put_int(Sink& out, uint64_t v, bool negative, unsigned base, bool upper,
   const char lead = negative ? '-' : sign;
   const int prefix_len =
       prefix != nullptr ? static_cast<int>(strlen(prefix)) : 0;
-  const unsigned body = static_cast<unsigned>(
-      n + zeros + prefix_len + (lead != '\0' ? 1 : 0));
+  const unsigned body =
+      static_cast<unsigned>(n + zeros + prefix_len + (lead != '\0' ? 1 : 0));
   const int gap = width > body ? static_cast<int>(width - body) : 0;
   const bool zero_fill = fill_char == '0' && !left && precision < 0;
   if (!left && !zero_fill) out.pad(' ', gap);
@@ -260,9 +260,12 @@ int vsnprintf(char* buf, size_t size, const char* fmt, va_list ap) {
         const unsigned base = conv == 'u' ? 10U : (conv == 'o' ? 8U : 16U);
         const char* prefix = nullptr;
         if (alt && v != 0U) {
-          if (conv == 'x') prefix = "0x";
-          else if (conv == 'X') prefix = "0X";
-          else if (conv == 'o') prefix = "0";
+          if (conv == 'x')
+            prefix = "0x";
+          else if (conv == 'X')
+            prefix = "0X";
+          else if (conv == 'o')
+            prefix = "0";
         }
         put_int(out, v, false, base, conv == 'X', width, precision, left, fill,
                 '\0', prefix);
@@ -286,8 +289,7 @@ int vsnprintf(char* buf, size_t size, const char* fmt, va_list ap) {
         const size_t n = precision >= 0
                              ? strnlen(s, static_cast<size_t>(precision))
                              : strlen(s);
-        const int gap =
-            width > n ? static_cast<int>(width - n) : 0;
+        const int gap = width > n ? static_cast<int>(width - n) : 0;
         if (!left) out.pad(' ', gap);
         for (size_t i = 0; i < n; i++) out.put(s[i]);
         if (left) out.pad(' ', gap);

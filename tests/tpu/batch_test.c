@@ -360,7 +360,7 @@ static void check_alias(void) {
   CHECK(tpu_store(&ctx, 512, low) == TPU_OK);
   CHECK(tpu_store(&ctx, 512, again) == TPU_OK);
   CHECK(tpu_store(&ctx, 512, sum) == TPU_ESTATE);
-  CHECK(tpu_load(&ctx, sum, 0) == TPU_OK); /* four planes of 90 bytes */
+  CHECK(tpu_load(&ctx, sum, 0) == TPU_OK);     /* four planes of 90 bytes */
   CHECK(le32(cfg.tdma.cpu, 3 * 16 + 13) == 8); /* N 2 x 4 planes */
   CHECK(tpu_store(&ctx, 1024, again) == TPU_OK);
   CHECK(le32(cfg.tdma.cpu, 4 * 16 + 13) == 2);
@@ -547,8 +547,8 @@ static void check_ranges(void) {
    * disjoint reads fold cleanly across gaps and untouched write gaps stay free
    * of false TPU_EHAZARD rejections. */
   for (unsigned i = 0; i < 4; ++i)
-    CHECK(tpu_memcpy(&ctx, 0x2010 + 16u * i, 0x2080 + (size_t)0x100u * i,
-                     16) == TPU_OK);
+    CHECK(tpu_memcpy(&ctx, 0x2010 + 16u * i, 0x2080 + (size_t)0x100u * i, 16) ==
+          TPU_OK);
   CHECK(ctx.nwrites == TPU_MAX_RANGES && ctx.nreads == TPU_MAX_RANGES);
   for (unsigned i = 0; i < TPU_MAX_RANGES; ++i) {
     bool covered = false;

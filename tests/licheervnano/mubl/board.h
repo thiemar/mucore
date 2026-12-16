@@ -48,9 +48,11 @@
 #define MUBL_SG2002_STAGE_SIZE (160 * 1024)
 #define MUBL_SG2002_APP_RAM_BASE 0x80100000
 #define MUBL_SG2002_APP_RAM_SIZE (255 * 1024 * 1024)
-#define MUBL_STACK_RAM       \
-  {MUBL_SG2002_APP_RAM_BASE, \
-   MUBL_SG2002_APP_RAM_BASE + MUBL_SG2002_APP_RAM_SIZE}
+#define MUBL_STACK_RAM                                      \
+  {                                                         \
+    MUBL_SG2002_APP_RAM_BASE,                               \
+        MUBL_SG2002_APP_RAM_BASE + MUBL_SG2002_APP_RAM_SIZE \
+  }
 /* Expected SiP DDR capacity; mismatches report MUBL_SG2002_DDR_SIZE_ERROR. */
 #define MUBL_SG2002_DDR_EXPECTED_MIB 256
 
