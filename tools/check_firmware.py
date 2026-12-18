@@ -349,7 +349,13 @@ def check_symbol_regions(nm: str, elf: str, regions: dict[str, tuple[int, int]],
 
 
 def check_stamped_bin(bin_path: str, flash_origin: int, flash_end: int,
-                      ram_origin: int, ram_end: int, expected_board_id: int) -> list[str]:
+                      ram_origin: int, ram_end: int, expected_board_id: int,
+                      arch: str = "cortex_m") -> list[str]:
+    """Validate the µBL image header (initial SP and entry) and ArduPilot descriptor.
+
+    Cortex-M expects an 8-byte-aligned SP and Thumb reset vector (bit 0 set).
+    RV64 (SG2002) expects a 16-byte-aligned SP and an even entry address (bit 0 clear).
+    """
     errs: list[str] = []
     data = pathlib.Path(bin_path).read_bytes()
     if len(data) < 64:
@@ -357,9 +363,13 @@ def check_stamped_bin(bin_path: str, flash_origin: int, flash_end: int,
     if len(data) > (flash_end - flash_origin):
         errs.append(f"binary size {len(data)} B exceeds FLASH length {flash_end - flash_origin} B")
     sp, reset = struct.unpack_from("<II", data, 0)
-    if not (ram_origin < sp <= ram_end) or (sp & 7) != 0:
+    sp_align = 15 if arch == "riscv64" else 7
+    if not (ram_origin < sp <= ram_end) or (sp & sp_align) != 0:
         errs.append(f"initial SP=0x{sp:08x} invalid")
-    if not (flash_origin <= reset < flash_origin + len(data)) or (reset & 1) == 0:
+    if arch == "riscv64":
+        if not (flash_origin <= reset < flash_origin + len(data)) or (reset & 1) != 0:
+            errs.append(f"entry=0x{reset:08x} not an even address inside image")
+    elif not (flash_origin <= reset < flash_origin + len(data)) or (reset & 1) == 0:
         errs.append(f"reset vector=0x{reset:08x} not Thumb inside image")
 
     off = data.find(AP_DESC_MAGIC, 8)
@@ -494,7 +504,8 @@ def check_ihex_forbidden_ranges(hex_path: str,
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--arch", default="cortex_m", choices=["cortex_m", "riscv32"])
+    # riscv64 (SG2002) uses the standard FLASH/RAM check path.
+    ap.add_argument("--arch", default="cortex_m", choices=["cortex_m", "riscv32", "riscv64"])
     ap.add_argument("--nm", default="arm-none-eabi-nm")
     ap.add_argument("--objdump", default="")
     ap.add_argument("--elf", required=True)
@@ -600,6 +611,7 @@ def main() -> int:
             flash_origin, flash_origin + flash_size,
             ram_origin, ram_origin + ram_size,
             args.board_id,
+            args.arch,
         )
     if errs:
         for e in errs:

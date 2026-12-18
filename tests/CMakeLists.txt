@@ -9,6 +9,34 @@ target_link_libraries(test_wifi_crypto_and_frames PRIVATE mucore::wifi)
 mucore_add_host_test(test_wifi_sta test_wifi_sta.cpp)
 target_link_libraries(test_wifi_sta PRIVATE mucore::wifi)
 
+# SG2002 DDR park-block reader test (src/mucore/mubl/sg2002.hpp against
+# app/mubl_sg2002.h from third_party/mubl or MUCORE_MUBL_DIR). Omitted if
+# neither checkout includes the DDR record.
+set(_mubl_app_dir "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/mubl/app")
+if(MUCORE_MUBL_DIR)
+    set(_mubl_app_dir "${MUCORE_MUBL_DIR}/app")
+endif()
+set(_sg2002_park_h "${_mubl_app_dir}/mubl_sg2002.h")
+if(EXISTS "${_sg2002_park_h}")
+    file(STRINGS "${_sg2002_park_h}" _sg2002_ddr_record REGEX "ddr_ticks")
+endif()
+if(_sg2002_ddr_record)
+    mucore_add_host_test(test_sg2002_park test_sg2002_park.cpp)
+    target_include_directories(test_sg2002_park PRIVATE "${_mubl_app_dir}")
+else()
+    message(STATUS "test_sg2002_park left out: no µBL with the SG2002 DDR record (MUCORE_MUBL_DIR)")
+endif()
+
+# SG2002 TPU driver host tests (descriptor encoding, batch bookkeeping, and
+# runtime state machine against a register model).
+set(_sg2002_tpu_dir "${CMAKE_CURRENT_SOURCE_DIR}/../src/mucore/chip/sg2002/tpu")
+foreach(_part batch transfer compute runtime)
+    mucore_add_host_test(test_sg2002_tpu_${_part} tpu/${_part}_test.c
+        "${_sg2002_tpu_dir}/batch.c" "${_sg2002_tpu_dir}/transfer.c"
+        "${_sg2002_tpu_dir}/compute.c" "${_sg2002_tpu_dir}/runtime.c")
+    target_include_directories(test_sg2002_tpu_${_part} PRIVATE "${_sg2002_tpu_dir}")
+endforeach()
+
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 get_filename_component(_cmake_bin_dir "${CMAKE_COMMAND}" DIRECTORY)
 
@@ -45,5 +73,22 @@ if(MUCORE_RUN_ESP32C3_BUILD_TESTS)
     )
     set_tests_properties(test_esp32c3_xiao_build PROPERTIES
         ENVIRONMENT "PATH=${_cmake_bin_dir}:$ENV{PATH}"
+    )
+endif()
+
+# Requires an RV64-capable RISC-V GCC and a µBL checkout with the SG2002 port
+# (third_party/mubl or MUCORE_MUBL_DIR); skips if either is unavailable.
+option(MUCORE_RUN_SG2002_BUILD_TESTS "Run bare-metal SG2002 (LicheeRV Nano) cross-compilation tests via ctest" ON)
+if(MUCORE_RUN_SG2002_BUILD_TESTS)
+    add_test(
+        NAME test_sg2002_licheervnano_build
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/run_sg2002_build.py"
+    )
+    set(_sg2002_test_env "PATH=${_cmake_bin_dir}:$ENV{PATH}")
+    if(MUCORE_MUBL_DIR)
+        list(APPEND _sg2002_test_env "MUCORE_MUBL_DIR=${MUCORE_MUBL_DIR}")
+    endif()
+    set_tests_properties(test_sg2002_licheervnano_build PROPERTIES
+        ENVIRONMENT "${_sg2002_test_env}"
     )
 endif()

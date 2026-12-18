@@ -119,13 +119,14 @@ def check_riscv(objdump: str, nm: str, elf: str) -> list[str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--arch", default="cortex_m", choices=["cortex_m", "riscv32"])
+    ap.add_argument("--arch", default="cortex_m", choices=["cortex_m", "riscv32", "riscv64"])
     ap.add_argument("--objdump", default="arm-none-eabi-objdump")
     ap.add_argument("--nm", default="arm-none-eabi-nm")
     ap.add_argument("elf")
     args = ap.parse_args()
 
-    if args.arch == "riscv32":
+    # RV32 (ESP32-C3) and RV64 (SG2002) use the same vectored mtvec table of 32 jumps.
+    if args.arch in ("riscv32", "riscv64"):
         errors = check_riscv(args.objdump, args.nm, args.elf)
         if errors:
             print(f"ERROR: RISC-V trap vector checks failed in {args.elf}:", file=sys.stderr)

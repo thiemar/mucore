@@ -1,0 +1,94 @@
+/* SG2002 application linker script (µcore): image executes in place from DDR.
+ *
+ * FLASH (DDR image region) contains the µBL image header (initial stack pointer
+ * and entry point from trap.S), application descriptor, 256-byte-aligned mtvec
+ * trap vector table, code, read-only data, and .data initializers. RAM (DDR
+ * runtime region) contains .data, .bss, .noinit, and the stack at the top.
+ *
+ * µBL resides in SRAM. DDR retains .noinit across small-core resets, but not
+ * across full-chip resets, which retrain DDR and overwrite its contents.
+ */
+ENTRY(Reset_Handler)
+
+@MUCORE_MEMORY_INCLUDE@
+
+_estack = ORIGIN(RAM) + LENGTH(RAM);
+
+SECTIONS
+{
+    .text :
+    {
+        KEEP(*(.image_header))
+        KEEP(*(.app_descriptor))
+        . = ALIGN(256);
+        KEEP(*(.text.vectors))
+        *(.text.Reset_Handler)
+        *(.text .text.*)
+        . = ALIGN(8);
+    } > FLASH
+
+    .rodata :
+    {
+        . = ALIGN(8);
+        *(.rodata .rodata.*)
+        *(.srodata .srodata.*)
+        . = ALIGN(8);
+        PROVIDE_HIDDEN(__preinit_array_start = .);
+        KEEP(*(.preinit_array*))
+        PROVIDE_HIDDEN(__preinit_array_end = .);
+        . = ALIGN(8);
+        PROVIDE_HIDDEN(__init_array_start = .);
+        KEEP(*(SORT(.init_array.*)))
+        KEEP(*(.init_array*))
+        PROVIDE_HIDDEN(__init_array_end = .);
+        . = ALIGN(8);
+    } > FLASH
+
+    .data :
+    {
+        . = ALIGN(8);
+        _sdata = .;
+        *(.data .data.*)
+        *(.sdata .sdata.*)
+        . = ALIGN(8);
+        _edata = .;
+    } > RAM AT > FLASH
+    _sidata = LOADADDR(.data);
+
+    .bss (NOLOAD) :
+    {
+        . = ALIGN(8);
+        _sbss = .;
+        *(.bss .bss.*)
+        *(.sbss .sbss.*)
+        *(COMMON)
+        . = ALIGN(8);
+        _ebss = .;
+    } > RAM
+
+    .noinit (NOLOAD) :
+    {
+        . = ALIGN(8);
+        *(.noinit .noinit.*)
+        . = ALIGN(16);
+        _stack_limit = .;   /* lower bound for stack pointer checked in trap.S */
+    } > RAM
+
+    ._stack_reserve (NOLOAD) :
+    {
+        . = ALIGN(16);
+        . = . + _min_stack;
+        . = ALIGN(16);
+    } > RAM
+
+    ASSERT(_estack - _stack_limit >= _min_stack, "not enough RAM left for the stack")
+    ASSERT((_estack & 15) == 0, "the stack must be 16-byte aligned")
+
+    /DISCARD/ :
+    {
+        *(.fini_array*)
+        *(.riscv.attributes)
+        *(.comment)
+        *(.eh_frame*)
+    }
+}
