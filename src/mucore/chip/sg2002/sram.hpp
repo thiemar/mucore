@@ -74,8 +74,10 @@ ParkCounts park_counts();
 // FPU enabled. Because the two C906 cores are not hardware cache-coherent, any
 // DDR buffers passed through `arg` must be cleaned/invalidated explicitly using
 // mucore::cache helpers. Trapping jobs are aborted and reported as Poll::fault.
-// A running job delays restore() by up to 100 ms before escalating to a chip
-// reset.
+// A trap in µcore's DDR loop itself, outside any job, is recorded for
+// last_trap() and the loop restarts; a job posted but not yet started by then
+// is reported as Poll::fault. A running job delays restore() by up to 100 ms
+// before escalating to a chip reset.
 namespace big {
 
 enum class Poll : uint8_t { running, done, fault };

@@ -13,8 +13,9 @@
  *     rejoin, it atomically flushes and disables D-cache, restores µBL's CSRs
  *     and registers, invalidates I-cache, and returns to µBL.
  *
- * Traps during a job are recorded in the control block and restart the loop on
- * a clean stack; traps outside a job halt cleanly instead of looping forever.
+ * Every trap is recorded in the control block and restarts the loop on a clean
+ * stack, as µBL's own park loop does after a big-core trap. A job that was
+ * running, or posted and not yet started, is reported as faulted, not rerun.
  *
  * Control-block field offsets must match the static_asserts in sram.cpp.
  */
@@ -187,8 +188,9 @@ mucore_sg2002_big_enter:
     .size mucore_sg2002_big_enter, . - mucore_sg2002_big_enter
 
     /* Direct-mode mtvec handler (interrupts disabled): record trap metadata in
-     * mucore_sg2002_big_ctl and restart the loop if a job was running; halt if
-     * the loop itself trapped. */
+     * mucore_sg2002_big_ctl and restart the loop on a clean stack, whether a
+     * job or the loop itself trapped (s0, callee-saved, still holds the
+     * control block at 1:). */
     .balign 64
     .type mucore_sg2002_big_trap, @function
 mucore_sg2002_big_trap:
@@ -203,8 +205,5 @@ mucore_sg2002_big_trap:
     csrr a2, mepc
     csrr a3, mtval
     call mucore_sg2002_big_trapped
-    bnez a0, 1b
-3:
-    wfi
-    j 3b
+    j 1b
     .size mucore_sg2002_big_trap, . - mucore_sg2002_big_trap

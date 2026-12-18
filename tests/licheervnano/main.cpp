@@ -10,6 +10,8 @@
 //   i  print status report (reset cause, fault record, scheduler, float
 //      checks, big core, trained DDR geometry)
 //   j  run a job on the big C906 (via µBL park block or µcore DDR queue)
+//   k  big-core trap test on µcore's DDR queue (after 'm' or 't'): a job that
+//      traps, then a trap in the loop itself, each followed by a normal job
 //   m  vacate SRAM for the TPU (migrate big core to DDR, back up µBL)
 //   x  overwrite all 256 KiB of SRAM (after 'm') to verify reset restoration
 //   p  PLIC pending-register write semantics test
@@ -287,6 +289,69 @@ void run_big_job() {
   } else {
     out("big core: no answer after %lu us\r\n", static_cast<unsigned long>(us));
   }
+}
+
+// Jobs for big_traps(): one that traps on an illegal instruction, and one that
+// turns off the big core's T-Head instructions (MXSTATUS.THEADISAEE, bit 22)
+// and returns, so that the DDR loop's next cache operation, after it has
+// marked the job done, traps outside any job.
+uint64_t big_trap_job(uint64_t /*arg*/) {
+  __asm volatile("unimp");
+  return 0U;
+}
+
+uint64_t big_loop_trap_job(uint64_t value) {
+  __asm volatile("csrc 0x7c0, %0" ::"r"(uint64_t{1} << 22U) : "memory");
+  return value;
+}
+
+// Wait up to 1 s for the big core's job.
+sg::big::Poll wait_big(uint64_t* result) {
+  const uint64_t t0 = sg::timebase::now();
+  sg::big::Poll status = sg::big::Poll::running;
+  while ((status = sg::big::poll(result)) == sg::big::Poll::running &&
+         sg::timebase::now() - t0 < mucore::chip::time_hz) {
+  }
+  return status;
+}
+
+// µcore's DDR loop must survive a trap in a job (reported as a fault) and a
+// trap in the loop itself after a job (recorded, the job's result kept), and
+// take the next job each time.
+void big_traps() {
+  if (!sg::big::in_ddr()) {
+    out("big core traps: vacate the SRAM first (m)\r\n");
+    return;
+  }
+  unsigned failed = 0;
+  const auto check = [&failed](bool ok, const char* what) {
+    out("big core traps: %s %s\r\n", ok ? "PASS" : "FAIL", what);
+    if (!ok) failed++;
+  };
+  const auto next_job_runs = [] {
+    constexpr uint64_t kN = 1000U;
+    uint64_t sum = 0;
+    return sg::big::ready() && sg::big::run(big_job, kN) &&
+           wait_big(&sum) == sg::big::Poll::done && sum == big_job(kN);
+  };
+  uint64_t result = 0;
+  check(sg::big::ready() && sg::big::run(big_trap_job, 0U) &&
+            wait_big(&result) == sg::big::Poll::fault,
+        "a job that traps is reported as a fault");
+  const sg::big::Trap in_job = sg::big::last_trap();
+  check(in_job.mcause == 2U, "it trapped on the illegal instruction");
+  check(next_job_runs(), "the next job runs");
+  constexpr uint64_t kValue = 0x600DU;
+  check(sg::big::run(big_loop_trap_job, kValue) &&
+            wait_big(&result) == sg::big::Poll::done && result == kValue,
+        "a job followed by a trap in the loop keeps its result");
+  const sg::big::Trap in_loop = sg::big::last_trap();
+  check(in_loop.mcause == 2U && in_loop.mepc != in_job.mepc,
+        "the trap in the loop is recorded");
+  check(next_job_runs(), "the next job runs");
+  out("big core traps: %u failed; mepc %lx in the job, %lx in the loop\r\n",
+      failed, static_cast<unsigned long>(in_job.mepc),
+      static_cast<unsigned long>(in_loop.mepc));
 }
 
 // ---- SRAM vacation and overwrite test ---------------------------------------
@@ -682,9 +747,9 @@ void report() {
   } else {
     out("watchdog: off\r\n");
   }
-  out("keys: i report, j big-core job, m vacate SRAM, x overwrite SRAM, p "
-      "PLIC test, q PLIC probe, u PLIC level test, t TPU suite, f fault, r "
-      "reset, b µBL, w watchdog, h hang\r\n");
+  out("keys: i report, j big-core job, k big-core traps, m vacate SRAM, x "
+      "overwrite SRAM, p PLIC test, q PLIC probe, u PLIC level test, t TPU "
+      "suite, f fault, r reset, b µBL, w watchdog, h hang\r\n");
 }
 
 [[noreturn]] void take_fault() {
@@ -700,6 +765,9 @@ void on_key(int c) {
       break;
     case 'j':
       run_big_job();
+      break;
+    case 'k':
+      big_traps();
       break;
     case 'm':
       vacate_sram();

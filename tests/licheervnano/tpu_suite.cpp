@@ -14,6 +14,7 @@
 
 #include "mucore/arch/irq.hpp"
 #include "mucore/arch/riscv64/cache.hpp"
+#include "mucore/chip/sg2002/chip.hpp"
 #include "mucore/chip/sg2002/tpu/tpu.h"
 #include "mucore/chip/sg2002/tpu_port.hpp"
 #include "mucore/hal/platform.hpp"
@@ -3498,6 +3499,47 @@ void repeat(const char* name, unsigned jobs) {
   }
 }
 
+// Armed, with no TDMA work to raise the interrupt, the idle hook must still
+// return while the scheduler tick is off: it then bounds its wfi with a
+// one-shot timer compare a tick (1 ms) ahead, which must never be taken (no
+// late ticks once the tick restarts). Five calls, each timed.
+void armed_idle_without_tick() {
+  const char* const name = "armed idle, tick off";
+  if (!use(true, false)) return;
+  namespace timebase = mucore::sg2002::timebase;
+  const tpu_platform p = port::platform();
+  const uint32_t arms = port::counts().arms;
+  const uint32_t late = timebase::late_ticks();
+  mucore::irq::timer_enable(false);  // the scheduler tick stops
+  p.arm(p.user);
+  const bool armed = port::counts().arms != arms;
+  uint32_t longest = 0;
+  for (int i = 0; i < 5; ++i) {
+    const uint64_t t0 = platform::time_us();
+    p.idle(p.user);
+    longest =
+        std::max(longest, static_cast<uint32_t>(platform::time_us() - t0));
+  }
+  p.disarm(p.user);
+  timebase::start_tick();
+  const uint32_t late_now = timebase::late_ticks() - late;
+  char detail[80];
+  std::snprintf(detail, sizeof(detail), "longest of 5 waits; %u late ticks",
+                static_cast<unsigned>(late_now));
+  if (!armed) {
+    verdict(name, "probe", 0, "TDMA line pending: not armed");
+    ++g_probe;
+    return;
+  }
+  const bool ok = longest <= 1200U && late_now == 0U;
+  verdict(name, ok ? "PASS" : "FAIL", longest, detail);
+  if (ok) {
+    ++g_pass;
+  } else {
+    ++g_fail;
+  }
+}
+
 // Six independent 16 KiB tiles: load, double, store.  Serial waits order every
 // command after all of the other engine's; overlap only the dependent ones.
 void overlap() {
@@ -3877,6 +3919,7 @@ void run(const Io& io) {
   flush();
   if (use(true, true)) repeat("200 jobs armed, clocks kept", 200);
   if (use(true, false)) repeat("200 jobs armed, reset each", 200);
+  armed_idle_without_tick();
   (void)use(false, false);
   const port::Counts e = port::counts();
   out("tpu: TDMA interrupt: %u groups armed, %u taken, %u stale, %u "

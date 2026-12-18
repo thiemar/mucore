@@ -27,7 +27,9 @@
 // level-high sources on completion, source 52 is kept silenced at priority 0
 // (irq::silence) except between arm() and the first interrupt. A pending
 // request re-latched during ISR completion is drained unarmed on the next
-// arm() and counted in stale.
+// arm() and counted in stale. While armed, the idle hook sleeps in wfi for at
+// most 1 ms at a time: the scheduler tick wakes it, or, with the tick off, a
+// one-shot timer compare (irq::wait_masked), so tpu_wait() still times out.
 //
 // Main-loop use only, single context, with interrupts enabled.
 #pragma once

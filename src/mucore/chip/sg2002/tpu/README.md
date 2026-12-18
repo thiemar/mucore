@@ -129,7 +129,9 @@ Hardware characterization probes established the following behaviors beyond the 
   `tpu_port` therefore mutes source 52 at priority 0 (`irq::silence`) between groups (and via
   `port.disarm` on fault/reclaim) rather than disabling it, so completion from inside the ISR clears
   the PLIC gateway cleanly. When `Options::irq` is enabled and a TDMA-bearing group is armed,
-  `idle()` sleeps in a race-free `wfi` instead of busy-spinning.
+  `idle()` sleeps in a race-free `wfi` instead of busy-spinning. The 1 kHz scheduler tick wakes
+  it at least once a millisecond; with the tick off, `irq::wait_masked` arms a one-shot 1 ms timer
+  compare instead, so `tpu_wait` still reaches its deadline if the TDMA never signals.
 - **D-cache maintenance.** `tpu_port.cpp` performs per-64-byte-line `th.dcache.cpa` (`TPU_CLEAN`),
   `th.dcache.cipa` (`TPU_CLEAN_INVALIDATE`), and `th.dcache.ipa` (`TPU_INVALIDATE`) followed by
   `fence iorw, iorw` + `th.sync.s` when D-cache is active, and `batch.c` refuses to merge disjoint

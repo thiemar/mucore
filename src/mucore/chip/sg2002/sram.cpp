@@ -160,25 +160,24 @@ extern "C" __attribute__((used)) void mucore_sg2002_big_loop(
   }
 }
 
-// Invoked from big_core.S trap handler on a fresh stack. Returns 1 to restart
-// the job loop if a job was running, or 0 to halt if the loop itself trapped.
-extern "C" __attribute__((used)) uint32_t mucore_sg2002_big_trapped(
+// Invoked from big_core.S's trap handler on a fresh stack, which then restarts
+// the job loop. A job still outstanding when the core trapped (running, or
+// posted and not yet started when the loop itself trapped) is reported to the
+// small core as faulted rather than run again; a trap with none outstanding is
+// only recorded.
+extern "C" __attribute__((used)) void mucore_sg2002_big_trapped(
     volatile BigCtl* c, uint64_t mcause, uint64_t mepc, uint64_t mtval) {
   c->traps = c->traps + 1U;
   c->mcause = mcause;
   c->mepc = mepc;
   c->mtval = mtval;
-  if (c->state != MUBL_SG2002_BIG_BUSY) {
-    c->loop = kLoopLeaving;
-    mucore::cache::dcache_clean(&c->loop, mucore::cache::kLineBytes);
-    return 0U;
-  }
   mucore::cache::dcache_invalidate(&c->cmd, mucore::cache::kLineBytes);
-  c->jobs = c->jobs + 1U;
-  c->state = MUBL_SG2002_BIG_FAULT_;
-  c->ack_seq = c->req_seq;
+  if (c->state == MUBL_SG2002_BIG_BUSY || c->ack_seq != c->req_seq) {
+    c->jobs = c->jobs + 1U;
+    c->state = MUBL_SG2002_BIG_FAULT_;
+    c->ack_seq = c->req_seq;
+  }
   mucore::cache::dcache_clean(&c->loop, mucore::cache::kLineBytes);
-  return 1U;
 }
 
 // ---- Small-core side --------------------------------------------------------

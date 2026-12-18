@@ -299,6 +299,23 @@ void timer_enable(bool on) {
   }
 }
 
+void wait_masked(uint64_t max_ticks) {
+  uint64_t mie = 0;
+  __asm volatile("csrr %0, mie" : "=r"(mie));
+  const bool timer_on = (mie & kMtie) != 0U;
+  if (!timer_on) {
+    uint64_t now = 0;
+    __asm volatile("rdtime %0" : "=r"(now));
+    timer_set_compare(now + max_ticks);
+    timer_enable(true);
+  }
+  __asm volatile("wfi" ::: "memory");
+  if (!timer_on) {
+    timer_enable(false);
+    timer_set_compare(~uint64_t{0});
+  }
+}
+
 void set_soft_handler(SoftHandler handler) {
   soft_handler = handler;
   mmio::fence();

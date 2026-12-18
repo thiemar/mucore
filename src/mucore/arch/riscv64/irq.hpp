@@ -59,6 +59,13 @@ void set_timer_handler(Handler handler);
 void timer_set_compare(uint64_t time);
 void timer_enable(bool on);
 
+// Wait for an interrupt with machine interrupts masked by the caller
+// (mstatus.MIE clear): wfi returns once an interrupt enabled in mie is pending,
+// to be taken when the caller unmasks. With the CLINT timer interrupt off (no
+// scheduler tick), a one-shot compare `max_ticks` ahead bounds the wait; it is
+// disarmed again before returning, so it is never taken.
+void wait_masked(uint64_t max_ticks);
+
 // Software-pended work dispatched via the CLINT software interrupt. The handler
 // executes with interrupts masked, receives the interrupted PLIC threshold,
 // runs pending items above that threshold via run_at(), and returns a bitmask

@@ -30,3 +30,10 @@ mucore_add_firmware(
         "${CMAKE_CURRENT_SOURCE_DIR}/main.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/tpu_suite.cpp"
 )
+
+# The TPU suite is most of the image: build it for size (about 33 KiB less than
+# at -O2) so the app fits µBL's 160 KiB SRAM staging window
+# (MUBL_SG2002_STAGE_SIZE) in licheervnano_bringup-fip.bin. The driver it times
+# stays at -O2.
+set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/tpu_suite.cpp"
+    PROPERTIES COMPILE_OPTIONS "-Os")

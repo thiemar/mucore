@@ -33,11 +33,14 @@ constexpr int kTdmaIrq = 52;
 // Wait window in arm() for a previously latched request to reach on_tdma_irq()
 // (measured interrupt latency is ~2.2 us on the small C906).
 constexpr uint32_t kStaleWaitUs = 10U;
+// Longest armed wfi in idle() when the scheduler tick is off (one tick).
+constexpr uint64_t kIdleWakeTicks = uint64_t{1000U} * ticks_per_us;
 
 struct Port {
   Options options;
   bool open = false;
-  bool clocked = false;    // keep_clocked: initial claim gated and reset TPU
+  bool clocked = false;    // clock gates on since prepare(); to be restored
+  bool primed = false;     // keep_clocked: clocked and reset for later claims
   bool in_flight = false;  // claimed by prepare(), not yet released
   bool request_at_open = false;
   uint32_t initial_gates = 0;
@@ -111,13 +114,15 @@ bool prepare(void* /*user*/) {
     ++g.counts.refused;
     return false;
   }
-  if (!g.options.keep_clocked || !g.clocked) {
+  if (!g.options.keep_clocked || !g.primed) {
     gates_on();
+    g.clocked = true;
     if (!reset_pulse()) {
       gates_restore();
+      g.clocked = false;
       return false;
     }
-    g.clocked = true;
+    g.primed = true;
   }
   g.in_flight = true;
   ++g.counts.claims;
@@ -138,6 +143,7 @@ void release(void* /*user*/) {
   if (!g.options.keep_clocked) {
     gates_restore();
     g.clocked = false;
+    g.primed = false;
   }
 }
 
@@ -188,12 +194,13 @@ uint32_t ticks(void* /*user*/) { return static_cast<uint32_t>(now()); }
 void idle(void* /*user*/) {
   if (g.options.irq && g_armed.load(std::memory_order_relaxed)) {
     // Mask interrupts around the g_armed check so a completion IRQ cannot slip
-    // in before wfi; RISC-V wfi still wakes on pending enabled interrupts
-    // (either TDMA completion or the 1 kHz CLINT timer tick).
+    // in before wfi, which still wakes on the TDMA completion, on the 1 kHz
+    // scheduler tick or, with the tick off, on a one-shot compare a tick
+    // ahead, so tpu_wait() keeps checking its deadline if TDMA never finishes.
     uint64_t mstatus = 0;
     __asm volatile("csrrci %0, mstatus, 8" : "=r"(mstatus)::"memory");
     if (g_armed.load(std::memory_order_relaxed)) {
-      __asm volatile("wfi" ::: "memory");
+      irq::wait_masked(kIdleWakeTicks);
     }
     if ((mstatus & 8U) != 0U) {
       __asm volatile("csrsi mstatus, 8" ::: "memory");
@@ -256,7 +263,9 @@ bool quiesce(void* /*ctx*/, bool wait) {
   // Allow any final SRAM writes to settle before handing SRAM back.
   wait_us(20U);
   sync();
-  g.clocked = false;  // force full clock/reset setup on next claim
+  // Force full clock/reset setup on the next claim; the gates stay on, so
+  // release() or close() still restores them.
+  g.primed = false;
   // For temporary handoff accesses (wait == true), release resets so polls
   // observe idle engines; before platform reset (wait == false), hold reset.
   if (wait) {
@@ -299,6 +308,7 @@ Status open(const Options& options) {
   g.options = options;
   g.initial_gates = mmio::read(kClockGates) & kGates;
   g.clocked = false;
+  g.primed = false;
   g.in_flight = false;
   sram::set_user(quiesce, nullptr);
   // Keep source 52 silenced until arm(); the line may already be pending.
@@ -321,6 +331,7 @@ bool close() {
     gates_restore();
     g.clocked = false;
   }
+  g.primed = false;
   sram::set_user(nullptr, nullptr);
   g.open = false;
   return sram::restore();
@@ -330,12 +341,17 @@ bool set_options(const Options& options) {
   if (!g.open || g.in_flight || options.drain_us < TPU_DRAIN_READS) {
     return false;
   }
-  // Restore clock gates immediately when disabling keep_clocked.
-  if (g.options.keep_clocked && !options.keep_clocked) gates_restore();
+  // Restore clock gates kept on by keep_clocked as soon as it is disabled.
+  if (g.clocked && !options.keep_clocked) {
+    gates_restore();
+    g.clocked = false;
+  }
   const uint32_t vacate_us = g.options.vacate_us;
   g.options = options;
   g.options.vacate_us = vacate_us;  // applies to open() only
-  g.clocked = false;                // force clock/reset setup on next claim
+  // Force clock/reset setup on the next claim. Gates still kept on stay owned
+  // (clocked), so close() restores them.
+  g.primed = false;
   return true;
 }
 
