@@ -5,7 +5,8 @@
  *           hold µBL's handoff block and stay untouched
  *   AXI     DMA buffers (first @MUCORE_DMA_SIZE@ bytes, non-cacheable via MPU) and
  *           large buffers (.axi_bss), plus .noinit fault records
- *   ITCM    code copied at startup (.itcm_text): the tick path
+ *   ITCM    code copied at startup (.itcm_text): the tick interrupt and the scheduler, so that
+ *           a cache miss does not delay them
  */
 ENTRY(Reset_Handler)
 
@@ -30,6 +31,17 @@ SECTIONS
         . = ALIGN(4);
     } > FLASH
 
+    /* Ahead of .text, which would take the scheduler's functions otherwise. */
+    .itcm_text : ALIGN(4)
+    {
+        _stext_itcm = .;
+        *(.itcm_text .itcm_text.*)
+        *(.text._ZN6mucore5sched*)   /* mucore::sched: tick, release, group entry */
+        . = ALIGN(4);
+        _etext_itcm = .;
+    } > ITCM AT > FLASH
+    _sitcm = LOADADDR(.itcm_text);
+
     .text :
     {
         *(.text .text.*)
@@ -45,15 +57,6 @@ SECTIONS
     .preinit_array : { PROVIDE_HIDDEN(__preinit_array_start = .); KEEP(*(.preinit_array*)) PROVIDE_HIDDEN(__preinit_array_end = .); } > FLASH
     .init_array : { PROVIDE_HIDDEN(__init_array_start = .); KEEP(*(SORT(.init_array.*))) KEEP(*(.init_array*)) PROVIDE_HIDDEN(__init_array_end = .); } > FLASH
     .fini_array : { KEEP(*(SORT(.fini_array.*))) KEEP(*(.fini_array*)) } > FLASH
-
-    .itcm_text : ALIGN(4)
-    {
-        _stext_itcm = .;
-        *(.itcm_text .itcm_text.*)
-        . = ALIGN(4);
-        _etext_itcm = .;
-    } > ITCM AT > FLASH
-    _sitcm = LOADADDR(.itcm_text);
 
     .data : ALIGN(4)
     {
