@@ -121,6 +121,50 @@ void test_ping_pong_and_fault_injection() {
   CHECK(!flash_store::load(flash, loaded));
 }
 
+// Fails every erase after the first `budget`, as a power loss would.
+class FlakyFlash : public mucore::host::MemoryFlash {
+ public:
+  using MemoryFlash::MemoryFlash;
+  bool erase_page(size_t page) override {
+    if (budget == 0) return false;
+    budget--;
+    return MemoryFlash::erase_page(page);
+  }
+  unsigned budget = 1000;
+};
+
+void test_interrupted_erase_keeps_current_settings() {
+  using namespace mucore;
+
+  for (size_t pages = 2; pages <= 4; pages++) {
+    // Leave the newest record on each page in turn.
+    for (int saves = static_cast<int>(pages);
+         saves < 2 * static_cast<int>(pages); saves++) {
+      for (unsigned budget = 0; budget < pages; budget++) {
+        FlakyFlash flash(2048, pages);
+        TestRecord rec = TestRecord::defaults();
+        for (int i = 0; i < saves; i++) {
+          rec.value = 20 + i;
+          CHECK(flash_store::save(flash, rec));
+        }
+        const int current = rec.value;
+
+        flash.budget = budget;
+        CHECK(!flash_store::erase(flash, rec));
+        CHECK(rec.value == current);
+        TestRecord loaded{};
+        CHECK(flash_store::load(flash, loaded));
+        CHECK(loaded.value == current);
+
+        flash.budget = 1000;
+        CHECK(flash_store::erase(flash, rec));
+        CHECK(rec.value == TestRecord::defaults().value);
+        CHECK(!flash_store::load(flash, loaded));
+      }
+    }
+  }
+}
+
 void test_seq_wraparound_and_multi_page() {
   using namespace mucore;
 
@@ -170,6 +214,7 @@ void test_seq_wraparound_and_multi_page() {
 int main() {
   test_crc32_vectors();
   test_ping_pong_and_fault_injection();
+  test_interrupted_erase_keeps_current_settings();
   test_seq_wraparound_and_multi_page();
   return test::result();
 }
