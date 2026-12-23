@@ -20,6 +20,7 @@
 #include <cstdint>
 
 #include "mucore/arch/riscv64/cache.hpp"
+#include "mucore/arch/riscv64/time.hpp"
 #include "mucore/chip/sg2002/chip.hpp"
 
 namespace {
@@ -112,11 +113,7 @@ namespace {
 
 volatile BigCtl* ctl() { return &mucore_sg2002_big_ctl; }
 
-uint64_t now() {
-  uint64_t t = 0;
-  __asm volatile("rdtime %0" : "=r"(t));
-  return t;
-}
+uint64_t now() { return mucore::riscv64::time(); }
 
 }  // namespace
 
