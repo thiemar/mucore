@@ -30,7 +30,8 @@ enum class Status : uint8_t {
   no_ddr,       // µBL reported no usable DDR
   big_busy,     // big core did not become idle before timeout
   big_fault,    // migration job trapped on the big core
-  big_timeout,  // big core did not enter the DDR loop before timeout
+  big_timeout,  // big core did not enter the DDR loop before timeout; it will
+                // return to µBL's loop, and vacate() may be tried again
   copy_error,   // SRAM backup readback verification failed
   restoring,    // a failed restore() must be finished first
 };
@@ -39,6 +40,9 @@ const char* status_name(Status s);
 
 // Migrate the big core to DDR and back up µBL's SRAM regions. Once this
 // returns Status::ok, SRAM is available to a single user (TPU) until restore().
+// timeout_us covers the wait for the big core's current job. Moving the big
+// core, which takes microseconds, has at least 1 ms of its own, and up to 1 ms
+// more to be called off if it fails.
 Status vacate(uint32_t timeout_us);
 bool vacated();  // true while SRAM is available to its user
 

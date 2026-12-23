@@ -88,11 +88,10 @@ static_assert(sizeof(ParkJob) == 64, "ParkJob spans one cache line");
 constexpr uint32_t kCmdRejoin = 0x4E494F4AU;    // "JOIN"
 constexpr uint32_t kLoopServing = 0x56524553U;  // "SERV"
 constexpr uint32_t kLoopLeaving = 0x45564145U;  // "EAVE"
-// Return value passed back to µBL's poll loop on rejoin (REJOINED, "RJOIN").
-constexpr uint64_t kRejoined = 0x4E494F4A52ULL;
 
 constexpr uint64_t kTicksPerUs = mucore::chip::time_hz / 1000000U;
 constexpr uint64_t kPollTicks = 2U * kTicksPerUs;         // 2 us poll interval
+constexpr uint64_t kEnterTicks = 1000U * kTicksPerUs;     // 1 ms
 constexpr uint64_t kRejoinTicks = 100000U * kTicksPerUs;  // 100 ms
 
 }  // namespace
@@ -307,20 +306,25 @@ void save_outcome() {
   g_outcome = Outcome::saved;
 }
 
-// Signal the DDR big-core loop to rejoin µBL's SRAM loop and wait until the
-// park block reports completion or fault.
-bool rejoin_big() {
+// True if µBL's queue can take a job, for use while µBL is in the SRAM. The job
+// that moved the big core has then ended, whatever has replaced its result
+// since, so a big core that was leaving the DDR loop is back.
+bool ubl_ready() {
+  if (!mubl_sg2002_big_ready()) return false;
+  g_moved = false;
+  return true;
+}
+
+// Signal the DDR big-core loop to rejoin µBL's SRAM loop and wait until it has.
+bool rejoin_big(uint64_t wait_ticks) {
   volatile BigCtl* c = ctl();
   c->cmd = kCmdRejoin;
   cache::dcache_clean(&c->cmd, cache::kLineBytes);
-  const uint64_t until = now() + kRejoinTicks;
-  for (;;) {
-    uint64_t result = 0;
-    const int st = mubl_sg2002_big_poll(&result);
-    if (st == MUBL_SG2002_BIG_FAULT) return true;
-    if (st == MUBL_SG2002_BIG_DONE && result == kRejoined) return true;
+  const uint64_t until = now() + wait_ticks;
+  while (!ubl_ready()) {
     if (now() >= until) return false;
   }
+  return true;
 }
 
 // Stop the SRAM user and write µBL's regions back. g_vacated ends here: a later
@@ -371,12 +375,12 @@ const char* status_name(Status s) {
 Status vacate(uint32_t timeout_us) {
   if (g_unfinished) return Status::restoring;
   if (g_vacated) return Status::ok;
-  if (g_moved) return Status::big_timeout;  // previous migration timed out
   const mubl::Sg2002Ddr d = mubl::sg2002_ddr();
   if (!d) return Status::no_ddr;
   const uint64_t until = now() + uint64_t{timeout_us} * kTicksPerUs;
-  while (!mubl_sg2002_big_ready()) {
-    if (now() >= until) return Status::big_busy;
+  while (!ubl_ready()) {
+    // Still moved: an earlier vacate() gave up on it and asked it to return.
+    if (now() >= until) return g_moved ? Status::big_timeout : Status::big_busy;
   }
   g_ddr = d;
   g_counts = live_counts();
@@ -404,6 +408,9 @@ Status vacate(uint32_t timeout_us) {
     g_moved = false;
     return Status::big_busy;
   }
+  // The wait for an idle big core may have used up the caller's time.
+  const uint64_t least = now() + kEnterTicks;
+  const uint64_t enter_until = until > least ? until : least;
   for (;;) {
     cache::dcache_invalidate(&c->loop, cache::kLineBytes);
     if (c->loop == kLoopServing) break;
@@ -412,9 +419,8 @@ Status vacate(uint32_t timeout_us) {
       g_saved_trap = ubl_trap();
       return Status::big_fault;
     }
-    if (now() >= until) {
-      c->cmd = kCmdRejoin;  // request immediate return if the job starts late
-      cache::dcache_clean(&c->cmd, cache::kLineBytes);
+    if (now() >= enter_until) {
+      rejoin_big(kEnterTicks);  // it leaves at once if it starts late
       return Status::big_timeout;
     }
   }
@@ -422,7 +428,7 @@ Status vacate(uint32_t timeout_us) {
   for (Part& p : g_parts) {
     take_copy(p);
     if (!same(p)) {
-      if (rejoin_big()) g_moved = false;
+      rejoin_big(kRejoinTicks);
       return Status::copy_error;
     }
   }
@@ -440,13 +446,12 @@ void set_user(Quiesce quiesce, void* ctx) {
 }
 
 bool restore() {
-  if (!g_moved) return true;
+  if (!g_moved && !g_unfinished) return true;
   if (g_restoring) return false;
   g_restoring = true;
-  const bool done = put_ubl_back() && rejoin_big();
+  const bool done = put_ubl_back() && (!g_moved || rejoin_big(kRejoinTicks));
   g_restoring = false;
   if (!done) return false;
-  g_moved = false;
   g_unfinished = false;
   return true;
 }
@@ -462,7 +467,7 @@ namespace big {
 bool in_ddr() { return g_vacated; }
 
 bool ready() {
-  if (!g_vacated) return mubl_sg2002_big_ready();
+  if (!g_vacated) return ubl_ready();
   const volatile BigCtl* c = ctl();
   cache::dcache_invalidate(&c->loop, cache::kLineBytes);
   return c->loop == kLoopServing && c->ack_seq == g_req_seq;
@@ -470,7 +475,7 @@ bool ready() {
 
 bool run(Job job, uint64_t arg) {
   if (!g_vacated) {
-    if (!mubl_sg2002_big_ready()) return false;
+    if (!ubl_ready()) return false;
     mucore_sg2002_park_job.entry = reinterpret_cast<uintptr_t>(job);
     mucore_sg2002_park_job.arg = arg;
     cache::dcache_clean(&mucore_sg2002_park_job, sizeof(ParkJob));

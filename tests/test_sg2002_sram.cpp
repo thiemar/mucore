@@ -232,6 +232,46 @@ void test_outcomes() {
   CHECK(job_runs());
 }
 
+// A vacate() that gives up on a slow big core can be repeated, and does not
+// stop restore() from working.
+void test_vacate_timeout() {
+  // No time to spare for the big core's current job, but it has none.
+  CHECK(sram::vacate(0U) == sram::Status::ok);
+  CHECK(sram::restore() && job_runs());
+  CHECK(big::run(run_for_us, 100U));
+  CHECK(sram::vacate(0U) == sram::Status::big_busy);
+  CHECK(finish(nullptr) == big::Poll::done);
+
+  // Slow, but back before vacate() returns.
+  big_stall_us = 1500U;
+  CHECK(sram::vacate(0U) == sram::Status::big_timeout);
+  CHECK(!sram::vacated() && !big::in_ddr() && big::ready());
+  CHECK(sram::vacate(0U) == sram::Status::ok);
+  CHECK(sram::restore() && ubl_intact() && job_runs());
+
+  // Slower: the next vacate() waits for it, for as long as it may.
+  big_stall_us = 5000U;
+  CHECK(sram::vacate(0U) == sram::Status::big_timeout);
+  CHECK(!big::ready());
+  CHECK(sram::vacate(100U) == sram::Status::big_timeout);
+  CHECK(sram::vacate(10000U) == sram::Status::ok);
+  CHECK(sram::restore() && ubl_intact() && job_runs());
+
+  // Back later, and its result replaced by another job's.
+  big_stall_us = 5000U;
+  CHECK(sram::vacate(0U) == sram::Status::big_timeout);
+  wait_us(5000U);
+  CHECK(job_runs());
+  CHECK(sram::restore() && ubl_intact() && job_runs());
+  CHECK(sram::vacate(1000U) == sram::Status::ok);
+  CHECK(sram::restore() && job_runs());
+
+  // restore() waits for it too.
+  big_stall_us = 5000U;
+  CHECK(sram::vacate(0U) == sram::Status::big_timeout);
+  CHECK(sram::restore() && big::ready());
+}
+
 bool user_stops = false;
 bool stop_user(void* /*ctx*/, bool /*wait*/) { return user_stops; }
 
@@ -261,6 +301,7 @@ void test_unfinished_restore() {
   uint64_t result = 0;
   CHECK(finish(&result, 100000U) == big::Poll::done && result == 150000U);
   wait_us(10U);
+  CHECK(job_runs());  // on µBL's queue
   CHECK(!sram::vacated());
   CHECK(sram::vacate(1000U) == sram::Status::restoring);
   CHECK(sram::restore());
@@ -316,6 +357,7 @@ int main() {
   if (pthread_create(&thread, nullptr, big_core, nullptr) != 0) return 1;
   test_handover();
   test_outcomes();
+  test_vacate_timeout();
   test_unfinished_restore();
   return test::result();
 }
