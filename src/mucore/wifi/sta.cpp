@@ -25,6 +25,21 @@ bool mac_equal(const uint8_t a[6], const uint8_t b[6]) {
 
 bool is_multicast_mac(const uint8_t a[6]) { return (a[0] & 0x01U) != 0U; }
 
+// Last packet number the AP had used with the GTK, from the Key RSC field: a
+// 48-bit little-endian PN in 8 bytes. Some APs fill the field in the wrong byte
+// order or leave junk in the spare bytes; as in wpa_supplicant, such values
+// (which would need more than 2^40 frames sent) count as 0, because taking them
+// at face value would reject every broadcast frame until the next GTK.
+uint64_t group_rsc_to_pn(const uint8_t key_rsc[8]) {
+  if (key_rsc[6] != 0U || key_rsc[7] != 0U ||
+      (key_rsc[5] != 0U && key_rsc[0] == 0U)) {
+    return 0ULL;
+  }
+  uint64_t pn = 0ULL;
+  for (size_t i = 6U; i-- > 0U;) pn = (pn << 8) | key_rsc[i];
+  return pn;
+}
+
 }  // namespace
 
 WifiSta::WifiSta(hal::WifiMac& mac, crypto::Aes128BlockFn aes_fn)
@@ -80,7 +95,8 @@ void WifiSta::reset_connection_state() {
   eth_rx_.clear();
 }
 
-bool WifiSta::install_gtk_if_changed(const GtkInfo& gtk) {
+bool WifiSta::install_gtk_if_changed(const GtkInfo& gtk,
+                                     const uint8_t key_rsc[8]) {
   if (gtk.key_id >= 4U) return false;
   if (gtk_valid_[gtk.key_id] &&
       crypto::ct_equal(gtk_[gtk.key_id], gtk.key, 16U)) {
@@ -88,7 +104,9 @@ bool WifiSta::install_gtk_if_changed(const GtkInfo& gtk) {
   }
   std::memcpy(gtk_[gtk.key_id], gtk.key, 16U);
   gtk_valid_[gtk.key_id] = true;
-  std::memset(rx_pn_gtk_[gtk.key_id], 0, sizeof(rx_pn_gtk_[gtk.key_id]));
+  // Broadcasts sent under this GTK before we got it are replays to us.
+  const uint64_t pn = group_rsc_to_pn(key_rsc);
+  for (uint64_t& last_pn : rx_pn_gtk_[gtk.key_id]) last_pn = pn;
   return true;
 }
 
@@ -377,7 +395,7 @@ void WifiSta::handle_eapol(const uint8_t* eapol, size_t eapol_len,
 
       GtkInfo gtk{};
       if (extract_gtk_kde(unwrapped, unwrapped_len, gtk)) {
-        (void)install_gtk_if_changed(gtk);
+        (void)install_gtk_if_changed(gtk, kf.key_rsc);
       }
 
       last_eapol_replay_ = kf.replay_counter;
@@ -437,7 +455,7 @@ void WifiSta::handle_eapol(const uint8_t* eapol, size_t eapol_len,
 
       GtkInfo gtk{};
       if (extract_gtk_kde(unwrapped, unwrapped_len, gtk)) {
-        (void)install_gtk_if_changed(gtk);
+        (void)install_gtk_if_changed(gtk, kf.key_rsc);
       }
 
       last_eapol_replay_ = kf.replay_counter;
@@ -473,7 +491,7 @@ void WifiSta::handle_eapol(const uint8_t* eapol, size_t eapol_len,
 
     // Preserve the GTK receive replay watermark when acknowledging a Group M1
     // retry carrying an already-installed GTK (KRACK-safe).
-    if (install_gtk_if_changed(gtk)) {
+    if (install_gtk_if_changed(gtk, kf.key_rsc)) {
       stats_.gtk_rotations++;
     }
     last_eapol_replay_ = kf.replay_counter;

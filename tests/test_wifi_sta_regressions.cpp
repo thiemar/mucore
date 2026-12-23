@@ -378,6 +378,50 @@ void test_mac_retries_are_deduplicated() {
   CHECK(w.mac.tx_len == 1U);
 }
 
+// Broadcasts captured before we joined must not be accepted afterwards: the Key
+// RSC sent with the GTK is where its replay window starts.
+void test_group_replay_window_starts_at_rsc() {
+  Link l;
+  l.connect_wpa2(1000ULL);
+  const uint8_t payload[8] = "ARP";
+  const auto bcast = [&](uint64_t pn) {
+    return l.encrypt_gtk(Link::data(kBroadcast, kPeer, kEtherTypeArp, payload,
+                                    sizeof(payload), 40U),
+                         pn);
+  };
+  l.deliver(bcast(5U));
+  l.deliver(bcast(1000U));
+  CHECK(l.recv() == 0U);
+  CHECK(l.sta.stats().replay_drop == 2U);
+  l.deliver(bcast(1001U));
+  CHECK(l.recv() == 14U + sizeof(payload));
+
+  // Group Key Handshake: a new GTK starts from the RSC sent with it, and a
+  // repeat of the message with the same GTK leaves the window alone.
+  l.gtk[0] = 0x70U;
+  l.deliver(l.encrypt_ptk(
+      l.key_message(kGroupM1Info, 3U, nullptr, l.ptk, 41U, 50U), 60U));
+  CHECK(l.sta.stats().gtk_rotations == 1U);
+  l.deliver(bcast(50U));
+  CHECK(l.recv() == 0U);
+  l.deliver(bcast(55U));
+  CHECK(l.recv() == 14U + sizeof(payload));
+  l.deliver(l.encrypt_ptk(
+      l.key_message(kGroupM1Info, 4U, nullptr, l.ptk, 42U, 50U), 61U));
+  CHECK(l.sta.stats().gtk_rotations == 1U);
+  l.deliver(bcast(55U));
+  CHECK(l.recv() == 0U);
+
+  // An RSC in the wrong byte order must not leave us deaf to broadcasts.
+  Link swapped;
+  swapped.connect_wpa2(0x050000000000ULL);
+  swapped.deliver(
+      swapped.encrypt_gtk(Link::data(kBroadcast, kPeer, kEtherTypeArp, payload,
+                                     sizeof(payload), 40U),
+                          6U));
+  CHECK(swapped.recv() == 14U + sizeof(payload));
+}
+
 }  // namespace
 
 int main() {
@@ -385,5 +429,6 @@ int main() {
   test_forged_cleartext_m1_during_rekey();
   test_fragments_are_dropped();
   test_mac_retries_are_deduplicated();
+  test_group_replay_window_starts_at_rsc();
   return test::result();
 }
