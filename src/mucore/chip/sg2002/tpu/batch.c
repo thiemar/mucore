@@ -483,16 +483,14 @@ int tpui_emit_tiu(tpu_context *ctx, const uint32_t logical[28],
   }
   /* Emit four-word blocks in hardware wire order 6, 1, 2, 3, 4, 5, 0, tagging
    * word 3 of each block with its logical block index. */
-  for (unsigned i = 0; i < 28; ++i) {
-    const unsigned wire = i < 4u ? i + 24u : (i >= 24u ? i - 24u : i);
-    uint32_t val = logical[i];
-    if (i == 0)
-      val = (val & ~TIU_END) | TIU_CMD_EN | TIU_CMD_ID_EN;
-    else if (i == 1)
-      val = (wait << 16) | id;
-    else if ((i & 3u) == 3u)
-      val = (val & 0x0fffffffu) | ((i / 4u) << 28);
-    tpui_put32(cmd + (size_t)wire * 4u, val);
+  for (unsigned k = 0; k < 7; ++k) {
+    const uint32_t *in = &logical[(size_t)k * 4u];
+    unsigned char *out = cmd + (size_t)(k == 0 ? 6u : (k == 6 ? 0u : k)) * 16u;
+    tpui_put32(out,
+               k ? in[0] : (in[0] & ~TIU_END) | TIU_CMD_EN | TIU_CMD_ID_EN);
+    tpui_put32(out + 4, k ? in[1] : (wait << 16) | id);
+    tpui_put32(out + 8, in[2]);
+    tpui_put32(out + 12, (in[3] & 0x0fffffffu) | (k << 28));
   }
   ++g->nt;
   ++ctx->nt;
