@@ -20,6 +20,9 @@ class WifiMac : public hal::WifiMac {
   static constexpr size_t kRxDmaBufBytes = 1600;
   static constexpr size_t kRxQueueDepth = 8;
   static constexpr size_t kTxQueueDepth = 8;
+  // Transmissions of a unicast frame before it counts as failed (802.11's
+  // default short retry limit).
+  static constexpr uint8_t kTxMaxAttempts = 7;
 
   explicit WifiMac(hal::FlashStorage* phy_cal_flash = nullptr,
                    int8_t max_tx_power_qdbm = 80,
@@ -90,7 +93,9 @@ class WifiMac : public hal::WifiMac {
   void recycle_rx_head();
   void drain_rx_dma(bool& wake);
   void kick_tx();
-  void start_tx_slot(const TxPacket& pkt);
+  void start_tx(const TxPacket& pkt);
+  void arm_tx_slot();
+  void finish_tx(bool ok);
   void handle_tx_irq(uint32_t cause, bool& wake);
 
   hal::FlashStorage* phy_cal_flash_;
@@ -111,6 +116,11 @@ class WifiMac : public hal::WifiMac {
   // Single active TX DMA descriptor + static buffer for hardware TX slot 4.
   DmaDesc tx_desc_{};
   alignas(4) uint8_t tx_active_buf_[max_mpdu_bytes + 4]{};
+  uint16_t tx_len_ = 0;
+  hal::WifiTxRate tx_rate_ = hal::WifiTxRate::g_6m;
+  bool tx_wait_ack_ = false;
+  uint8_t tx_attempts_ = 0;
+  uint32_t tx_rng_ = 1U;  // backoff generator state, never 0
   std::atomic<bool> tx_in_flight_{false};
   std::atomic<uint32_t> tx_since_pwctrl_{0};
 

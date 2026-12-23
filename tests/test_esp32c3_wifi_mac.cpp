@@ -33,8 +33,9 @@ constexpr uint32_t kTxErrorClear = 0x60033CA4U;
 constexpr uint32_t kTxErrorStatus = 0x60033CA8U;
 constexpr uint32_t kTxDoneClear = 0x60033CACU;
 constexpr uint32_t kTxDoneStatus = 0x60033CB0U;
-constexpr uint32_t kTxPlcp0 = 0x60033D08U;  // slot 4
-constexpr uint32_t kTxPmd = 0x60034320U;    // slot 4
+constexpr uint32_t kTxSlotCfg = 0x60033D04U;  // slot 4
+constexpr uint32_t kTxPlcp0 = 0x60033D08U;    // slot 4
+constexpr uint32_t kTxPmd = 0x60034320U;      // slot 4
 
 constexpr uint32_t kRxIrq = 0x00004000U;
 constexpr uint32_t kTxDoneIrq = 0x00000080U;
@@ -209,6 +210,49 @@ void test_tx_in_order() {
   mac.close();
 }
 
+// Unicast frames that are not acknowledged are sent again, marked as retries,
+// up to a limit; the frames behind them wait their turn.
+void test_tx_retries_until_acked() {
+  WifiMac& mac = fresh_mac();
+  CHECK(send(mac, 1U));
+  CHECK(send(mac, 2U));
+  uint32_t backoff_seen = 0U;
+  for (int i = 0; i < 3; i++) {
+    CHECK(g_hw.tx_frame[39] == 1U);
+    CHECK((g_hw.tx_frame[1] & 0x08U) == (i == 0 ? 0x00U : 0x08U));
+    const uint32_t backoff = (reg(kTxSlotCfg) >> 12) & 0x3FFU;
+    if (i == 0) CHECK(backoff == 7U);
+    if (i > 0) CHECK(backoff < (16U << (i - 1)));
+    backoff_seen |= backoff;
+    tx_finish(false);
+  }
+  CHECK(backoff_seen != 0U);
+  CHECK(mac.tx_fail_count() == 0U);
+  CHECK(g_hw.tx_frame[39] == 1U);
+  tx_finish(true);
+  CHECK(mac.tx_done_count() == 1U);
+
+  // The next frame starts afresh. Nobody acknowledges it: given up on after
+  // kTxMaxAttempts, and counted once.
+  const uint32_t before = g_hw.tx_starts;
+  CHECK(g_hw.tx_frame[39] == 2U && (g_hw.tx_frame[1] & 0x08U) == 0U);
+  unsigned attempts = 0U;
+  while (g_hw.tx_active && attempts < 20U) {
+    tx_finish(false);
+    attempts++;
+  }
+  CHECK(attempts == WifiMac::kTxMaxAttempts);
+  CHECK(g_hw.tx_starts == before + WifiMac::kTxMaxAttempts - 1U);
+  CHECK(mac.tx_fail_count() == 1U);
+
+  // Frames that expect no ACK are not repeated.
+  CHECK(send(mac, 3U, false));
+  tx_finish(false);
+  CHECK(!g_hw.tx_active);
+  CHECK(mac.tx_fail_count() == 2U);
+  mac.close();
+}
+
 // A frame larger than one DMA buffer, which anyone on the channel can send. If
 // the DMA spreads it over descriptors, its first one never gets EOF; if the DMA
 // cuts it off instead, what is left is not a frame either.
@@ -348,6 +392,7 @@ void disable_low_rate() {}
 int main() {
   test_rx_recycles_descriptors();
   test_tx_in_order();
+  test_tx_retries_until_acked();
   test_oversized_rx_frame_is_dropped();
   test_rx_stall_recovers();
   return test::result();
