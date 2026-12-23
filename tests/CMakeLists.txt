@@ -81,6 +81,9 @@ else()
     message(STATUS "test_sg2002_sram and test_sg2002_tpu_port left out: no µBL with the SG2002 DDR record (MUCORE_MUBL_DIR), or not Linux")
 endif()
 
+# Loops behind the RV64 memcpy and memset.
+mucore_add_host_test(test_riscv64_mem test_riscv64_mem.cpp)
+
 # RV64 fault record and hook. fault.cpp names an ELF section.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     mucore_add_host_test(test_riscv64_fault test_riscv64_fault.cpp

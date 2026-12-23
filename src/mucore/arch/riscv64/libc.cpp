@@ -8,26 +8,12 @@
 #include <cstring>
 #include <new>
 
-// Keep GCC from turning these loops back into calls to memcpy, memset or
-// strlen: inside those functions the call would recurse.
-#define MUCORE_NO_LIBCALLS \
-  __attribute__((optimize("no-tree-loop-distribute-patterns")))
-
-using AliasU64 = uint64_t __attribute__((may_alias));
+#include "mucore/arch/riscv64/mem.hpp"
 
 extern "C" {
 
 MUCORE_NO_LIBCALLS void* memcpy(void* dst, const void* src, size_t n) {
-  auto* d = static_cast<unsigned char*>(dst);
-  const auto* s = static_cast<const unsigned char*>(src);
-  if (((reinterpret_cast<uintptr_t>(d) | reinterpret_cast<uintptr_t>(s)) &
-       7U) == 0U) {
-    for (; n >= 8U; n -= 8U, d += 8, s += 8) {
-      *reinterpret_cast<AliasU64*>(d) = *reinterpret_cast<const AliasU64*>(s);
-    }
-  }
-  while (n-- > 0U) *d++ = *s++;
-  return dst;
+  return mucore::mem::copy(dst, src, n);
 }
 
 MUCORE_NO_LIBCALLS void* memmove(void* dst, const void* src, size_t n) {
@@ -40,14 +26,7 @@ MUCORE_NO_LIBCALLS void* memmove(void* dst, const void* src, size_t n) {
 }
 
 MUCORE_NO_LIBCALLS void* memset(void* dst, int c, size_t n) {
-  auto* d = static_cast<unsigned char*>(dst);
-  const auto b = static_cast<unsigned char>(c);
-  if ((reinterpret_cast<uintptr_t>(d) & 7U) == 0U) {
-    const uint64_t w = 0x0101010101010101ULL * b;
-    for (; n >= 8U; n -= 8U, d += 8) *reinterpret_cast<AliasU64*>(d) = w;
-  }
-  while (n-- > 0U) *d++ = b;
-  return dst;
+  return mucore::mem::fill(dst, static_cast<unsigned char>(c), n);
 }
 
 int memcmp(const void* a, const void* b, size_t n) {
