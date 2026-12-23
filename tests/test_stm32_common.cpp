@@ -1,5 +1,6 @@
 // Host tests for the register-free parts of the STM32 chip layers.
 #include <cstdint>
+#include <deque>
 #include <initializer_list>
 
 #include "check.hpp"
@@ -7,6 +8,7 @@
 #include "mucore/chip/stm32_common/wide_clock.hpp"
 #include "mucore/chip/stm32g4/flash_page.hpp"
 #include "mucore/chip/stm32g4/uart_divider.hpp"
+#include "mucore/chip/stm32h7/fdcan_codec.hpp"
 
 namespace {
 
@@ -118,6 +120,61 @@ void test_g4_uart_divider() {
   }
 }
 
+// What the FDCAN does with one classic-mask extended filter element.
+bool h7_accepts(const mucore::stm32h7::fdcan::ExtendedFilter& e, uint32_t id) {
+  const bool to_fifo0 = (e.f0 >> 29) == 1U;
+  const bool classic = (e.f1 >> 30) == 2U;
+  const uint32_t mask = e.f1 & 0x1FFFFFFFU;
+  return to_fifo0 && classic && (id & mask) == (e.f0 & mask);
+}
+
+void test_h7_filter_elements() {
+  using mucore::hal::CanFilter;
+  using namespace mucore::stm32h7::fdcan;
+  const auto request = extended_filter(CanFilter::dronecan_service_request(42));
+  // GetNodeInfo request (service 1) from node 127 to node 42, then to node 43.
+  CHECK(h7_accepts(request, 0x1E01AAFFU));
+  CHECK(!h7_accepts(request, 0x1E01ABFFU));
+  const auto status = extended_filter(CanFilter::dronecan_message(341));
+  CHECK(h7_accepts(status, 0x1801550AU));
+  CHECK(!h7_accepts(status, 0x1801560AU));
+  CHECK(h7_accepts(extended_filter(CanFilter::accept_all()), 0x1FFFFFFFU));
+  CHECK(!h7_accepts(disabled_filter, 0U));
+
+  CHECK(standard_filter(true) == 0x88000000U);  // SFT 2, SFEC 1, ID 0, mask 0
+  CHECK(standard_filter(false) == 0U);
+}
+
+void test_h7_fifo_stamps() {
+  constexpr uint32_t depth = 8;
+  mucore::stm32h7::fdcan::FifoStamps<depth> stamps;
+  std::deque<uint32_t> model;
+  uint32_t get = 0;
+  uint32_t now = 0xFFFFFF00U;  // the times wrap during the test
+  uint32_t random = 1;
+  for (int step = 0; step < 20000; step++) {
+    random = random * 1664525U + 1013904223U;
+    now += (random >> 8) & 7U;
+    // Several frames may arrive before the interrupt runs, up to a full FIFO.
+    const uint32_t arrivals = (random >> 16) % (depth + 1U);
+    for (uint32_t i = 0; i < arrivals && model.size() < depth; i++) {
+      model.push_back(now);
+    }
+    stamps.stamp(get, static_cast<uint32_t>(model.size()), now);
+    for (uint32_t n = (random >> 24) % (depth + 1U); n > 0U && !model.empty();
+         n--) {
+      CHECK(stamps.take(get) == model.front());
+      model.pop_front();
+      get = (get + 1U) % depth;
+    }
+  }
+
+  using mucore::stm32h7::fdcan::extend_time;
+  CHECK(extend_time(0x500000010ULL, 0x00000008U) == 0x500000008ULL);
+  CHECK(extend_time(0x500000010ULL, 0xFFFFFFF0U) == 0x4FFFFFFF0ULL);
+  CHECK(extend_time(7U, 7U) == 7U);
+}
+
 }  // namespace
 
 int main() {
@@ -127,5 +184,7 @@ int main() {
   test_pll_fallback_never_overclocks();
   test_g4_flash_pages();
   test_g4_uart_divider();
+  test_h7_filter_elements();
+  test_h7_fifo_stamps();
   return test::result();
 }
