@@ -61,6 +61,7 @@ class UsbSerialJtag final : public hal::UartPort {
   ByteRing<512> rx_;
   ByteRing<512> tx_;
   bool initialized_ = false;
+  bool full_packet_sent_ = false;
 };
 
 // ESP32-C3 TWAI (SJA1000 PeliCAN classic CAN 2.0B) driver implementing CanBus.
