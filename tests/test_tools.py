@@ -11,6 +11,7 @@ import tempfile
 import unittest
 import zlib
 from pathlib import Path
+from unittest import mock
 
 MUCORE_ROOT = Path(__file__).resolve().parent.parent
 TOOLS_DIR = MUCORE_ROOT / "tools"
@@ -75,6 +76,21 @@ class CheckFirmwareExprTest(unittest.TestCase):
             regions = check_firmware.parse_memory_ld(str(p))
             self.assertEqual(regions["FLASH"], (0x08020000, 896 * 1024))
             self.assertEqual(regions["DTCM"], (0x20000100, 128 * 1024 - 256))
+
+    def test_free_stack_excludes_noinit(self) -> None:
+        ram, flash = 0x20000000, 0x08000000
+        syms = {"_sidata": flash + 0x1000, "_sdata": ram, "_edata": ram + 0x100, "_sbss": ram + 0x100,
+                "_ebss": ram + 0x800, "_estack": ram + 0x1000, "Reset_Handler": flash + 0x41}
+
+        def check(symbols: dict[str, int]) -> list[str]:
+            with mock.patch.object(check_firmware, "load_symbols", return_value=symbols):
+                return check_firmware.check_elf_boundaries(
+                    "nm", "app.elf", flash, flash + 0x4000, ram, ram + 0x1000, 0x800)
+
+        self.assertEqual(check(syms), [])
+        # 64 bytes of retained fault record above .bss come out of the stack.
+        self.assertEqual(check({**syms, "_end_ram": ram + 0x840}),
+                         [f"free stack {0x7C0} B < min_stack {0x800} B"])
 
     def test_check_stamped_bin_valid_and_corrupt(self) -> None:
         flash_origin = 0x08002800
