@@ -39,7 +39,8 @@ void start(uint8_t irq_priority) {
   TIM7->EGR = TIM_EGR_UG;
   TIM7->SR = 0;
   TIM7->DIER = TIM_DIER_UIE;
-  irq::attach(TIM7_IRQn, tim7_isr, irq_priority);
+  // TIM7's line on every STM32G4; parts with DAC2/DAC4 share it with them.
+  irq::attach(TIM7_DAC_IRQn, tim7_isr, irq_priority);
   TIM7->CR1 = TIM_CR1_CEN;
 }
 

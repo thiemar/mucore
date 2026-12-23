@@ -45,13 +45,30 @@ add_test(
     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test_tools.py"
 )
 
+# Tests that need a toolchain or checkout which is not installed exit with this code, so that ctest
+# reports them as skipped rather than passed.
+set(_skip_exit_code 77)
+
+# One entry per scaffold build so that ctest -j runs them side by side.
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/test_mucore_cli.py" _cli_tests REGEX "^    def test_")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/test_mucore_cli.py")
+foreach(_line IN LISTS _cli_tests)
+    string(REGEX REPLACE "^    def test_([a-z0-9_]+).*$" "\\1" _case "${_line}")
+    add_test(
+        NAME test_mucore_cli_${_case}
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test_mucore_cli.py" MucoreCliTest.test_${_case}
+    )
+    set_tests_properties(test_mucore_cli_${_case} PROPERTIES
+        ENVIRONMENT "PATH=${_cmake_bin_dir}:$ENV{PATH}"
+    )
+endforeach()
+
+# Compiles every Cortex-M chip layer for each supported device; needs arm-none-eabi-g++.
 add_test(
-    NAME test_mucore_cli
-    COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test_mucore_cli.py"
+    NAME test_chip_drivers
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/run_chip_drivers.py"
 )
-set_tests_properties(test_mucore_cli PROPERTIES
-    ENVIRONMENT "PATH=${_cmake_bin_dir}:$ENV{PATH}"
-)
+set_tests_properties(test_chip_drivers PROPERTIES SKIP_RETURN_CODE ${_skip_exit_code})
 
 option(MUCORE_RUN_QEMU_TESTS "Run bare-metal Cortex-M QEMU verification via ctest" ON)
 if(MUCORE_RUN_QEMU_TESTS)
@@ -73,6 +90,7 @@ if(MUCORE_RUN_ESP32C3_BUILD_TESTS)
     )
     set_tests_properties(test_esp32c3_xiao_build PROPERTIES
         ENVIRONMENT "PATH=${_cmake_bin_dir}:$ENV{PATH}"
+        SKIP_RETURN_CODE ${_skip_exit_code}
     )
 endif()
 
@@ -90,5 +108,6 @@ if(MUCORE_RUN_SG2002_BUILD_TESTS)
     endif()
     set_tests_properties(test_sg2002_licheervnano_build PROPERTIES
         ENVIRONMENT "${_sg2002_test_env}"
+        SKIP_RETURN_CODE ${_skip_exit_code}
     )
 endif()

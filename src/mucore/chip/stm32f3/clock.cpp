@@ -60,8 +60,15 @@ void init(const ClockConfig& c) {
     g_sysclk = (c.hse_hz / prediv) * mul;
     g_hse_ok = true;
   } else {
-    // Fallback: HSI/2 (4 MHz) * 16 = 64 MHz.
-    pll_cfgr |= RCC_CFGR_PLLSRC_HSI_DIV2 | ((16U - 2U) << RCC_CFGR_PLLMUL_Pos);
+    // Fallback: HSI/2 (4 MHz) * 16 = 64 MHz. The F302xE/F303xE divide HSI by
+    // PREDIV; the other parts have a fixed /2.
+#if defined(RCC_CFGR_PLLSRC_HSI_PREDIV)
+    RCC->CFGR2 = (RCC->CFGR2 & ~RCC_CFGR2_PREDIV) | (2U - 1U);
+    constexpr uint32_t hsi_div2 = RCC_CFGR_PLLSRC_HSI_PREDIV;
+#else
+    constexpr uint32_t hsi_div2 = RCC_CFGR_PLLSRC_HSI_DIV2;
+#endif
+    pll_cfgr |= hsi_div2 | ((16U - 2U) << RCC_CFGR_PLLMUL_Pos);
     g_sysclk = 64000000U;
     g_hse_ok = false;
   }

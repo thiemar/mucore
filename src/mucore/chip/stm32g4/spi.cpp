@@ -17,10 +17,13 @@ void enable_spi_clock(SPI_TypeDef* reg) {
   } else if (reg == SPI2) {
     RCC->APB1ENR1 |= RCC_APB1ENR1_SPI2EN;
     (void)RCC->APB1ENR1;
-  } else if (reg == SPI3) {
+  }
+#if defined(SPI3)
+  if (reg == SPI3) {
     RCC->APB1ENR1 |= RCC_APB1ENR1_SPI3EN;
     (void)RCC->APB1ENR1;
   }
+#endif
 }
 
 uint32_t compute_br(uint32_t pclk, uint32_t max_hz) {

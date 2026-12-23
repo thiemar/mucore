@@ -11,9 +11,15 @@
 
 namespace mucore::chip {
 
-// Spare NVIC lines on STM32G431/G474 for scheduler rate groups 1..5.
+// Spare NVIC lines for scheduler rate groups 1..5. The STM32G411/G414 have no
+// SAI1 and lend LPTIM1's line. COMP4_5_6_IRQn is COMP4's line on every STM32G4.
 inline constexpr int sched_irqs[sched::max_groups - 1] = {
-    SAI1_IRQn, COMP1_2_3_IRQn, COMP4_IRQn, CORDIC_IRQn, FMAC_IRQn,
+#if defined(SAI1)
+    SAI1_IRQn,
+#else
+    LPTIM1_IRQn,
+#endif
+    COMP1_2_3_IRQn, COMP4_5_6_IRQn, CORDIC_IRQn, FMAC_IRQn,
 };
 
 }  // namespace mucore::chip

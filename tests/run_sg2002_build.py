@@ -21,6 +21,7 @@ from pathlib import Path
 MUCORE_ROOT = Path(__file__).resolve().parent.parent
 APP_DIR = MUCORE_ROOT / "tests" / "licheervnano"
 PREFIXES = ("riscv64-unknown-elf-", "riscv-none-elf-", "riscv32-esp-elf-")
+SKIP_EXIT_CODE = 77  # SKIP_RETURN_CODE in tests/CMakeLists.txt
 
 # Memory map from tests/licheervnano/mubl/board.h (µBL in SRAM, app in DDR).
 APP_BASE = 0x80000000  # MUBL_APP_BASE
@@ -59,7 +60,7 @@ def main() -> int:
             print(f"ERROR: {why}", file=sys.stderr)
             return 1
         print(f"SKIP: {why}")
-        return 0
+        return SKIP_EXIT_CODE
 
     tc_bin = locate_toolchain()
     if tc_bin is None:

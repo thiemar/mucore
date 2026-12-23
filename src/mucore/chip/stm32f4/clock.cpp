@@ -43,8 +43,9 @@ void init(const ClockConfig& cfg) {
   RCC->APB1ENR |= RCC_APB1ENR_PWREN;
   (void)RCC->APB1ENR;
 
-  // Scale 1 (required for 168-180 MHz operation on STM32F446).
-  PWR->CR = (PWR->CR & ~PWR_CR_VOS_Msk) | (3U << PWR_CR_VOS_Pos);
+  // Scale 1 (required for 168-180 MHz operation): all VOS bits set, whether
+  // the part has one (F405/F407) or two.
+  PWR->CR |= PWR_CR_VOS_Msk;
   (void)PWR->CR;
 
   // Ensure HSI is on and selected while reconfiguring HSE and PLL.
@@ -87,18 +88,22 @@ void init(const ClockConfig& cfg) {
                  (cfg.pll_n << RCC_PLLCFGR_PLLN_Pos) |
                  (pll_p_bits << RCC_PLLCFGR_PLLP_Pos) |
                  (cfg.pll_q << RCC_PLLCFGR_PLLQ_Pos) |
+#if defined(RCC_PLLCFGR_PLLR_Pos)
                  (cfg.pll_r << RCC_PLLCFGR_PLLR_Pos) |
+#endif
                  (hse_ok ? RCC_PLLCFGR_PLLSRC_HSE : RCC_PLLCFGR_PLLSRC_HSI);
 
   RCC->CR |= RCC_CR_PLLON;
   (void)wait_flag(RCC->CR, RCC_CR_PLLRDY, RCC_CR_PLLRDY);
 
+#if defined(PWR_CR_ODEN)
   if (cfg.overdrive) {
     PWR->CR |= PWR_CR_ODEN;
     (void)wait_flag(PWR->CSR, PWR_CSR_ODRDY, PWR_CSR_ODRDY);
     PWR->CR |= PWR_CR_ODSWEN;
     (void)wait_flag(PWR->CSR, PWR_CSR_ODSWRDY, PWR_CSR_ODSWRDY);
   }
+#endif
 
   FLASH->ACR =
       (static_cast<uint32_t>(cfg.flash_latency) & FLASH_ACR_LATENCY_Msk) |

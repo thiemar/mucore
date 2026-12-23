@@ -1,5 +1,6 @@
-// STM32F4 (RM0390 F446) chip layer: clocks, pins, GPIO, and spare NVIC lines
-// for the rate-group scheduler. Register access is via ST's CMSIS header.
+// STM32F4 chip layer for the parts with bxCAN: clocks, pins, GPIO, and spare
+// NVIC lines for the rate-group scheduler. Written against the STM32F446
+// (RM0390); register access is via ST's CMSIS header.
 #pragma once
 
 #include <cstdint>
@@ -8,13 +9,23 @@
 #include "mucore/arch/cortex_m/irq.hpp"
 #include "mucore/core/scheduler.hpp"
 
+#if defined(STM32F413xx) || defined(STM32F423xx)
+#define MUCORE_IRQ_COUNT 102
+#else
 #define MUCORE_IRQ_COUNT 97
+#endif
 
 namespace mucore::chip {
 
-// Spare NVIC lines on STM32F446 for scheduler rate groups 1..5.
+// Spare NVIC lines for scheduler rate groups 1..5. The STM32F446 has five
+// peripherals that µcore never drives; the other parts lack most of them and
+// lend their I2C2, I2C3 and RTC alarm lines instead.
 inline constexpr int sched_irqs[sched::max_groups - 1] = {
+#if defined(STM32F446xx)
     DCMI_IRQn, SAI1_IRQn, SAI2_IRQn, CEC_IRQn, SPDIF_RX_IRQn,
+#else
+    I2C2_EV_IRQn, I2C2_ER_IRQn, I2C3_EV_IRQn, I2C3_ER_IRQn, RTC_Alarm_IRQn,
+#endif
 };
 
 }  // namespace mucore::chip
@@ -56,11 +67,11 @@ struct ClockConfig {
   uint32_t pll_n;         // VCO multiplier (192..432 MHz)
   uint32_t pll_p;         // SYSCLK divider (2, 4, 6 or 8)
   uint32_t pll_q;         // 48 MHz domain divider
-  uint32_t pll_r;         // I2S/SAI divider (2..7 on F446)
+  uint32_t pll_r;         // I2S/SAI divider (2..7); ignored without PLLR
   uint8_t apb1_div;       // 1, 2, 4, 8 or 16 (<= 45 MHz on F446)
   uint8_t apb2_div;       // 1, 2, 4, 8 or 16 (<= 90 MHz on F446)
   uint8_t flash_latency;  // wait states (5 for 180 MHz at 2.7-3.6 V)
-  bool overdrive;         // required above 168 MHz on STM32F446
+  bool overdrive;         // required above 168 MHz; ignored without it
 };
 
 namespace clock {
