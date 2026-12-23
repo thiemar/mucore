@@ -1,3 +1,4 @@
+#include "mucore/chip/stm32_common/pll.hpp"
 #include "mucore/chip/stm32h7/chip.hpp"
 
 extern uint32_t SystemCoreClock;
@@ -11,7 +12,10 @@ uint32_t g_cpu = 64000000;
 uint32_t g_hclk = 64000000;
 uint32_t g_pclk = 64000000;
 uint32_t g_pll1_q = 0;
+uint32_t g_fdcan = 64000000;
 uint32_t g_hse = 0;
+bool g_hse_fallback = false;
+constexpr uint32_t hsi_hz = 64000000U;
 
 bool wait(volatile uint32_t& reg, uint32_t mask, uint32_t value,
           uint32_t limit = 10000000U) {
@@ -21,6 +25,9 @@ bool wait(volatile uint32_t& reg, uint32_t mask, uint32_t value,
   return true;
 }
 
+// Reached only when an on-chip block (regulator, PLL, flash interface) does not
+// respond. Without a debugger, bkpt escalates to a HardFault: it is recorded
+// and the MCU resets.
 [[noreturn]] void fail() {
   for (;;) __asm volatile("bkpt #0");
 }
@@ -54,19 +61,35 @@ void init(const ClockConfig& c) {
     fail();
   }
 
-  if (c.hse_bypass) RCC->CR |= RCC_CR_HSEBYP;
-  RCC->CR |= RCC_CR_HSEON;
-  if (!wait(RCC->CR, RCC_CR_HSERDY, RCC_CR_HSERDY)) fail();
-  g_hse = c.hse_hz;
+  // External crystal / oscillator, or HSI if it does not start.
+  bool hse_ok = false;
+  if (c.hse_hz != 0U) {
+    if (c.hse_bypass) RCC->CR |= RCC_CR_HSEBYP;
+    RCC->CR |= RCC_CR_HSEON;
+    hse_ok = wait(RCC->CR, RCC_CR_HSERDY, RCC_CR_HSERDY, 1000000U);
+    if (!hse_ok) RCC->CR &= ~(RCC_CR_HSEON | RCC_CR_HSEBYP);
+  }
+  g_hse_fallback = c.hse_hz != 0U && !hse_ok;
+  g_hse = hse_ok ? c.hse_hz : 0U;
+  if (!hse_ok) {
+    RCC->CR = (RCC->CR & ~RCC_CR_HSIDIV) | RCC_CR_HSION;  // undivided, 64 MHz
+    if (!wait(RCC->CR, RCC_CR_HSIRDY, RCC_CR_HSIRDY)) fail();
+  }
 
-  const uint32_t ref = c.hse_hz / c.pll_m;
+  // PLLM is scaled for HSI so that every clock stays the same, or lower where
+  // the ratio is not exact.
+  const uint32_t pll_m =
+      hse_ok ? c.pll_m
+             : stm32_common::fallback_pll_m(hsi_hz, c.hse_hz, c.pll_m);
+  const uint32_t ref = (hse_ok ? c.hse_hz : hsi_hz) / pll_m;
   const uint32_t range = ref < 2000000U   ? 0U
                          : ref < 4000000U ? 1U
                          : ref < 8000000U ? 2U
                                           : 3U;
   RCC->PLLCKSELR =
       (RCC->PLLCKSELR & ~(RCC_PLLCKSELR_PLLSRC | RCC_PLLCKSELR_DIVM1)) |
-      RCC_PLLCKSELR_PLLSRC_HSE | (c.pll_m << RCC_PLLCKSELR_DIVM1_Pos);
+      (hse_ok ? RCC_PLLCKSELR_PLLSRC_HSE : RCC_PLLCKSELR_PLLSRC_HSI) |
+      (pll_m << RCC_PLLCKSELR_DIVM1_Pos);
   RCC->PLLCFGR =
       (RCC->PLLCFGR & ~(RCC_PLLCFGR_PLL1RGE | RCC_PLLCFGR_PLL1VCOSEL |
                         RCC_PLLCFGR_PLL1FRACEN)) |
@@ -99,6 +122,12 @@ void init(const ClockConfig& c) {
   g_pll1_q = vco / c.pll_q;
   SystemCoreClock = g_cpu;
   SystemD2Clock = g_hclk;
+
+  // FDCAN runs from HSE, whose accuracy CAN needs, or from PLL1 Q without it.
+  RCC->D2CCIP1R = (RCC->D2CCIP1R & ~RCC_D2CCIP1R_FDCANSEL) |
+                  (hse_ok ? 0U : RCC_D2CCIP1R_FDCANSEL_0);
+  g_fdcan = hse_ok ? c.hse_hz : g_pll1_q;
+  tick::start_us_clock();
 }
 
 bool usb_clock() {
@@ -127,5 +156,7 @@ uint32_t hclk_hz() { return g_hclk; }
 uint32_t pclk_hz() { return g_pclk; }
 uint32_t pll1_q_hz() { return g_pll1_q; }
 uint32_t hse_hz() { return g_hse; }
+uint32_t fdcan_hz() { return g_fdcan; }
+bool hse_fallback() { return g_hse_fallback; }
 
 }  // namespace mucore::stm32h7::clock

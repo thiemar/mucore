@@ -1,11 +1,11 @@
-// Time base and platform services for STM32H7. TIM7 counts microseconds and
-// overflows every millisecond: its update interrupt is the scheduler tick.
+// Time base and platform services for STM32H7. TIM5 runs freely at 1 MHz (32
+// bits), so time_us() keeps counting while the core is stalled. TIM7's 1 kHz
+// update interrupt is the scheduler tick.
 #include "mucore/hal/platform.hpp"
-
-#include <atomic>
 
 #include "mucore/arch/cortex_m/fault.hpp"
 #include "mucore/arch/cortex_m/irq.hpp"
+#include "mucore/chip/stm32_common/wide_clock.hpp"
 #include "mucore/chip/stm32h7/chip.hpp"
 #include "mucore/core/scheduler.hpp"
 
@@ -16,25 +16,31 @@ namespace mucore::stm32h7::tick {
 
 namespace {
 
-std::atomic<uint32_t> ms_lo{0};
-std::atomic<uint32_t> ms_hi{0};
+stm32_common::WideClock us_clock;
 
 __attribute__((section(".itcm_text"))) void tim7_isr() {
   TIM7->SR = ~TIM_SR_UIF;
-  const uint32_t lo = ms_lo.load(std::memory_order_relaxed) + 1;
-  if (lo == 0)
-    ms_hi.store(ms_hi.load(std::memory_order_relaxed) + 1,
-                std::memory_order_relaxed);
-  ms_lo.store(lo, std::memory_order_release);
+  us_clock.track(TIM5->CNT);
   sched::scheduler().on_tick();
 }
 
 }  // namespace
 
+// The kernel clock of every APB1 timer: twice the APB clock (APB prescaler 2,
+// TIMPRE 0), which is the AHB clock.
+void start_us_clock() {
+  RCC->APB1LENR |= RCC_APB1LENR_TIM5EN;
+  (void)RCC->APB1LENR;
+  TIM5->CR1 = 0;
+  TIM5->PSC = clock::hclk_hz() / 1000000U - 1U;
+  TIM5->ARR = 0xFFFFFFFFU;
+  TIM5->EGR = TIM_EGR_UG;  // load PSC and restart from zero
+  TIM5->CR1 = TIM_CR1_CEN;
+}
+
 void start(uint8_t irq_priority) {
   RCC->APB1LENR |= RCC_APB1LENR_TIM7EN;
   (void)RCC->APB1LENR;
-  // Timer clock: twice the APB clock (APB prescaler 2, TIMPRE 0) = AHB clock.
   TIM7->PSC = clock::hclk_hz() / 1000000U - 1U;
   TIM7->ARR = 999;
   TIM7->EGR = TIM_EGR_UG;
@@ -64,19 +70,7 @@ uint32_t read_rsr_once() {
 }  // namespace
 
 uint64_t time_us() {
-  if ((RCC->APB1LENR & RCC_APB1LENR_TIM7EN) == 0U) return 0;
-  using namespace mucore::stm32h7::tick;
-  for (;;) {
-    const uint32_t lo1 = ms_lo.load(std::memory_order_acquire);
-    const uint32_t hi = ms_hi.load(std::memory_order_relaxed);
-    const uint32_t cnt = TIM7->CNT;
-    const bool wrapped = (TIM7->SR & TIM_SR_UIF) != 0;
-    const uint32_t lo2 = ms_lo.load(std::memory_order_acquire);
-    if (lo1 != lo2) continue;
-    uint64_t ms = (static_cast<uint64_t>(hi) << 32) | lo1;
-    if (wrapped && cnt < 500) ms++;
-    return ms * 1000U + cnt;
-  }
+  return mucore::stm32h7::tick::us_clock.now([] { return TIM5->CNT; });
 }
 
 void delay_us(uint32_t us) {
