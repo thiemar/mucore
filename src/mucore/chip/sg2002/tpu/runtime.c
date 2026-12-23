@@ -109,7 +109,8 @@ static void maintain(tpu_context *ctx, const tpu_buffer *buffer, uint64_t start,
 }
 
 /* Transfer descriptor lists and tracked DDR ranges to device ownership
- * (clean lists and read ranges; clean+invalidate write ranges). */
+ * (clean lists and read ranges; clean+invalidate write ranges, gaps between
+ * rows included: cleaning those too loses nothing). */
 static void hand_over(tpu_context *ctx) {
   const tpu_config *c = &ctx->config;
   size_t tiu = 0;
@@ -130,13 +131,52 @@ static void hand_over(tpu_context *ctx) {
   c->port.barrier(c->port.user);
 }
 
+/* Invalidate the lines one TDMA command wrote, leaving out the lines between
+ * its rows: the CPU may have written those while the job ran. */
+static void invalidate_runs(tpu_context *ctx, const uint32_t words[16]) {
+  const uint64_t line = ctx->config.cache_line;
+  tpui_endpoint e;
+  if (!tpui_dma_writes(words, line, &e)) return;
+  for (uint32_t n = 0; n < e.n; ++n) {
+    for (uint32_t c = 0; c < e.c; ++c) {
+      for (uint32_t h = 0; h < e.h; ++h) {
+        const uint64_t at = e.addr + (uint64_t)n * e.ns + (uint64_t)c * e.cs +
+                            (uint64_t)h * e.hs;
+        maintain(ctx, &ctx->config.data, at, at + e.w, TPU_INVALIDATE);
+      }
+    }
+  }
+}
+
+/* Discard the CPU's stale copies of every line the job wrote. The tracked write
+ * ranges are exact unless a command skipped whole lines between rows (gapped);
+ * the commands themselves then say which lines were written. */
+static void invalidate_writes(tpu_context *ctx) {
+  const tpu_config *c = &ctx->config;
+  if (!ctx->gapped) {
+    for (uint32_t i = 0; i < ctx->nwrites; ++i)
+      maintain(ctx, &c->data, ctx->writes[i].start, ctx->writes[i].end,
+               TPU_INVALIDATE);
+    return;
+  }
+  if (ctx->pio) {
+    invalidate_runs(ctx, ctx->inline_words);
+    return;
+  }
+  const unsigned char *list = c->tdma.cpu; /* groups follow one another */
+  for (uint32_t i = 0; i < ctx->nd; ++i, list += TDMA_COMMAND_BYTES) {
+    uint32_t words[16];
+    for (unsigned j = 0; j < 16; ++j)
+      words[j] = tpui_get32(list + (size_t)j * 4u);
+    invalidate_runs(ctx, words);
+  }
+}
+
 static int reclaim(tpu_context *ctx) {
   const tpu_config *c = &ctx->config;
   if (c->port.disarm) c->port.disarm(c->port.user);
   c->port.barrier(c->port.user);
-  for (uint32_t i = 0; i < ctx->nwrites; ++i)
-    maintain(ctx, &c->data, ctx->writes[i].start, ctx->writes[i].end,
-             TPU_INVALIDATE);
+  invalidate_writes(ctx);
   c->port.barrier(c->port.user);
   c->port.release(c->port.user);
   ctx->state = TPU_IDLE;
@@ -368,7 +408,7 @@ static int inline_copy(tpu_context *ctx, size_t dst, size_t src,
   if (rc != TPU_OK) return rc;
   if (tpui_overlaps(out->addr, n_dst, in->addr, n_src)) return TPU_EINVAL;
 
-  uint32_t words[16];
+  uint32_t *words = ctx->inline_words;
   tpui_dma_words(
       words,
       TDMA_VLD | TDMA_END | TDMA_DIR_MOVE | (linear ? TDMA_TRANS_FMT : 0u),
@@ -382,6 +422,9 @@ static int inline_copy(tpu_context *ctx, size_t dst, size_t src,
   ctx->writes[0].start = out->addr;
   ctx->writes[0].end = out->addr + n_dst;
   ctx->nreads = ctx->nwrites = 1;
+  tpui_endpoint runs;
+  ctx->gapped =
+      tpui_dma_writes(words, ctx->config.cache_line, &runs) && runs.h > 1u;
   rc = launch(ctx, timeout_ticks, true);
   if (rc != TPU_OK) return rc;
   reset_ids(ctx);

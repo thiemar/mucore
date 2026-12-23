@@ -102,7 +102,7 @@ int tpu_begin(tpu_context *ctx) {
   ctx->nd = ctx->nt = 0;
   ctx->dma_wait = ctx->tiu_wait = 0;
   ctx->nreads = ctx->nwrites = 0;
-  ctx->pio = false;
+  ctx->pio = ctx->gapped = false;
   ctx->state = TPU_BUILDING;
   return TPU_OK;
 }
@@ -283,7 +283,8 @@ int tpui_global(tpu_context *ctx, size_t offset, uint64_t bytes, uint32_t align,
   if (rc != TPU_OK) return rc;
   /* Do not fold disjoint write ranges across untouched gaps: invalidating a
    * gap on reclaim would discard CPU data, and widening writes would produce
-   * false TPU_EHAZARD rejections on gap reads. */
+   * false TPU_EHAZARD rejections on gap reads. (The span of one strided write
+   * includes the gaps between its rows; reclaim leaves those out itself.) */
   if (write && !range_fits(ctx->writes, ctx->nwrites, *bus, *bus + bytes))
     return TPU_ENOSPC;
   /* Without TPU_GLOBAL_RAW, reject reads overlapping prior batch writes
@@ -335,17 +336,6 @@ void tpui_record(tpu_context *ctx, uint64_t bus, uint64_t bytes, bool write) {
     range_add(ctx->writes, &ctx->nwrites, bus, bus + bytes, false);
   else
     range_add(ctx->reads, &ctx->nreads, bus, bus + bytes, true);
-}
-
-/* Little-endian 32-bit descriptor serialization (all descriptor slots are
- * 4-byte aligned; emits a single sw on RV64 without strict-aliasing UB). */
-static void put32(unsigned char *dst, uint32_t v) {
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-  typedef uint32_t __attribute__((may_alias)) alias_u32;
-  *(alias_u32 *)__builtin_assume_aligned(dst, 4) = v;
-#else
-  for (unsigned i = 0; i < 4; ++i) dst[i] = (unsigned char)(v >> (8u * i));
-#endif
 }
 
 static uint32_t group_limit(const tpu_context *ctx) {
@@ -447,13 +437,17 @@ int tpui_emit_dma(tpu_context *ctx, const uint32_t words[16], tpu_view *local,
     unsigned char *prev = cmd - TDMA_COMMAND_BYTES;
     prev[0] = (unsigned char)(prev[0] & ~TDMA_END);
   }
-  put32(cmd, (words[0] & 0xffffu & ~TDMA_CONTROL) | TDMA_VLD | TDMA_BAR_EN |
-                 (id << TDMA_ID_SHIFT));
-  put32(cmd + 4, (words[1] & 0xffffu) | (wait << TDMA_WAIT_SHIFT));
-  for (unsigned i = 2; i < 16; ++i) put32(cmd + (size_t)i * 4u, words[i]);
+  tpui_put32(cmd, (words[0] & 0xffffu & ~TDMA_CONTROL) | TDMA_VLD |
+                      TDMA_BAR_EN | (id << TDMA_ID_SHIFT));
+  tpui_put32(cmd + 4, (words[1] & 0xffffu) | (wait << TDMA_WAIT_SHIFT));
+  for (unsigned i = 2; i < 16; ++i) tpui_put32(cmd + (size_t)i * 4u, words[i]);
   ++g->nd;
   ++ctx->nd;
   ctx->dma_wait = wait;
+  tpui_endpoint runs;
+  if (!ctx->gapped && !(words[0] & TDMA_TRANS_FMT) &&
+      tpui_dma_writes(words, ctx->config.cache_line, &runs))
+    ctx->gapped = runs.n > 1u || runs.c > 1u || runs.h > 1u;
   if (r) {
     if (writes_local)
       r->dma_write = id;
@@ -498,7 +492,7 @@ int tpui_emit_tiu(tpu_context *ctx, const uint32_t logical[28],
       val = (wait << 16) | id;
     else if ((i & 3u) == 3u)
       val = (val & 0x0fffffffu) | ((i / 4u) << 28);
-    put32(cmd + (size_t)wire * 4u, val);
+    tpui_put32(cmd + (size_t)wire * 4u, val);
   }
   ++g->nt;
   ++ctx->nt;

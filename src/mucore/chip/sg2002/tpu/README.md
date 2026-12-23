@@ -134,8 +134,14 @@ Hardware characterization probes established the following behaviors beyond the 
   compare instead, so `tpu_wait` still reaches its deadline if the TDMA never signals.
 - **D-cache maintenance.** `tpu_port.cpp` performs per-64-byte-line `th.dcache.cpa` (`TPU_CLEAN`),
   `th.dcache.cipa` (`TPU_CLEAN_INVALIDATE`), and `th.dcache.ipa` (`TPU_INVALIDATE`) followed by
-  `fence iorw, iorw` + `th.sync.s` when D-cache is active, and `batch.c` refuses to merge disjoint
-  write ranges across untouched gaps so reclaim invalidation never discards unrelated CPU data.
+  `fence iorw, iorw` + `th.sync.s` when D-cache is active. Reclaim invalidates only the lines a DDR
+  write touched: `batch.c` refuses to merge disjoint write ranges across untouched gaps, and the lines
+  between the rows of a strided store or 2-D copy are left out, so what the CPU writes there while the
+  job runs is kept.
+- **Partly shared lines belong to the TPU while a job runs.** Where a DDR write starts or ends inside a
+  64-byte line, the CPU must not write the rest of that line between `tpu_submit` and completion:
+  reclaim discards it, and if the line is evicted first, it overwrites the TPU's output. Align outputs
+  that the CPU works next to on 64 bytes.
 
 ## Measured Latencies
 

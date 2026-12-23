@@ -9,6 +9,7 @@
 #define TDMA_EOD (1u << 2)
 #define TDMA_INTP_EN (1u << 3)
 #define TDMA_BAR_EN (1u << 4)
+#define TDMA_DIR_MASK (3u << 6)
 #define TDMA_DIR_LOAD (0u << 6)   /* global to local */
 #define TDMA_DIR_STORE (1u << 6)  /* local to global */
 #define TDMA_DIR_MOVE (2u << 6)   /* global to global */
@@ -24,6 +25,7 @@
 #define TDMA_SRC_FMT(f) ((uint32_t)(f) << 5)
 #define TDMA_FMT_BYTE 1u
 #define TDMA_FMT_BF16 2u
+#define TDMA_DST_IS_BF16(word) (((word) >> 3 & 3u) == TDMA_FMT_BF16)
 #define TDMA_MATRIX (1u << 8) /* sys_dtype */
 #define TDMA_INT8_SIGN (1u << 13)
 #define TDMA_WAIT_SHIFT 16u
@@ -75,6 +77,27 @@ typedef struct {
   uint32_t ns, cs, hs;
 } tpui_endpoint;
 
+/* Little-endian 32-bit descriptor access (all descriptor slots are 4-byte
+ * aligned; emits a single sw or lw on RV64 without strict-aliasing UB). */
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+typedef uint32_t __attribute__((may_alias)) tpui_word;
+static inline void tpui_put32(unsigned char *dst, uint32_t v) {
+  *(tpui_word *)__builtin_assume_aligned(dst, 4) = v;
+}
+static inline uint32_t tpui_get32(const unsigned char *src) {
+  return *(const tpui_word *)__builtin_assume_aligned(src, 4);
+}
+#else
+static inline void tpui_put32(unsigned char *dst, uint32_t v) {
+  for (unsigned i = 0; i < 4; ++i) dst[i] = (unsigned char)(v >> (8u * i));
+}
+static inline uint32_t tpui_get32(const unsigned char *src) {
+  uint32_t v = 0;
+  for (unsigned i = 0; i < 4; ++i) v |= (uint32_t)src[i] << (8u * i);
+  return v;
+}
+#endif
+
 int tpui_building(tpu_context *ctx);
 bool tpui_overlaps(uint64_t a, uint64_t a_bytes, uint64_t b, uint64_t b_bytes);
 uint32_t tpui_planes(tpu_dtype dtype);
@@ -95,6 +118,11 @@ void tpui_record(tpu_context *ctx, uint64_t bus, uint64_t bytes, bool write);
 void tpui_dma_words(uint32_t words[16], uint32_t control, uint32_t format,
                     const tpui_endpoint *dst, const tpui_endpoint *src,
                     uint16_t value);
+/* Decode the DDR bytes a TDMA command writes into runs of `w` bytes, N x C x H
+ * of them at the N, C and H byte strides. Runs less than a cache line apart are
+ * merged: no whole line fits between them. False for a local destination. */
+bool tpui_dma_writes(const uint32_t words[16], uint64_t line,
+                     tpui_endpoint *runs);
 /* Append a TDMA or TIU descriptor and update cross-engine synchronization
  * waits according to TPU_OVERLAP. */
 int tpui_emit_dma(tpu_context *ctx, const uint32_t words[16], tpu_view *local,

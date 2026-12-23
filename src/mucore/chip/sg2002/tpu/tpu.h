@@ -171,9 +171,11 @@ struct tpu_context {
   uint32_t nreads, nwrites;    /* DDR ranges the batch reads, writes */
   uint32_t running;            /* the group in flight */
   bool dma_pending, pio;       /* EOD outstanding; inline copy job */
+  bool gapped;                 /* a DDR write skips whole cache lines */
   uint32_t start_tick, timeout_ticks;
   tpu_group groups[TPU_MAX_GROUPS];
   tpu_range reads[TPU_MAX_RANGES], writes[TPU_MAX_RANGES];
+  uint32_t inline_words[16]; /* the command of the last inline copy */
   tpu_view tensors[TPU_MAX_TENSORS];
 };
 
@@ -350,10 +352,14 @@ int tpu_pool_avg(tpu_context *ctx, tpu_tensor dst, tpu_tensor src,
                  const tpu_output *output);
 
 /* Submitting a batch transfers ownership of its DDR ranges and descriptor
- * buffers to the device until tpu_poll() or tpu_wait() completes. tpu_poll()
- * checks once and returns TPU_EBUSY while running; tpu_wait() polls until
- * completion. After TPU_FAULT, keep all buffers reserved until tpu_recover()
- * succeeds.
+ * buffers to the device until tpu_poll() or tpu_wait() completes. Ownership of
+ * what the batch writes extends to whole cache lines: until then the CPU must
+ * not write any byte of a line (config.cache_line) that a DDR write touches,
+ * even beside the written bytes, or either side's data may be lost. Lines
+ * between the rows of a strided write that no row touches stay the CPU's.
+ * tpu_poll() checks once and returns TPU_EBUSY while running; tpu_wait() polls
+ * until completion. After TPU_FAULT, keep all buffers reserved until
+ * tpu_recover() succeeds.
  *
  * tpu_recover() resets the engines only after tpu_drain() succeeds (bounded by
  * drain_limit; recorded in diag.d_status and diag.drain_polls), because

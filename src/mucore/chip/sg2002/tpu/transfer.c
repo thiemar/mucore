@@ -38,6 +38,42 @@ void tpui_dma_words(uint32_t words[16], uint32_t control, uint32_t format,
   words[15] = 0;
 }
 
+bool tpui_dma_writes(const uint32_t words[16], uint64_t line,
+                     tpui_endpoint *runs) {
+  if ((words[0] & TDMA_DIR_MASK) == TDMA_DIR_LOAD) return false;
+  tpui_endpoint e =
+      unit(((uint64_t)(words[13] >> 16 & 0xffu) << 32) | words[11]);
+  if (words[0] & TDMA_TRANS_FMT) {
+    e.w = words[7]; /* the length of a linear copy */
+  } else {
+    /* The source N counts batches for both sides, but matrix mode counts rows
+     * in both N and C: take C, whose stride is the row pitch. */
+    if (!(words[1] & TDMA_MATRIX)) e.n = words[13] & 0xffffu;
+    e.c = words[8] & 0xffffu;
+    e.h = words[9] >> 16;
+    e.w = (words[9] & 0xffffu) * (TDMA_DST_IS_BF16(words[1]) ? 2u : 1u);
+    e.ns = words[5];
+    e.cs = (words[14] & UINT32_C(0xffff0000)) | (words[4] >> 16);
+    e.hs = words[4] & 0xffffu;
+    /* Writes with overlapping strides are rejected, so no stride is shorter
+     * than the run before it. */
+    if (e.h == 1u || e.hs - e.w < line) {
+      e.w += (e.h - 1u) * e.hs;
+      e.h = 1u;
+      if (e.c == 1u || e.cs - e.w < line) {
+        e.w += (e.c - 1u) * e.cs;
+        e.c = 1u;
+        if (e.n == 1u || e.ns - e.w < line) {
+          e.w += (e.n - 1u) * e.ns;
+          e.n = 1u;
+        }
+      }
+    }
+  }
+  *runs = e;
+  return true;
+}
+
 static int transfer(tpu_context *ctx, uint32_t control, uint32_t format,
                     const tpui_endpoint *dst, const tpui_endpoint *src,
                     uint16_t value, tpu_view *local, bool writes_local) {
