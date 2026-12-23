@@ -210,8 +210,9 @@ int main() {
     g_cfg = BringupConfig::defaults();
   }
 
-  // Test documented AES-128 block accelerator against FIPS-197 Appendix B test
-  // vector (key 2b7e..., pt 3243..., ct 3925841d02dc09fbdc118597196a0b32).
+  // Test documented AES-128 block accelerator in both directions against
+  // FIPS-197 Appendix B test vector (key 2b7e..., pt 3243..., ct
+  // 3925841d02dc09fbdc118597196a0b32).
   static constexpr uint8_t kFipsKey[16] = {
       0x2BU, 0x7EU, 0x15U, 0x16U, 0x28U, 0xAEU, 0xD2U, 0xA6U,
       0xABU, 0xF7U, 0x15U, 0x88U, 0x09U, 0xCFU, 0x4FU, 0x3CU};
@@ -223,7 +224,9 @@ int main() {
       0xDCU, 0x11U, 0x85U, 0x97U, 0x19U, 0x6AU, 0x0BU, 0x32U};
   uint8_t aes_out[16]{};
   aes::encrypt_block_128(kFipsKey, kFipsPt, aes_out);
-  const bool aes_ok = (std::memcmp(aes_out, kFipsCt, 16U) == 0);
+  const bool aes_enc_ok = (std::memcmp(aes_out, kFipsCt, 16U) == 0);
+  aes::decrypt_block_128(kFipsKey, kFipsCt, aes_out);
+  const bool aes_dec_ok = (std::memcmp(aes_out, kFipsPt, 16U) == 0);
 
   g_can.set_wakeup(wake_can_group);
   (void)g_can.open(g_cfg.can_bitrate, mucore::hal::CanMode::normal);
@@ -251,12 +254,12 @@ int main() {
   std::snprintf(banner, sizeof(banner),
                 "\r\n[mucore] XIAO ESP32-C3 boot cause=%s "
                 "uid=%02x:%02x:%02x:%02x:%02x:%02x "
-                "aes=%s cfg=%s\r\n",
+                "aes=%s/%s cfg=%s\r\n",
                 mucore::platform::reset_cause(), uid_n > 0 ? uid[0] : 0,
                 uid_n > 1 ? uid[1] : 0, uid_n > 2 ? uid[2] : 0,
                 uid_n > 3 ? uid[3] : 0, uid_n > 4 ? uid[4] : 0,
-                uid_n > 5 ? uid[5] : 0, aes_ok ? "OK" : "FAIL",
-                loaded ? "flash" : "defaults");
+                uid_n > 5 ? uid[5] : 0, aes_enc_ok ? "OK" : "FAIL",
+                aes_dec_ok ? "OK" : "FAIL", loaded ? "flash" : "defaults");
   usb_puts(banner);
 
   if (const auto* f = mucore::fault::last()) {
