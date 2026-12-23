@@ -109,6 +109,7 @@ SECTIONS
     } > DRAM
 
     ASSERT(_estack - _ebss >= _min_stack, "not enough DRAM left for the stack")
+    ASSERT(!DEFINED(__global_pointer$), "startup does not set gp, but the linker would relax addresses to it")
     ASSERT((_eiram_text - ORIGIN(IRAM)) <= LENGTH(IRAM), "IRAM overflow into DRAM")
 
     .rtc_noinit (NOLOAD) :

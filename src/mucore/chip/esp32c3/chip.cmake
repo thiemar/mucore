@@ -1,7 +1,9 @@
 # ESP32-C3 (RISC-V RV32IMC, 160 MHz, 4 MiB flash, 400 KiB SRAM):
 # compiler flags, vendored Apache-2.0 SoC headers, optional libphy.a, drivers, linker script.
 set(MUCORE_ARCH "riscv32")
-set(MUCORE_CPU_FLAGS -march=rv32imc_zicsr_zifencei -mabi=ilp32 -mno-relax)
+# Linker relaxation is on: it shortens calls and address loads. The linker script defines no
+# __global_pointer$, so nothing is addressed relative to gp, which startup does not set.
+set(MUCORE_CPU_FLAGS -march=rv32imc_zicsr_zifencei -mabi=ilp32)
 
 if(NOT DEFINED MUCORE_FLASH_SIZE OR "${MUCORE_FLASH_SIZE}" STREQUAL "")
     # Reserve top 64 KiB of 4 MiB flash for persistent config / PHY calibration storage.
