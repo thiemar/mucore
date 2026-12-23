@@ -683,6 +683,14 @@ void WifiSta::handle_rx_frame(const uint8_t* mpdu, size_t len,
                               const hal::WifiRxMeta& meta, uint64_t now_us) {
   MacHeader hdr{};
   if (!parse_mac_header(mpdu, len, hdr)) return;
+  // Fragments are not reassembled, and must not be taken for whole frames: the
+  // first would arrive truncated, and the body of a later one is sender-chosen
+  // bytes that could pass for an LLC/SNAP header (CVE-2020-26142).
+  if (hdr.type != kFrameTypeCtrl &&
+      (hdr.more_fragments || (hdr.seq_ctrl & 0x000FU) != 0U)) {
+    stats_.fragment_drop++;
+    return;
+  }
   if (hdr.type == kFrameTypeMgmt) {
     handle_mgmt_frame(hdr, mpdu, len, meta, now_us);
   } else if (hdr.type == kFrameTypeData) {

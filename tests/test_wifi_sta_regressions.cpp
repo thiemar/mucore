@@ -317,10 +317,33 @@ void test_forged_cleartext_m1_during_rekey() {
   }
 }
 
+// Fragments are not reassembled, so neither end of a fragmented MSDU may reach
+// recv_eth() as if it were a whole frame.
+void test_fragments_are_dropped() {
+  Link l;
+  l.connect_wpa2();
+  const uint8_t payload[40] = "attacker-chosen fragment body";
+  const Frame first = Link::data(kSta, kPeer, kEtherTypeIpv4, payload,
+                                 sizeof(payload), 30U, kFcMoreFrag, 0U);
+  const Frame last = Link::data(kSta, kPeer, kEtherTypeIpv4, payload,
+                                sizeof(payload), 30U, 0U, 1U);
+  l.deliver(l.encrypt_ptk(first, 50U));
+  CHECK(l.recv() == 0U);
+  l.deliver(l.encrypt_ptk(last, 51U));
+  CHECK(l.recv() == 0U);
+  CHECK(l.sta.stats().fragment_drop == 2U);
+
+  const Frame whole =
+      Link::data(kSta, kPeer, kEtherTypeIpv4, payload, sizeof(payload), 31U);
+  l.deliver(l.encrypt_ptk(whole, 52U));
+  CHECK(l.recv() == 14U + sizeof(payload));
+}
+
 }  // namespace
 
 int main() {
   test_repeated_m1_keeps_snonce();
   test_forged_cleartext_m1_during_rekey();
+  test_fragments_are_dropped();
   return test::result();
 }

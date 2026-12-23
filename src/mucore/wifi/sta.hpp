@@ -41,6 +41,7 @@ struct StaStats {
   uint32_t data_tx = 0;
   uint32_t decrypt_fail = 0;
   uint32_t replay_drop = 0;
+  uint32_t fragment_drop = 0;
   uint32_t disconnects = 0;
   uint32_t gtk_rotations = 0;
   uint32_t ptk_rekeys = 0;

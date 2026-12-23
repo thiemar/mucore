@@ -95,6 +95,7 @@ bool parse_mac_header(const uint8_t* mpdu, size_t len, MacHeader& out) {
   out.subtype = static_cast<uint8_t>((fc0 >> 4) & 0x0FU);
   out.to_ds = (fc1 & 0x01U) != 0U;
   out.from_ds = (fc1 & 0x02U) != 0U;
+  out.more_fragments = (fc1 & 0x04U) != 0U;
   out.protected_frame = (fc1 & 0x40U) != 0U;
   out.is_qos = (out.type == kFrameTypeData) && ((out.subtype & 0x08U) != 0U);
   out.duration = load_le16(mpdu + 2U);

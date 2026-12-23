@@ -42,6 +42,7 @@ struct MacHeader {
   uint8_t subtype = 0;
   bool to_ds = false;
   bool from_ds = false;
+  bool more_fragments = false;
   bool protected_frame = false;
   bool is_qos = false;
   uint8_t qos_tid = 0;
