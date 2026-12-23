@@ -83,7 +83,13 @@ def main() -> int:
             # Verify memory.ld was derived from tests/esp32c3_xiao/mubl/board.h.
             mem_ld_txt = mem_ld.read_text(encoding="utf-8")
             assert "0x3F0000" in mem_ld_txt
-            assert ("(64 * 1024)" if wifi_opt == "ON" else "(32 * 1024)") in mem_ld_txt
+
+            # The data starts within 16 bytes of the end of the code in IRAM, which is the same
+            # memory at another address.
+            syms = {f[2]: int(f[0], 16) for f in map(str.split, subprocess.check_output(
+                [str(tc_bin / "riscv32-esp-elf-nm"), str(elf)], text=True).splitlines()) if len(f) == 3}
+            gap = (syms["_sdata"] - 0x3FC80000) - (syms["_eiram_text"] - 0x40380000)
+            assert 0 <= gap < 16, f"{gap} bytes between .iram.text and .data"
 
             # Verify Direct Boot image via esp_image.py.
             subprocess.run(

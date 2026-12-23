@@ -20,11 +20,9 @@
 #define MUCORE_PHY_CAL_FLASH_SECTORS 1
 #define MUCORE_APP_FLASH_SIZE MUCORE_CONFIG_FLASH_ORIGIN
 
-/* On-chip SRAM partition (368 KiB usable across IRAM + DRAM;
- * 16 KiB ICache + 16 KiB ROM reserved). */
+/* On-chip SRAM: 368 KiB usable (16 KiB ICache + 16 KiB ROM reserved). IRAM
+ * takes what the code placed there needs and DRAM gets the rest. */
 #define MUCORE_SRAM_USABLE_SIZE 0x5C000
-#define MUCORE_IRAM_SIZE_NO_WIFI (32 * 1024)
-#define MUCORE_IRAM_SIZE_WIFI (64 * 1024)
 #define MUCORE_MIN_STACK_SIZE (8 * 1024)
 
 /* Verified Seeed Studio XIAO ESP32-C3 + TJA1051 pinout:
