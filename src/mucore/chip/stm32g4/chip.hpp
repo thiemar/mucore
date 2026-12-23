@@ -51,6 +51,8 @@ uint32_t sysclk_hz();
 uint32_t hclk_hz();
 uint32_t pclk1_hz();
 uint32_t pclk2_hz();
+// True when the external oscillator did not start and the PLL runs from HSI16.
+bool hse_fallback();
 }  // namespace clock
 
 namespace gpio {
@@ -70,6 +72,10 @@ void attach_exti(Pin p, Edge edge, void (*callback)(), uint8_t nvic_priority);
 }  // namespace gpio
 
 namespace tick {
+// Start the free-running 1 MHz counter behind platform::time_us(). Called by
+// clock::init(), so TIM2 is not available to the application.
+void start_us_clock();
+// Start the 1 kHz scheduler tick (TIM7).
 void start(uint8_t irq_priority = irq::prio_tick);
 }  // namespace tick
 

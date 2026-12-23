@@ -1,3 +1,4 @@
+#include "mucore/chip/stm32_common/pll.hpp"
 #include "mucore/chip/stm32f4/chip.hpp"
 
 extern uint32_t SystemCoreClock;
@@ -76,12 +77,11 @@ void init(const ClockConfig& cfg) {
   used_hse_fallback = (cfg.hse_hz != 0U) && !hse_ok;
 
   const uint32_t src_hz = hse_ok ? cfg.hse_hz : 16000000U;
-  // Scale PLLM proportionally on HSI fallback so VCO input frequency stays
-  // identical.
-  const uint32_t pll_m = hse_ok
-                             ? cfg.pll_m
-                             : (16000000U * cfg.pll_m) /
-                                   (cfg.hse_hz != 0U ? cfg.hse_hz : 16000000U);
+  // Scale PLLM on HSI fallback so that the VCO input frequency stays the same,
+  // or lower where the ratio is not exact.
+  const uint32_t pll_m =
+      hse_ok ? cfg.pll_m
+             : stm32_common::fallback_pll_m(src_hz, cfg.hse_hz, cfg.pll_m);
   const uint32_t pll_p_bits = (cfg.pll_p / 2U) - 1U;
 
   RCC->PLLCFGR = (pll_m << RCC_PLLCFGR_PLLM_Pos) |
@@ -120,6 +120,7 @@ void init(const ClockConfig& cfg) {
   pclk2_freq = cpu_freq / cfg.apb2_div;
   apb1_tim_freq = (cfg.apb1_div == 1U) ? pclk1_freq : (pclk1_freq * 2U);
   SystemCoreClock = cpu_freq;
+  tick::start_us_clock();
 }
 
 uint32_t cpu_hz() { return cpu_freq; }
