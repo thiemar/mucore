@@ -3,7 +3,9 @@
 # from boards/<board>/mubl/board.h by firmware.cmake).
 set(MUCORE_ARCH "riscv64")
 # Single-precision F enabled; A omitted so std::atomic uses single-core IRQ-masked helpers (atomics.cpp).
-set(MUCORE_CPU_FLAGS -march=rv64imfc_zicsr_zifencei -mabi=lp64f -mcmodel=medany -mno-relax)
+# Linker relaxation is on: it shortens calls and address loads. The linker script defines no
+# __global_pointer$, so nothing is addressed relative to gp, which startup does not set.
+set(MUCORE_CPU_FLAGS -march=rv64imfc_zicsr_zifencei -mabi=lp64f -mcmodel=medany)
 # No RV64 libc in toolchain; libc.cpp provides the required freestanding functions.
 set(MUCORE_CHIP_NOSTDLIB TRUE)
 

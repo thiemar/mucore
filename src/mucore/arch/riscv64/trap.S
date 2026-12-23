@@ -39,6 +39,7 @@ Reset_Handler:
     .type _vector_table, @function
     .option push
     .option norvc
+    .option norelax    /* mtvec needs 4 bytes per entry */
 _vector_table:
     j exception_entry
     .rept 31

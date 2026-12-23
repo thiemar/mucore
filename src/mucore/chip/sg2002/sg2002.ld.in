@@ -83,6 +83,7 @@ SECTIONS
 
     ASSERT(_estack - _stack_limit >= _min_stack, "not enough RAM left for the stack")
     ASSERT((_estack & 15) == 0, "the stack must be 16-byte aligned")
+    ASSERT(!DEFINED(__global_pointer$), "startup does not set gp, but the linker would relax addresses to it")
 
     /DISCARD/ :
     {
