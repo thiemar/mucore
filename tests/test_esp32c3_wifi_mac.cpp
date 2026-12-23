@@ -253,6 +253,38 @@ void test_tx_retries_until_acked() {
   mac.close();
 }
 
+// The hardware never reports on a frame: a missed interrupt, or a channel
+// change that stopped the MAC in the middle of it.
+void test_tx_stall_recovers() {
+  WifiMac& mac = fresh_mac();
+  unsigned queued = 0U;
+  while (queued < 20U && send(mac, static_cast<uint8_t>(queued))) queued++;
+  CHECK(queued < 20U);
+  g_hw.tx_active = false;  // lost
+  mucore::host::advance_us(90000ULL);
+  mac.poll();
+  CHECK(!send(mac, 0xFFU));
+  mucore::host::advance_us(10000ULL);
+  mac.poll();
+  CHECK(mac.tx_fail_count() == 1U);
+  for (unsigned tag = 1U; tag < queued; tag++) {
+    CHECK(g_hw.tx_active && g_hw.tx_frame[39] == tag);
+    mucore::host::advance_us(90000ULL);  // slow, but reported on
+    mac.poll();
+    tx_finish(true);
+  }
+  CHECK(mac.tx_done_count() == queued - 1U);
+  CHECK(!g_hw.tx_active);
+
+  // Idle for longer than the timeout is not a stall.
+  mucore::host::advance_us(500000ULL);
+  mac.poll();
+  CHECK(mac.tx_fail_count() == 1U);
+  CHECK(send(mac, 0x55U));
+  CHECK(g_hw.tx_active && g_hw.tx_frame[39] == 0x55U);
+  mac.close();
+}
+
 // A frame larger than one DMA buffer, which anyone on the channel can send. If
 // the DMA spreads it over descriptors, its first one never gets EOF; if the DMA
 // cuts it off instead, what is left is not a frame either.
@@ -393,6 +425,7 @@ int main() {
   test_rx_recycles_descriptors();
   test_tx_in_order();
   test_tx_retries_until_acked();
+  test_tx_stall_recovers();
   test_oversized_rx_frame_is_dropped();
   test_rx_stall_recovers();
   return test::result();

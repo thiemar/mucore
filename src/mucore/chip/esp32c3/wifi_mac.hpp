@@ -96,6 +96,7 @@ class WifiMac : public hal::WifiMac {
   void start_tx(const TxPacket& pkt);
   void arm_tx_slot();
   void finish_tx(bool ok);
+  void check_tx_stall();
   void handle_tx_irq(uint32_t cause, bool& wake);
 
   hal::FlashStorage* phy_cal_flash_;
@@ -120,6 +121,7 @@ class WifiMac : public hal::WifiMac {
   hal::WifiTxRate tx_rate_ = hal::WifiTxRate::g_6m;
   bool tx_wait_ack_ = false;
   uint8_t tx_attempts_ = 0;
+  uint64_t tx_armed_us_ = 0;
   uint32_t tx_rng_ = 1U;  // backoff generator state, never 0
   std::atomic<bool> tx_in_flight_{false};
   std::atomic<uint32_t> tx_since_pwctrl_{0};

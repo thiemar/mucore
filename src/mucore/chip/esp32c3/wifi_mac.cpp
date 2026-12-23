@@ -173,6 +173,10 @@ constexpr size_t kMaxRxTrailerBytes = 16U;
 // beacon timeout, so a stall need not cost the link.
 constexpr uint64_t kRxStallUs = 2000000ULL;
 
+// Longest wait for the hardware to report on one transmission. The longest
+// frame at 1 Mbit/s takes 13 ms; the rest is for a busy channel.
+constexpr uint64_t kTxStallUs = 100000ULL;
+
 WifiMac* g_wifi_mac = nullptr;
 
 // Order normal-memory accesses against the DMA engine's (fence rw, rw).
@@ -592,6 +596,7 @@ void WifiMac::arm_tx_slot() {
                 mcs | ((frame_len & 0xFFFFU) << 8) | (0x7U << 24));
   }
 
+  tx_armed_us_ = platform::time_us();
   tx_in_flight_.store(true, std::memory_order_release);
   dma_fence();
   mmio::write(tx_slot_plcp0_reg(kTxSlot),
@@ -641,7 +646,10 @@ size_t WifiMac::receive(uint8_t* out, size_t max_len, hal::WifiRxMeta& meta) {
 
 void WifiMac::poll() {
   if (!open_) return;
-  irq::with_ceiling(irq_priority_, [&]() { check_rx_stall(); });
+  irq::with_ceiling(irq_priority_, [&]() {
+    check_rx_stall();
+    check_tx_stall();
+  });
   phy::track_pll();
   if (tx_since_pwctrl_.load(std::memory_order_relaxed) >= 4U) {
     tx_since_pwctrl_.store(0U, std::memory_order_relaxed);
@@ -803,6 +811,22 @@ void WifiMac::handle_tx_irq(uint32_t cause, bool& wake) {
   }
   finish_tx(ok);
   wake = true;
+}
+
+// Take the slot back from a transmission that the hardware never reported on.
+// Only that report lets the next frame start, so a missed one would otherwise
+// block transmission until the MAC is reopened. Runs with the MAC interrupt
+// masked.
+void WifiMac::check_tx_stall() {
+  if (!tx_in_flight_.load(std::memory_order_acquire) ||
+      platform::time_us() - tx_armed_us_ < kTxStallUs) {
+    return;
+  }
+  mmio::write(tx_slot_plcp0_reg(kTxSlot), 0U);
+  // A late report on the old frame must not be taken for the next one's.
+  mmio::write(kTxCompleteClearReg, kTxSlotBit);
+  mmio::write(kTxErrorClearReg, kTxSlotBit | (kTxSlotBit << 16));
+  finish_tx(false);
 }
 
 // Done with the current frame, one way or the other: start the next.
