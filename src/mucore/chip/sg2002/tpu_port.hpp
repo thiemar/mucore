@@ -60,7 +60,7 @@ struct Options {
 enum class Status : uint8_t {
   ok,
   no_ddr,           // µBL reported no usable DDR
-  sram_busy,        // sram::vacate() failed
+  sram_busy,        // sram::vacate() failed, or a restore is unfinished
   invalid_options,  // invalid option value (e.g. drain_us < TPU_DRAIN_READS)
   already_open,     // open() already called
 };
@@ -68,12 +68,16 @@ enum class Status : uint8_t {
 const char* status_name(Status s);
 
 // Vacate SRAM if needed and register this port as the SRAM user. Supports
-// small-core execution with D-cache enabled or disabled.
+// small-core execution with D-cache enabled or disabled. Returns sram_busy
+// while an earlier restore of the SRAM is unfinished (see close()).
 Status open(const Options& options);
 bool is_open();
 // Release the TPU, restore clock gates, unregister the SRAM user, and restore
 // µBL's SRAM regions and big-core loop. Returns false if a job is in flight or
-// sram::restore() fails.
+// sram::restore() fails, for example because a big-core job runs for longer
+// than 100 ms. In the latter case the port is closed but the restore is
+// unfinished: open() is refused, and close() tries again and keeps returning
+// false, until it succeeds.
 bool close();
 // Update keep_clocked, irq, recovery, settle_us, and drain_us between jobs
 // (vacate_us applies only to open()). Returns false before open(), while a

@@ -21,7 +21,11 @@ inline void write(uintptr_t addr, uint32_t val) {
 }
 // NOLINTEND(performance-no-int-to-ptr)
 
-inline void fence() { __asm volatile("fence iorw, iorw" ::: "memory"); }
+inline void fence() {
+#if defined(__riscv)
+  __asm volatile("fence iorw, iorw" ::: "memory");
+#endif
+}
 
 inline void write_now(uintptr_t addr, uint32_t val) {
   write(addr, val);

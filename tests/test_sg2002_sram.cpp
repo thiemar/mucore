@@ -39,17 +39,18 @@ using Job = uint64_t (*)(uint64_t);
 
 // ---- Clock ------------------------------------------------------------------
 
-// Only the core whose turn it is runs. Reading the clock takes 0.2 us and
-// passes the turn to the other core.
+// Only the core whose turn it is runs. Reading the clock takes 0.2 us (more
+// during a long job) and passes the turn to the other core.
 pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t turned = PTHREAD_COND_INITIALIZER;
 bool big_turn = false;
 uint64_t ticks = 0;
+uint64_t ticks_per_read = 5U;
 thread_local bool on_big = false;
 
 uint64_t read_clock() {
   pthread_mutex_lock(&mutex);
-  ticks += 5U;
+  ticks += ticks_per_read;
   big_turn = !on_big;
   pthread_cond_broadcast(&turned);
   while (big_turn != on_big) pthread_cond_wait(&turned, &mutex);
@@ -109,7 +110,9 @@ void* big_core(void* /*arg*/) {
 uint64_t add_one(uint64_t n) { return n + 1U; }
 
 uint64_t run_for_us(uint64_t us) {
+  if (us > 10000U) ticks_per_read = 250U;
   wait_us(us);
+  ticks_per_read = 5U;
   return us;
 }
 
@@ -229,6 +232,48 @@ void test_outcomes() {
   CHECK(job_runs());
 }
 
+bool user_stops = false;
+bool stop_user(void* /*ctx*/, bool /*wait*/) { return user_stops; }
+
+// After a restore() that failed half way, nobody gets the SRAM until another
+// one succeeds.
+void test_unfinished_restore() {
+  CHECK(sram::vacate(1000U) == sram::Status::ok);
+  scribble();
+
+  // The user did not stop: it keeps the SRAM.
+  sram::set_user(stop_user, nullptr);
+  CHECK(!sram::restore());
+  CHECK(sram::vacated() && !sram::restore_unfinished());
+  CHECK(sram::vacate(1000U) == sram::Status::ok);
+  CHECK(*sram_word(0) == ~uint64_t{0});
+  user_stops = true;
+
+  // The big core is busy for longer than restore() waits. µBL is back in the
+  // SRAM by then, and the big core returns to it when its job ends.
+  CHECK(big::run(run_for_us, 150000U));
+  wait_us(50U);
+  CHECK(!sram::restore());
+  CHECK(ubl_intact());
+  CHECK(!sram::vacated() && sram::restore_unfinished());
+  CHECK(sram::vacate(0U) == sram::Status::restoring);
+  CHECK(!big::ready());
+  uint64_t result = 0;
+  CHECK(finish(&result, 100000U) == big::Poll::done && result == 150000U);
+  wait_us(10U);
+  CHECK(!sram::vacated());
+  CHECK(sram::vacate(1000U) == sram::Status::restoring);
+  CHECK(sram::restore());
+  CHECK(ubl_intact() && !sram::restore_unfinished());
+  CHECK(job_runs());
+
+  sram::set_user(nullptr, nullptr);
+  CHECK(sram::vacate(1000U) == sram::Status::ok);
+  scribble();
+  CHECK(job_runs());
+  CHECK(sram::restore() && ubl_intact() && job_runs());
+}
+
 }  // namespace
 
 uint64_t mucore_riscv64_host_time() { return read_clock(); }
@@ -271,5 +316,6 @@ int main() {
   if (pthread_create(&thread, nullptr, big_core, nullptr) != 0) return 1;
   test_handover();
   test_outcomes();
+  test_unfinished_restore();
   return test::result();
 }

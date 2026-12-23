@@ -223,9 +223,10 @@ Part& g_low = g_parts[1];
 
 bool g_moved = false;    // big core migrated to DDR loop
 bool g_vacated = false;  // µBL SRAM regions backed up; SRAM available for user
-bool g_restoring = false;
-uint32_t g_req_seq = 0;   // last job sequence posted to DDR queue
-mubl::Sg2002Ddr g_ddr{};  // DDR descriptor cached prior to vacate()
+bool g_restoring = false;   // in restore(), which a fault may re-enter
+bool g_unfinished = false;  // restore() failed after the SRAM user had stopped
+uint32_t g_req_seq = 0;     // last job sequence posted to DDR queue
+mubl::Sg2002Ddr g_ddr{};    // DDR descriptor cached prior to vacate()
 sram::ParkCounts g_counts{};
 sram::Quiesce g_quiesce = nullptr;
 void* g_quiesce_ctx = nullptr;
@@ -322,6 +323,27 @@ bool rejoin_big() {
   }
 }
 
+// Stop the SRAM user and write µBL's regions back. g_vacated ends here: a later
+// restore() must not write them again, as the big core may be running from
+// them.
+bool put_ubl_back() {
+  if (g_vacated && !stop_user(false)) return false;  // the user keeps the SRAM
+  g_unfinished = true;
+  if (!g_vacated) return true;
+  for (const Part& p : g_parts) {
+    if (checksum(p.copy, p.words) != p.sum) return false;
+  }
+  for (const Part& p : g_parts) put_back(p);
+  for (const Part& p : g_parts) {
+    if (!same(p)) {
+      put_back(p);  // retry once in case of a trailing write from SRAM user
+      if (!same(p)) return false;
+    }
+  }
+  g_vacated = false;
+  return true;
+}
+
 }  // namespace
 
 namespace sram {
@@ -340,11 +362,14 @@ const char* status_name(Status s) {
       return "the big core did not move";
     case Status::copy_error:
       return "the copy of µBL did not read back";
+    case Status::restoring:
+      return "a restore has not finished";
   }
   return "?";
 }
 
 Status vacate(uint32_t timeout_us) {
+  if (g_unfinished) return Status::restoring;
   if (g_vacated) return Status::ok;
   if (g_moved) return Status::big_timeout;  // previous migration timed out
   const mubl::Sg2002Ddr d = mubl::sg2002_ddr();
@@ -405,7 +430,9 @@ Status vacate(uint32_t timeout_us) {
   return Status::ok;
 }
 
-bool vacated() { return g_vacated; }
+bool vacated() { return g_vacated && !g_unfinished; }
+
+bool restore_unfinished() { return g_unfinished; }
 
 void set_user(Quiesce quiesce, void* ctx) {
   g_quiesce = quiesce;
@@ -416,23 +443,11 @@ bool restore() {
   if (!g_moved) return true;
   if (g_restoring) return false;
   g_restoring = true;
-  if (g_vacated) {
-    if (!stop_user(false)) return false;
-    for (const Part& p : g_parts) {
-      if (checksum(p.copy, p.words) != p.sum) return false;
-    }
-    for (const Part& p : g_parts) put_back(p);
-    for (const Part& p : g_parts) {
-      if (!same(p)) {
-        put_back(p);  // retry once in case of a trailing write from SRAM user
-        if (!same(p)) return false;
-      }
-    }
-  }
-  if (!rejoin_big()) return false;
-  g_vacated = false;
-  g_moved = false;
+  const bool done = put_ubl_back() && rejoin_big();
   g_restoring = false;
+  if (!done) return false;
+  g_moved = false;
+  g_unfinished = false;
   return true;
 }
 
