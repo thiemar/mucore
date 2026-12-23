@@ -71,7 +71,7 @@ SECTIONS
         . = ALIGN(8);
         *(.noinit .noinit.*)
         . = ALIGN(16);
-        _stack_limit = .;   /* lower bound for stack pointer checked in trap.S */
+        _stack_limit = .;   /* end of static data; used below at link time only, no code checks sp */
     } > RAM
 
     ._stack_reserve (NOLOAD) :
