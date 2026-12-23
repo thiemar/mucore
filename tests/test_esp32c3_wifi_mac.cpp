@@ -347,8 +347,19 @@ void test_tx_stall_recovers() {
   mucore::host::advance_us(500000ULL);
   mac.poll();
   CHECK(mac.tx_fail_count() == 1U);
-  CHECK(send(mac, 0x55U));
-  CHECK(g_hw.tx_active && g_hw.tx_frame[39] == 0x55U);
+
+  // Nor does a report that comes with nothing in the slot upset the queue.
+  for (const bool acked : {false, true}) {
+    g_hw.tx_active = true;
+    tx_finish(acked);
+  }
+  CHECK(!g_hw.tx_active);
+  for (uint8_t tag = 0x50U; tag < 0x55U; tag++) CHECK(send(mac, tag));
+  for (uint8_t tag = 0x50U; tag < 0x55U; tag++) {
+    CHECK(g_hw.tx_active && g_hw.tx_frame[39] == tag);
+    tx_finish(true);
+  }
+  CHECK(!g_hw.tx_active);
   mac.close();
 }
 

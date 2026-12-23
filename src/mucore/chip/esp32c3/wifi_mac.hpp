@@ -103,8 +103,7 @@ class WifiMac : public hal::WifiMac {
   void append_rx_desc(uint8_t index);
   void drain_rx_dma(bool& wake);
   void kick_tx();
-  void start_tx(const TxPacket& pkt);
-  void arm_tx_slot();
+  void arm_tx_slot(const TxPacket& pkt);
   void finish_tx(bool ok);
   void check_tx_stall();
   void handle_tx_irq(uint32_t cause, bool& wake);
@@ -127,12 +126,10 @@ class WifiMac : public hal::WifiMac {
   uint8_t rx_chained_ = 0;
   uint64_t last_rx_us_ = 0;  // last time a frame came off the chain
 
-  // Single active TX DMA descriptor + static buffer for hardware TX slot 4.
+  // Single active TX DMA descriptor for hardware TX slot 4. While tx_in_flight_
+  // is set, it points at the oldest packet in tx_ring_, which stays there until
+  // the hardware is done with it.
   DmaDesc tx_desc_{};
-  alignas(4) uint8_t tx_active_buf_[max_mpdu_bytes + 4]{};
-  uint16_t tx_len_ = 0;
-  hal::WifiTxRate tx_rate_ = hal::WifiTxRate::g_6m;
-  bool tx_wait_ack_ = false;
   uint8_t tx_attempts_ = 0;
   uint64_t tx_armed_us_ = 0;
   uint32_t tx_rng_ = 1U;  // backoff generator state, never 0

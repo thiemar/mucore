@@ -484,9 +484,7 @@ void WifiMac::close() {
   if (!open_) return;
   // WifiSta::shutdown() queues a deauth and closes at once. Serve the MAC from
   // here as well, in case the caller's own priority masks its interrupt.
-  for (uint32_t waited_us = 0U;
-       waited_us < kCloseFlushUs &&
-       (tx_in_flight_.load(std::memory_order_acquire) || !tx_ring_.empty());
+  for (uint32_t waited_us = 0U; waited_us < kCloseFlushUs && !tx_ring_.empty();
        waited_us += kCloseFlushStepUs) {
     platform::delay_us(kCloseFlushStepUs);
     irq::with_ceiling(irq_priority_, [this]() { on_irq(); });
@@ -542,25 +540,14 @@ void WifiMac::set_scan_filter(bool beacons, bool mgmt_and_data) {
   });
 }
 
-void WifiMac::start_tx(const TxPacket& pkt) {
-  // Copy MPDU into dedicated active TX DRAM buffer; hardware appends 4-byte
-  // FCS.
-  std::memcpy(tx_active_buf_, pkt.data, pkt.len);
-  tx_len_ = pkt.len;
-  tx_rate_ = pkt.rate;
-  const bool is_unicast = (pkt.data[4] & 0x01U) == 0U;
-  tx_wait_ack_ = pkt.wait_for_ack && is_unicast;
-  tx_attempts_ = 0U;
-  arm_tx_slot();
-}
-
-// Hand the frame in tx_active_buf_ to the hardware for one more transmission.
-void WifiMac::arm_tx_slot() {
-  const uint32_t frame_len = static_cast<uint32_t>(tx_len_) + 4U;
+// Hand the packet at the front of tx_ring_ to the hardware for one more
+// transmission. The hardware appends the 4-byte FCS.
+void WifiMac::arm_tx_slot(const TxPacket& pkt) {
+  const uint32_t frame_len = static_cast<uint32_t>(pkt.len) + 4U;
   tx_desc_.flags = (frame_len & kDmaSizeMask) |
                    ((frame_len << kDmaLenShift) & kDmaLenMask) | kDmaSucEofBit |
                    kDmaOwnerBit;
-  tx_desc_.buf = bus_addr(tx_active_buf_);
+  tx_desc_.buf = bus_addr(pkt.data);
   tx_desc_.next = 0U;
   dma_fence();
 
@@ -580,15 +567,15 @@ void WifiMac::arm_tx_slot() {
   mmio::write(tx_slot_cfg_reg(kTxSlot),
               (10U & 0xFFFU) | (backoff << 12) | ((2U & 0xFU) << 24));
 
-  const uint32_t dur = static_cast<uint32_t>(tx_active_buf_[2]) |
-                       (static_cast<uint32_t>(tx_active_buf_[3]) << 8);
+  const uint32_t dur = static_cast<uint32_t>(pkt.data[2]) |
+                       (static_cast<uint32_t>(pkt.data[3]) << 8);
   const uint32_t desc_addr = bus_addr(&tx_desc_) & kPlcp0DmaAddrMask;
   const uint32_t plcp0 =
-      desc_addr | kPlcp0BaseBit | (tx_wait_ack_ ? kPlcp0WaitAckBit : 0U);
+      desc_addr | kPlcp0BaseBit | (pkt.wait_for_ack ? kPlcp0WaitAckBit : 0U);
   mmio::write(tx_slot_plcp0_reg(kTxSlot), plcp0);
 
-  const uint8_t hw_rate = static_cast<uint8_t>(tx_rate_);
-  const bool ht = hal::is_ht_rate(tx_rate_);
+  const uint8_t hw_rate = static_cast<uint8_t>(pkt.rate);
+  const bool ht = hal::is_ht_rate(pkt.rate);
   uint32_t ack_rate = 11U;  // Default 6 Mbps OFDM ACK rate
   if (hw_rate <= 7U) {
     ack_rate = hw_rate;
@@ -630,10 +617,10 @@ void WifiMac::arm_tx_slot() {
 
 void WifiMac::kick_tx() {
   if (tx_in_flight_.load(std::memory_order_acquire)) return;
-  TxPacket pkt{};
-  if (tx_ring_.pop(pkt)) {
-    start_tx(pkt);
-  }
+  const TxPacket* const pkt = tx_ring_.peek();
+  if (pkt == nullptr) return;
+  tx_attempts_ = 0U;
+  arm_tx_slot(*pkt);
 }
 
 bool WifiMac::transmit(const uint8_t* mpdu, size_t len, hal::WifiTxRate rate,
@@ -641,20 +628,17 @@ bool WifiMac::transmit(const uint8_t* mpdu, size_t len, hal::WifiTxRate rate,
   if (!open_ || mpdu == nullptr || len < 10U || len > max_mpdu_bytes) {
     return false;
   }
-  TxPacket pkt{};
-  pkt.len = static_cast<uint16_t>(len);
-  pkt.rate = rate;
-  pkt.wait_for_ack = wait_for_ack;
-  std::memcpy(pkt.data, mpdu, len);
-
   bool ok = false;
   irq::with_ceiling(irq_priority_, [&]() {
-    if (!tx_in_flight_.load(std::memory_order_acquire) && tx_ring_.empty()) {
-      start_tx(pkt);
-      ok = true;
-    } else {
-      ok = tx_ring_.push(pkt);
-    }
+    TxPacket* const pkt = tx_ring_.reserve();
+    if (pkt == nullptr) return;
+    pkt->len = static_cast<uint16_t>(len);
+    pkt->rate = rate;
+    pkt->wait_for_ack = wait_for_ack && (mpdu[4] & 0x01U) == 0U;  // unicast
+    std::memcpy(pkt->data, mpdu, len);
+    tx_ring_.commit();
+    kick_tx();
+    ok = true;
   });
   return ok;
 }
@@ -842,11 +826,14 @@ void WifiMac::handle_tx_irq(uint32_t cause, bool& wake) {
 
   if (!finished) return;
   mmio::write(tx_slot_plcp0_reg(kTxSlot), 0U);
-  if (!ok && tx_wait_ack_ && tx_attempts_ < kTxMaxAttempts) {
+  // A report that comes after check_tx_stall() gave up on it is for no frame.
+  TxPacket* const pkt = tx_ring_.peek();
+  if (pkt == nullptr) return;
+  if (!ok && pkt->wait_for_ack && tx_attempts_ < kTxMaxAttempts) {
     // Retry (FC bit 11) tells the receiver that it may have this frame already.
     // CCMP leaves the bit out of the AAD, so the MIC still holds.
-    tx_active_buf_[1] |= 0x08U;
-    arm_tx_slot();
+    pkt->data[1] |= 0x08U;
+    arm_tx_slot(*pkt);
     return;
   }
   finish_tx(ok);
@@ -871,6 +858,7 @@ void WifiMac::check_tx_stall() {
 
 // Done with the current frame, one way or the other: start the next.
 void WifiMac::finish_tx(bool ok) {
+  tx_ring_.consume();
   tx_in_flight_.store(false, std::memory_order_release);
   if (ok) {
     tx_done_.fetch_add(1U, std::memory_order_relaxed);
