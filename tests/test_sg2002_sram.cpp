@@ -108,6 +108,11 @@ void* big_core(void* /*arg*/) {
 
 uint64_t add_one(uint64_t n) { return n + 1U; }
 
+uint64_t run_for_us(uint64_t us) {
+  wait_us(us);
+  return us;
+}
+
 uint64_t trapping(uint64_t /*arg*/) { trap(); }
 
 // Wait for the last job, for at most `us`.
@@ -175,6 +180,55 @@ void test_handover() {
   }
 }
 
+// What a job returned, or how it trapped, can still be read after its queue has
+// been given up.
+void test_outcomes() {
+  uint64_t result = 0;
+  CHECK(big::run(run_for_us, 20U) && finish(&result) == big::Poll::done);
+  CHECK(sram::vacate(1000U) == sram::Status::ok);
+  result = 0;
+  CHECK(big::poll(&result) == big::Poll::done && result == 20U);
+  CHECK(big::ready());
+
+  CHECK(big::run(run_for_us, 30U) && finish(&result) == big::Poll::done);
+  scribble();
+  CHECK(sram::restore());
+  result = 0;
+  CHECK(big::poll(&result) == big::Poll::done && result == 30U);
+
+  // From the DDR queue, across a restore() and another vacate().
+  CHECK(sram::vacate(1000U) == sram::Status::ok);
+  result = 0;
+  CHECK(big::poll(&result) == big::Poll::done && result == 30U);
+  CHECK(big::run(trapping, 0U) && finish(nullptr) == big::Poll::fault);
+  CHECK(sram::restore());
+  CHECK(big::poll(nullptr) == big::Poll::fault);
+  CHECK(big::last_trap().mepc == 0xDDU);
+  CHECK(big::run(trapping, 0U) && finish(nullptr) == big::Poll::fault);
+  CHECK(big::last_trap().mepc == 0xB1U);
+  CHECK(sram::vacate(1000U) == sram::Status::ok);
+  CHECK(big::poll(nullptr) == big::Poll::fault);
+  CHECK(big::last_trap().mepc == 0xB1U);
+  CHECK(job_runs() && big::last_trap().mepc == 0xB1U);
+  CHECK(sram::restore());
+
+  // A job still running when restore() is called is waited for.
+  CHECK(sram::vacate(1000U) == sram::Status::ok);
+  CHECK(big::run(run_for_us, 500U));
+  wait_us(50U);
+  CHECK(big::poll(nullptr) == big::Poll::running);
+  CHECK(sram::restore());
+  result = 0;
+  CHECK(big::poll(&result) == big::Poll::done && result == 500U);
+
+  // One that has not been started is reported, not left "running".
+  CHECK(sram::vacate(1000U) == sram::Status::ok);
+  CHECK(big::run(add_one, 1U));
+  CHECK(sram::restore());
+  CHECK(big::poll(nullptr) == big::Poll::fault);
+  CHECK(job_runs());
+}
+
 }  // namespace
 
 uint64_t mucore_riscv64_host_time() { return read_clock(); }
@@ -216,5 +270,6 @@ int main() {
   pthread_t thread{};
   if (pthread_create(&thread, nullptr, big_core, nullptr) != 0) return 1;
   test_handover();
+  test_outcomes();
   return test::result();
 }

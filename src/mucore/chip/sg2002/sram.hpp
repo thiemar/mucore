@@ -77,7 +77,8 @@ ParkCounts park_counts();
 // A trap in µcore's DDR loop itself, outside any job, is recorded for
 // last_trap() and the loop restarts; a job posted but not yet started by then
 // is reported as Poll::fault. A running job delays restore() by up to 100 ms
-// before escalating to a chip reset.
+// before escalating to a chip reset. A job that restore() overtakes before it
+// has started is not run and is reported as Poll::fault, with no new trap.
 namespace big {
 
 enum class Poll : uint8_t { running, done, fault };
@@ -92,6 +93,8 @@ using Job = uint64_t (*)(uint64_t);
 
 bool ready();  // true if the big core can accept a job
 bool run(Job job, uint64_t arg);
+// The outcome of the last job and the last trap. Both stay available across
+// vacate() and restore() until the next job is posted.
 Poll poll(uint64_t* result);
 Trap last_trap();
 uint32_t jobs();  // jobs completed on the active queue

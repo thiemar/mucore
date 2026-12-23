@@ -129,6 +129,10 @@ extern "C" __attribute__((used)) void mucore_sg2002_big_loop(
   for (;;) {
     mucore::cache::dcache_invalidate(&c->cmd, mucore::cache::kLineBytes);
     if (c->cmd == kCmdRejoin) {
+      if (c->req_seq != last_seq) {  // posted too late to start: not run
+        c->state = MUBL_SG2002_BIG_FAULT_;
+        c->ack_seq = c->req_seq;
+      }
       c->loop = kLoopLeaving;
       mucore::cache::dcache_clean(&c->loop, mucore::cache::kLineBytes);
       return;
@@ -226,6 +230,15 @@ sram::ParkCounts g_counts{};
 sram::Quiesce g_quiesce = nullptr;
 void* g_quiesce_ctx = nullptr;
 
+// Where the last job's outcome is. It outlives the queue the job was posted to:
+// BigCtl keeps it after restore(), and vacate(), which reuses both queues,
+// saves it first.
+enum class Outcome : uint8_t { ubl, ddr, saved };
+Outcome g_outcome = Outcome::ubl;
+big::Poll g_saved_poll = big::Poll::running;
+uint64_t g_saved_result = 0;
+big::Trap g_saved_trap{};
+
 // Fixed physical SRAM region base addresses.
 // NOLINTBEGIN(performance-no-int-to-ptr)
 volatile uint64_t* sram_words(const Part& p) {
@@ -277,6 +290,22 @@ sram::ParkCounts live_counts() {
   return c;
 }
 
+big::Trap ubl_trap() {
+  mubl_sg2002_park_sync();
+  const volatile mubl_sg2002_park_t* p = mubl_sg2002_park();
+  big::Trap t;
+  t.mcause = p->mcause;
+  t.mepc = p->mepc;
+  t.mtval = p->mtval;
+  return t;
+}
+
+void save_outcome() {
+  g_saved_poll = big::poll(&g_saved_result);
+  g_saved_trap = big::last_trap();
+  g_outcome = Outcome::saved;
+}
+
 // Signal the DDR big-core loop to rejoin µBL's SRAM loop and wait until the
 // park block reports completion or fault.
 bool rejoin_big() {
@@ -326,6 +355,7 @@ Status vacate(uint32_t timeout_us) {
   }
   g_ddr = d;
   g_counts = live_counts();
+  save_outcome();
 
   volatile BigCtl* c = ctl();
   c->cmd = 0U;
@@ -354,6 +384,7 @@ Status vacate(uint32_t timeout_us) {
     if (c->loop == kLoopServing) break;
     if (mubl_sg2002_big_poll(nullptr) == MUBL_SG2002_BIG_FAULT) {
       g_moved = false;  // trapped on entry; big core remains in µBL's loop
+      g_saved_trap = ubl_trap();
       return Status::big_fault;
     }
     if (now() >= until) {
@@ -428,9 +459,13 @@ bool run(Job job, uint64_t arg) {
     mucore_sg2002_park_job.entry = reinterpret_cast<uintptr_t>(job);
     mucore_sg2002_park_job.arg = arg;
     cache::dcache_clean(&mucore_sg2002_park_job, sizeof(ParkJob));
-    return mubl_sg2002_big_run(
-        mucore_sg2002_big_run_cached,
-        reinterpret_cast<uintptr_t>(&mucore_sg2002_park_job));
+    if (!mubl_sg2002_big_run(
+            mucore_sg2002_big_run_cached,
+            reinterpret_cast<uintptr_t>(&mucore_sg2002_park_job))) {
+      return false;
+    }
+    g_outcome = Outcome::ubl;
+    return true;
   }
   if (!ready()) return false;
   volatile BigCtl* c = ctl();
@@ -440,11 +475,18 @@ bool run(Job job, uint64_t arg) {
   c->req_seq = next;
   cache::dcache_clean(&c->cmd, cache::kLineBytes);
   g_req_seq = next;
+  g_outcome = Outcome::ddr;
   return true;
 }
 
 Poll poll(uint64_t* result) {
-  if (!g_vacated) {
+  if (g_outcome == Outcome::saved) {
+    if (g_saved_poll == Poll::done && result != nullptr) {
+      *result = g_saved_result;
+    }
+    return g_saved_poll;
+  }
+  if (g_outcome == Outcome::ubl) {
     switch (mubl_sg2002_big_poll(result)) {
       case MUBL_SG2002_BIG_DONE:
         return Poll::done;
@@ -466,20 +508,15 @@ Poll poll(uint64_t* result) {
 }
 
 Trap last_trap() {
+  if (g_outcome == Outcome::ubl) return ubl_trap();
+  // The DDR loop also records traps outside any job.
+  const volatile BigCtl* c = ctl();
+  cache::dcache_invalidate(&c->loop, cache::kLineBytes);
+  if (c->traps == 0U) return g_saved_trap;
   Trap t;
-  if (!g_vacated) {
-    mubl_sg2002_park_sync();
-    const volatile mubl_sg2002_park_t* p = mubl_sg2002_park();
-    t.mcause = p->mcause;
-    t.mepc = p->mepc;
-    t.mtval = p->mtval;
-  } else {
-    const volatile BigCtl* c = ctl();
-    cache::dcache_invalidate(&c->loop, cache::kLineBytes);
-    t.mcause = c->mcause;
-    t.mepc = c->mepc;
-    t.mtval = c->mtval;
-  }
+  t.mcause = c->mcause;
+  t.mepc = c->mepc;
+  t.mtval = c->mtval;
   return t;
 }
 
