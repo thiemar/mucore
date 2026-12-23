@@ -170,6 +170,43 @@ void test_phase_and_group0_overrun() {
   CHECK(s.hard_overrun());
 }
 
+// Each group runs on exactly the ticks with tick % divider == phase % divider.
+void test_release_ticks_match_divider_and_phase() {
+  using namespace mucore;
+
+  static uint32_t runs[sched::max_groups];
+  static constexpr uint16_t dividers[sched::max_groups] = {1,  2,   5,
+                                                           10, 100, 65535};
+  static constexpr uint16_t phases[sched::max_groups] = {0,  1,  7,
+                                                         10, 99, 65534};
+  host::set_time_us(0);
+  host::set_auto_run_groups(true);
+  auto& s = sched::scheduler();
+  s.reset();
+  static void (*const fns[sched::max_groups])() = {
+      [] { runs[0]++; }, [] { runs[1]++; }, [] { runs[2]++; },
+      [] { runs[3]++; }, [] { runs[4]++; }, [] { runs[5]++; }};
+  for (unsigned g = 0; g < sched::max_groups; g++) {
+    runs[g] = 0;
+    CHECK(
+        s.add({"g", dividers[g], 2, sched::Deadline::hard, fns[g], phases[g]}));
+  }
+  s.start();
+
+  uint32_t expected[sched::max_groups] = {};
+  bool match = true;
+  for (uint32_t tick = 0; tick < 140000U; tick++) {
+    s.on_tick();
+    for (unsigned g = 0; g < sched::max_groups; g++) {
+      if (tick % dividers[g] == phases[g] % dividers[g]) expected[g]++;
+      match = match && runs[g] == expected[g];
+    }
+  }
+  CHECK(match);
+  CHECK(runs[5] == 2);  // the longest divider, at its last phase
+  CHECK(s.ticks() == 140000U);
+}
+
 void test_deferred_priority_ordering() {
   using namespace mucore;
 
@@ -296,6 +333,7 @@ int main() {
   test_validation_and_limits();
   test_dividers_overruns_and_stats();
   test_phase_and_group0_overrun();
+  test_release_ticks_match_divider_and_phase();
   test_deferred_priority_ordering();
   test_wake_during_run_runs_again();
   test_tick_during_woken_run_is_not_an_overrun();

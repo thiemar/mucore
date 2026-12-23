@@ -15,7 +15,7 @@ void Scheduler::reset() {
   started_ = false;
   hard_overrun_.store(false, std::memory_order_relaxed);
   for (unsigned i = 0; i < max_groups; i++) {
-    cfg_[i] = GroupConfig{};
+    cfg_[i] = Slot{};
     rt_[i].runs.store(0, std::memory_order_relaxed);
     rt_[i].overruns.store(0, std::memory_order_relaxed);
     rt_[i].release_cycles.store(0, std::memory_order_relaxed);
@@ -39,7 +39,8 @@ uint64_t Scheduler::ticks() const {
 bool Scheduler::add(const GroupConfig& cfg) {
   if (started_ || count_ >= max_groups || cfg.divider == 0 || cfg.fn == nullptr)
     return false;
-  cfg_[count_] = cfg;
+  static_cast<GroupConfig&>(cfg_[count_]) = cfg;
+  cfg_[count_].countdown = static_cast<uint16_t>(cfg.phase % cfg.divider);
   count_++;
   return true;
 }
@@ -49,6 +50,18 @@ void Scheduler::start() {
     backend::attach(g, cfg_[g].priority);
   }
   started_ = true;
+}
+
+// Counting down takes a few instructions per group; `tick % divider` would be a
+// 64-bit division, in software on every supported core but RV64.
+bool Scheduler::due(unsigned g) {
+  Slot& s = cfg_[g];
+  if (s.countdown != 0U) {
+    s.countdown--;
+    return false;
+  }
+  s.countdown = static_cast<uint16_t>(s.divider - 1U);
+  return true;
 }
 
 void Scheduler::release(unsigned g, uint32_t now) {
@@ -63,10 +76,9 @@ void Scheduler::release(unsigned g, uint32_t now) {
 
 void Scheduler::on_tick() {
   if (!started_) return;
-  const uint64_t tick = ticks();
-  const auto next = static_cast<uint32_t>(tick) + 1U;
+  const uint32_t next = ticks_lo_.load(std::memory_order_relaxed) + 1U;
   if (next == 0U) {
-    ticks_hi_.store(static_cast<uint32_t>(tick >> 32) + 1U,
+    ticks_hi_.store(ticks_hi_.load(std::memory_order_relaxed) + 1U,
                     std::memory_order_relaxed);
   }
   ticks_lo_.store(next, std::memory_order_release);
@@ -75,7 +87,7 @@ void Scheduler::on_tick() {
   // Release lower-rate groups first so a long tick group cannot delay their
   // release timestamp.
   for (unsigned g = 1; g < count_; g++) {
-    if ((tick % cfg_[g].divider) != (cfg_[g].phase % cfg_[g].divider)) continue;
+    if (!due(g)) continue;
     if (rt_[g].periodic.load(std::memory_order_acquire)) {
       rt_[g].overruns.fetch_add(1, std::memory_order_relaxed);
       if (cfg_[g].deadline == Deadline::hard) {
@@ -87,8 +99,7 @@ void Scheduler::on_tick() {
     release(g, now);
   }
 
-  if (count_ > 0 &&
-      (tick % cfg_[0].divider) == (cfg_[0].phase % cfg_[0].divider)) {
+  if (count_ > 0 && due(0)) {
     rt_[0].release_cycles.store(now, std::memory_order_relaxed);
     run_group(0);
   }

@@ -51,6 +51,7 @@ class Scheduler {
   unsigned count() const { return count_; }
   // Safe to call from any context, including ones the tick can preempt.
   uint64_t ticks() const;
+  // g must be below count().
   const GroupConfig& config(unsigned g) const { return cfg_[g]; }
   GroupStats stats(unsigned g) const;
   bool hard_overrun() const {
@@ -59,6 +60,13 @@ class Scheduler {
   void reset_max();
 
  private:
+  // The initial value is all zeros, so that the scheduler needs no initialiser
+  // in flash.
+  struct Slot : GroupConfig {
+    constexpr Slot() : GroupConfig{nullptr, 0, 0, Deadline::hard, nullptr, 0} {}
+    uint16_t countdown = 0;  // ticks until the next periodic release
+  };
+
   struct Runtime {
     std::atomic<uint32_t> runs{0};
     std::atomic<uint32_t> overruns{0};
@@ -72,9 +80,11 @@ class Scheduler {
     std::atomic<bool> stamped{false};
   };
 
+  // Count one tick for group g; true if it is due for release on this one.
+  bool due(unsigned g);
   void release(unsigned g, uint32_t now);
 
-  GroupConfig cfg_[max_groups]{};
+  Slot cfg_[max_groups]{};
   Runtime rt_[max_groups]{};
   unsigned count_ = 0;
   std::atomic<uint32_t> ticks_lo_{0};
