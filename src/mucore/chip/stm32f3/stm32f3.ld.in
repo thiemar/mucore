@@ -68,7 +68,8 @@ SECTIONS {
         _ebss = .;
     } > RAM
 
-    .noinit (NOLOAD) : {
+    /* Above the RAM that µBL uses, so that it is still there after a reset. */
+    .noinit MAX(ALIGN(4), ORIGIN(RAM) + @MUCORE_NOINIT_OFFSET@) (NOLOAD) : {
         . = ALIGN(4);
         *(.noinit .noinit.*)
         . = ALIGN(4);

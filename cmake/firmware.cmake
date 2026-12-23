@@ -150,6 +150,7 @@ function(mucore_add_firmware)
             set(_split_no_bl TRUE)
         endif()
         set(MUCORE_RAM_RESERVED 0)
+        set(MUCORE_NOINIT_OFFSET 0)
     else()
         set(MUCORE_FLASH_ORIGIN "${FW_FLASH_ORIGIN}")
         set(MUCORE_FLASH_SIZE "${FW_FLASH_SIZE}")
@@ -158,6 +159,9 @@ function(mucore_add_firmware)
         else()
             set(MUCORE_RAM_RESERVED 256)
         endif()
+        # A reset runs µBL first. Its data takes up to 2.7 KB from the start of RAM, its stack up
+        # to 1 KB from the end. Fault records must lie between them to survive.
+        set(MUCORE_NOINIT_OFFSET 3K)
     endif()
 
     # Generate memory.ld for chips whose linker script includes it.

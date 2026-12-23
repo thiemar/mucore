@@ -81,6 +81,11 @@ class MucoreCliTest(unittest.TestCase):
             subprocess.run(["cmake", "--build", "--preset", "demo001-r1-swd"], cwd=str(proj), check=True)
             self.assertTrue((proj / "build" / "demo001-r1-swd" / "demo_sensor.elf").exists())
 
+    @staticmethod
+    def _symbols(elf: Path) -> dict[str, int]:
+        lines = subprocess.check_output(["arm-none-eabi-nm", str(elf)], text=True).splitlines()
+        return {f[2]: int(f[0], 16) for f in (line.split() for line in lines) if len(f) == 3}
+
     def _build_stm32(self, tmp: Path, chip: str, layout: str) -> dict[str, tuple[int, int]]:
         """Scaffold `chip`, build its µBL or SWD preset and return the linked memory regions."""
         proj = tmp / f"{chip}-{layout}"
@@ -110,6 +115,10 @@ class MucoreCliTest(unittest.TestCase):
             # The reset vector must point into the application where the combined image puts it.
             self.assertTrue(len(combined) - len(app) <= offset < len(combined), msg=res["chip"])
             self.assertTrue((build / "org.example.node-v2-1.0-1.0.00000000.bin").is_file())
+            # µBL runs before the application can read the fault record, and clears its own .bss.
+            record = [addr for name, addr in self._symbols(build / "node.elf").items() if "retained" in name]
+            self.assertEqual(len(record), 1)
+            self.assertGreaterEqual(record[0], self._symbols(build / "mubl" / "mubl.elf")["_ebss"])
         link_map = (build / "node.map").read_text(encoding="utf-8")
         return {name: (int(origin, 16), int(size, 16)) for name, origin, size in
                 re.findall(r"^(\w+)\s+(0x\w+)\s+(0x\w+)\s+\w+$", link_map, re.MULTILINE)}
