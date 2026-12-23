@@ -1,6 +1,10 @@
 // Hardware abstraction interfaces for µcore. Everything in portable core/ and
 // drivers/ depends only on these interfaces, never on a specific MCU or board
 // layout.
+//
+// Destructors are protected and not virtual. Nothing is ever deleted through an
+// interface, and a virtual one would link operator delete, and with it free()
+// and malloc(), into every image.
 #pragma once
 
 #include <cstddef>
@@ -11,7 +15,6 @@ namespace mucore::hal {
 
 class SpiDevice {
  public:
-  virtual ~SpiDevice() = default;
   // Perform a full-duplex transfer of n bytes with CS asserted around the
   // frame. Either tx or rx may be nullptr (sends 0x00 if tx == nullptr).
   virtual bool transfer(const uint8_t* tx, uint8_t* rx, size_t n) = 0;
@@ -24,14 +27,19 @@ class SpiDevice {
   // Enforce a minimum quiet interval after CS deassertion before the next
   // transfer (e.g. sensor inter-transfer recovery time).
   virtual void set_min_gap_us(uint32_t us) { (void)us; }
+
+ protected:
+  ~SpiDevice() = default;
 };
 
 class I2cDevice {
  public:
-  virtual ~I2cDevice() = default;
   virtual bool write(const uint8_t* data, size_t n) = 0;
   virtual bool write_read(const uint8_t* tx, size_t ntx, uint8_t* rx,
                           size_t nrx) = 0;
+
+ protected:
+  ~I2cDevice() = default;
 };
 
 // Block storage in 512-byte sectors (SD card, etc.).
@@ -39,7 +47,6 @@ class BlockDevice {
  public:
   static constexpr size_t sector_bytes = 512;
 
-  virtual ~BlockDevice() = default;
   virtual bool present() = 0;
   virtual bool init() = 0;
   virtual bool ready() const = 0;
@@ -47,11 +54,13 @@ class BlockDevice {
   virtual bool read(uint32_t sector, uint8_t* buf, uint32_t count) = 0;
   virtual bool write(uint32_t sector, const uint8_t* buf, uint32_t count) = 0;
   virtual bool sync() = 0;
+
+ protected:
+  ~BlockDevice() = default;
 };
 
 class UartPort {
  public:
-  virtual ~UartPort() = default;
   virtual size_t write(const uint8_t* data, size_t n) = 0;
   virtual size_t read(uint8_t* data, size_t max) = 0;
   virtual size_t available() const = 0;
@@ -66,6 +75,9 @@ class UartPort {
   // (software TX ring empty and UART shift-register transmission complete).
   virtual bool tx_idle() const { return true; }
   virtual uint32_t rx_overruns() const { return 0; }
+
+ protected:
+  ~UartPort() = default;
 };
 
 struct CanFrame {
@@ -126,7 +138,6 @@ struct CanFilter {
 
 class CanBus {
  public:
-  virtual ~CanBus() = default;
   virtual bool open(uint32_t bitrate, CanMode mode = CanMode::normal) = 0;
   virtual void close() {}
   virtual bool is_open() const { return false; }
@@ -190,6 +201,9 @@ class CanBus {
   virtual uint32_t bitrate() const { return 0; }
   // Optional callback invoked from RX/TX interrupts to wake a scheduler group.
   virtual void set_wakeup(void (*fn)()) { (void)fn; }
+
+ protected:
+  ~CanBus() = default;
 };
 
 // Combines live controller error state with a decaying recent-RX-drop window so
@@ -233,28 +247,33 @@ class CanErrorTracker {
 
 class GpioOut {
  public:
-  virtual ~GpioOut() = default;
   virtual void write(bool high) = 0;
+
+ protected:
+  ~GpioOut() = default;
 };
 
 class GpioIn {
  public:
-  virtual ~GpioIn() = default;
   virtual bool read() const = 0;
+
+ protected:
+  ~GpioIn() = default;
 };
 
 // Hardware rising-edge capture for a 1PPS timing pulse (e.g. GNSS TIMEPULSE).
 class PpsCapture {
  public:
-  virtual ~PpsCapture() = default;
   virtual bool take_pulse(uint64_t& ts_us) = 0;
   virtual uint32_t pulse_count() const = 0;
+
+ protected:
+  ~PpsCapture() = default;
 };
 
 // Page-oriented non-volatile storage for persistent runtime configuration.
 class FlashStorage {
  public:
-  virtual ~FlashStorage() = default;
   virtual size_t page_size() const = 0;
   virtual size_t page_count() const = 0;
   virtual bool read(size_t page, size_t offset, uint8_t* out,
@@ -262,6 +281,9 @@ class FlashStorage {
   virtual bool erase_page(size_t page) = 0;
   virtual bool program(size_t page, size_t offset, const uint8_t* data,
                        size_t n) = 0;
+
+ protected:
+  ~FlashStorage() = default;
 };
 
 }  // namespace mucore::hal
