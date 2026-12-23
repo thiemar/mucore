@@ -106,6 +106,7 @@ class WifiSta {
   };
 
   void reset_connection_state();
+  void drop_link(uint64_t now_us);
   void record_scan_result(const BeaconInfo& info);
   void enter_auth(const BeaconInfo& target, uint64_t now_us);
   void send_probe_on_channel(uint8_t ch);
@@ -183,6 +184,7 @@ class WifiSta {
   uint64_t last_tx_retry_us_ = 0ULL;
   uint64_t last_beacon_us_ = 0ULL;
   uint8_t scan_channel_ = 1U;
+  bool restart_dwell_ = false;  // first poll() after connect() derived a PMK
   uint8_t retry_count_ = 0U;
 
   BeaconInfo scan_results_[kMaxScanResults]{};

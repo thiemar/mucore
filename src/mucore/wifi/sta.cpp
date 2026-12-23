@@ -92,6 +92,7 @@ void WifiSta::reset_connection_state() {
   have_eapol_replay_ = false;
   aid_ = 0U;
   retry_count_ = 0U;
+  restart_dwell_ = false;
   eth_rx_.clear();
 }
 
@@ -195,6 +196,7 @@ bool WifiSta::connect(const StaConfig& cfg, uint64_t now_us) {
     crypto::derive_pmk(cfg.passphrase, plen,
                        reinterpret_cast<const uint8_t*>(target_ssid_),
                        target_ssid_len_, pmk_);
+    restart_dwell_ = true;  // that took long enough to make now_us stale
   } else {
     use_wpa2_ = false;
     std::memset(pmk_, 0, sizeof(pmk_));
@@ -509,6 +511,25 @@ void WifiSta::handle_eapol(const uint8_t* eapol, size_t eapol_len,
   }
 }
 
+// Lost or gave up on the current BSS: forget its keys, then scan for the
+// network again or go idle.
+void WifiSta::drop_link(uint64_t now_us) {
+  stats_.disconnects++;
+  reset_connection_state();
+  const bool rescan = auto_reconnect_ && connect_requested_;
+  mac_.set_bssid_filter(nullptr, false);
+  mac_.set_scan_filter(rescan, false);
+  if (!rescan) {
+    state_ = StaState::idle;
+    return;
+  }
+  state_ = StaState::scanning;
+  state_enter_us_ = now_us;
+  last_tx_retry_us_ = now_us;
+  scan_channel_ = hint_channel_ != 0U ? hint_channel_ : 1U;
+  send_probe_on_channel(scan_channel_);
+}
+
 void WifiSta::handle_mgmt_frame(const MacHeader& hdr, const uint8_t* mpdu,
                                 size_t len, const hal::WifiRxMeta& meta,
                                 uint64_t now_us) {
@@ -592,21 +613,7 @@ void WifiSta::handle_mgmt_frame(const MacHeader& hdr, const uint8_t* mpdu,
   }
 
   if (is_teardown) {
-    stats_.disconnects++;
-    reset_connection_state();
-    if (auto_reconnect_ && connect_requested_) {
-      state_ = StaState::scanning;
-      state_enter_us_ = now_us;
-      last_tx_retry_us_ = now_us;
-      scan_channel_ = hint_channel_ != 0U ? hint_channel_ : 1U;
-      mac_.set_bssid_filter(nullptr, false);
-      mac_.set_scan_filter(true, false);
-      send_probe_on_channel(scan_channel_);
-    } else {
-      mac_.set_bssid_filter(nullptr, false);
-      mac_.set_scan_filter(false, false);
-      state_ = StaState::idle;
-    }
+    drop_link(now_us);
   }
 }
 
@@ -753,6 +760,10 @@ void WifiSta::poll(uint64_t now_us) {
       break;
 
     case StaState::scanning:
+      if (restart_dwell_) {
+        restart_dwell_ = false;
+        last_tx_retry_us_ = now_us;
+      }
       if ((now_us - last_tx_retry_us_) >= kScanDwellUs) {
         last_tx_retry_us_ = now_us;
         if (connect_requested_ && hint_channel_ != 0U) {
@@ -777,16 +788,7 @@ void WifiSta::poll(uint64_t now_us) {
         if (++retry_count_ <= kMaxRetries) {
           send_auth();
         } else {
-          stats_.disconnects++;
-          reset_connection_state();
-          state_ = auto_reconnect_ && connect_requested_ ? StaState::scanning
-                                                         : StaState::idle;
-          if (state_ == StaState::scanning) {
-            scan_channel_ = hint_channel_ != 0U ? hint_channel_ : 1U;
-            mac_.set_bssid_filter(nullptr, false);
-            mac_.set_scan_filter(true, false);
-            send_probe_on_channel(scan_channel_);
-          }
+          drop_link(now_us);
         }
       }
       break;
@@ -797,50 +799,20 @@ void WifiSta::poll(uint64_t now_us) {
         if (++retry_count_ <= kMaxRetries) {
           send_assoc();
         } else {
-          stats_.disconnects++;
-          reset_connection_state();
-          state_ = auto_reconnect_ && connect_requested_ ? StaState::scanning
-                                                         : StaState::idle;
-          if (state_ == StaState::scanning) {
-            scan_channel_ = hint_channel_ != 0U ? hint_channel_ : 1U;
-            mac_.set_bssid_filter(nullptr, false);
-            mac_.set_scan_filter(true, false);
-            send_probe_on_channel(scan_channel_);
-          }
+          drop_link(now_us);
         }
       }
       break;
 
     case StaState::handshake_4way:
       if ((now_us - state_enter_us_) >= kHandshakeTimeoutUs) {
-        stats_.disconnects++;
-        reset_connection_state();
-        state_ = auto_reconnect_ && connect_requested_ ? StaState::scanning
-                                                       : StaState::idle;
-        if (state_ == StaState::scanning) {
-          scan_channel_ = hint_channel_ != 0U ? hint_channel_ : 1U;
-          mac_.set_bssid_filter(nullptr, false);
-          mac_.set_scan_filter(true, false);
-          send_probe_on_channel(scan_channel_);
-        }
+        drop_link(now_us);
       }
       break;
 
     case StaState::connected:
       if ((now_us - last_beacon_us_) >= kBeaconTimeoutUs) {
-        stats_.disconnects++;
-        reset_connection_state();
-        if (auto_reconnect_ && connect_requested_) {
-          state_ = StaState::scanning;
-          state_enter_us_ = now_us;
-          last_tx_retry_us_ = now_us;
-          scan_channel_ = hint_channel_ != 0U ? hint_channel_ : 1U;
-          mac_.set_bssid_filter(nullptr, false);
-          mac_.set_scan_filter(true, false);
-          send_probe_on_channel(scan_channel_);
-        } else {
-          state_ = StaState::idle;
-        }
+        drop_link(now_us);
       }
       break;
   }

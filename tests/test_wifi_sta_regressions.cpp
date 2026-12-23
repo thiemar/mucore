@@ -463,6 +463,42 @@ void test_own_broadcast_echo_is_dropped() {
   CHECK(l.recv() == 14U + sizeof(payload));
 }
 
+// Every scan gives its first channel a full dwell, however stale the timer was
+// when the scan began.
+void test_scan_dwells_on_first_channel() {
+  // Rescan after a handshake timeout.
+  Link l;
+  l.associate(true, 0U);
+  l.mac.channel_log_len = 0U;
+  l.now += 4000000ULL;
+  l.sta.poll(l.now);
+  CHECK(l.sta.state() == StaState::scanning);
+  CHECK(l.sta.stats().disconnects == 1U);
+  l.now += 119000ULL;
+  l.sta.poll(l.now);
+  CHECK(l.mac.channel_log_len == 1U && l.mac.channel_log[0] == 1U);
+  l.now += 1000ULL;
+  l.sta.poll(l.now);
+  CHECK(l.mac.channel_log_len == 2U && l.mac.channel_log[1] == 2U);
+
+  // connect() with a passphrase: PBKDF2 takes about a second on target, all of
+  // it after the caller read the clock.
+  Link c;
+  CHECK(c.sta.init(kSta));
+  StaConfig cfg{};
+  cfg.ssid = "x";
+  cfg.passphrase = "supersecret123";
+  CHECK(c.sta.connect(cfg, c.now));
+  c.now += 1000000ULL;
+  c.sta.poll(c.now);
+  c.now += 119000ULL;
+  c.sta.poll(c.now);
+  CHECK(c.mac.channel_log_len == 1U && c.mac.channel_log[0] == 1U);
+  c.now += 1000ULL;
+  c.sta.poll(c.now);
+  CHECK(c.mac.channel_log_len == 2U && c.mac.channel_log[1] == 2U);
+}
+
 }  // namespace
 
 int main() {
@@ -473,5 +509,6 @@ int main() {
   test_group_replay_window_starts_at_rsc();
   test_broadcast_deauth_disconnects();
   test_own_broadcast_echo_is_dropped();
+  test_scan_dwells_on_first_channel();
   return test::result();
 }
