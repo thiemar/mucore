@@ -16,9 +16,12 @@ namespace mucore::esp32c3 {
 class WifiMac : public hal::WifiMac {
  public:
   // Static RX/TX pool sizing (all DRAM-resident, zero dynamic allocation).
-  static constexpr size_t kRxDmaCount = 8;
+  // A received frame stays in its DMA buffer until receive() has copied it out.
+  // The last kRxDmaReserve buffers are never kept waiting like that, so the
+  // hardware always has somewhere to put the next frame.
+  static constexpr size_t kRxDmaCount = 9;
+  static constexpr size_t kRxDmaReserve = 2;
   static constexpr size_t kRxDmaBufBytes = 1600;
-  static constexpr size_t kRxQueueDepth = 8;
   static constexpr size_t kTxQueueDepth = 8;
   // Transmissions of a unicast frame before it counts as failed (802.11's
   // default short retry limit).
@@ -68,10 +71,15 @@ class WifiMac : public hal::WifiMac {
     uint32_t next;
   };
 
-  struct RxPacket {
-    hal::WifiRxMeta meta{};
-    uint16_t len = 0;
-    uint8_t data[max_mpdu_bytes]{};
+  static constexpr uint8_t kNoDesc = 0xFFU;
+
+  // What the driver knows about one RX descriptor and its buffer.
+  struct RxSlot {
+    uint64_t timestamp_us = 0;
+    uint16_t len = 0;  // MPDU bytes, once received
+    uint8_t channel = 0;
+    uint8_t next = kNoDesc;  // next in the hardware's chain
+    bool in_chain = false;   // false while receive() owes us the buffer
   };
 
   struct TxPacket {
@@ -88,10 +96,11 @@ class WifiMac : public hal::WifiMac {
   void restart_rx_dma();
   void check_rx_stall();
   void reload_rx_descriptors();
-  DmaDesc* rx_desc_at(uint32_t bus_addr);
-  DmaDesc* find_rx_frame_end();
-  void queue_rx_frame(const DmaDesc& desc, bool& wake);
-  void recycle_rx_head();
+  uint8_t rx_desc_at(uint32_t bus_addr) const;
+  uint8_t find_rx_frame_end() const;
+  size_t rx_mpdu_len(uint8_t index);
+  uint8_t take_rx_head();
+  void append_rx_desc(uint8_t index);
   void drain_rx_dma(bool& wake);
   void kick_tx();
   void start_tx(const TxPacket& pkt);
@@ -108,11 +117,14 @@ class WifiMac : public hal::WifiMac {
   uint8_t mac_addr_[6]{};
   void (*wakeup_)() = nullptr;
 
-  // RX DMA linked list (always kRxDmaCount descriptors chained head -> tail).
+  // RX DMA linked list. Descriptors are named by index; those in the hardware's
+  // chain run head -> tail, and the others wait in rx_ready_ for receive().
   DmaDesc rx_descs_[kRxDmaCount]{};
+  RxSlot rx_slots_[kRxDmaCount]{};
   alignas(4) uint8_t rx_dma_bufs_[kRxDmaCount][kRxDmaBufBytes]{};
-  DmaDesc* rx_head_ = nullptr;
-  DmaDesc* rx_tail_ = nullptr;
+  uint8_t rx_head_ = kNoDesc;
+  uint8_t rx_tail_ = kNoDesc;
+  uint8_t rx_chained_ = 0;
   uint64_t last_rx_us_ = 0;  // last time a frame came off the chain
 
   // Single active TX DMA descriptor + static buffer for hardware TX slot 4.
@@ -128,7 +140,9 @@ class WifiMac : public hal::WifiMac {
   std::atomic<uint32_t> tx_since_pwctrl_{0};
 
   // Lock-free SPSC queues between ISR and application/STA task.
-  SpscRing<RxPacket, kRxQueueDepth> rx_ring_{};
+  SpscRing<uint8_t, 16> rx_ready_{};
+  static_assert(kRxDmaCount <= 15U, "rx_ready_ must hold every descriptor");
+  static_assert(kRxDmaReserve >= 2U, "one to take off the chain, one to stay");
   SpscRing<TxPacket, kTxQueueDepth> tx_ring_{};
 
   std::atomic<uint32_t> rx_dropped_{0};
