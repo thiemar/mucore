@@ -754,35 +754,26 @@ bool aes_key_unwrap(const uint8_t kek[16], const uint8_t* wrapped,
       out_cap < wrapped_len - 8U) {
     return false;
   }
-
   const size_t n = (wrapped_len / 8U) - 1U;
-  uint64_t a = load_be64(wrapped);
-  uint8_t r[32 * 8]{};
-  std::memcpy(r, wrapped + 8U, n * 8U);
 
-  uint8_t blk_in[16];
-  uint8_t blk_out[16];
-  for (int j = 5; j >= 0; j--) {
-    for (int i = static_cast<int>(n) - 1; i >= 0; i--) {
-      const uint64_t t = static_cast<uint64_t>(n) * static_cast<uint64_t>(j) +
-                         static_cast<uint64_t>(i) + 1ULL;
-      store_be64(blk_in, a ^ t);
-      std::memcpy(blk_in + 8U, r + static_cast<size_t>(i) * 8U, 8U);
-      aes128_decrypt_block_sw(kek, blk_in, blk_out);
-      a = load_be64(blk_out);
-      std::memcpy(r + static_cast<size_t>(i) * 8U, blk_out + 8U, 8U);
+  Aes aes(kek, AesDirection::decrypt);
+  uint32_t blk[4];
+  std::memcpy(blk, wrapped, 8U);
+  std::memmove(out, wrapped + 8U, n * 8U);
+  uint8_t t = static_cast<uint8_t>(6U * n);  // at most 6 * 32
+  for (size_t j = 0U; j < 6U; j++) {
+    for (size_t i = n; i-- > 0U;) {
+      reinterpret_cast<uint8_t*>(blk)[7] ^= t--;
+      std::memcpy(blk + 2U, out + i * 8U, 8U);
+      aes.batch([&]() { aes_block(aes, blk, blk); });
+      std::memcpy(out + i * 8U, blk + 2U, 8U);
     }
   }
 
-  uint8_t got_iv[8];
-  store_be64(got_iv, a);
-  static constexpr uint8_t kDefaultIv[8] = {0xA6, 0xA6, 0xA6, 0xA6,
-                                            0xA6, 0xA6, 0xA6, 0xA6};
-  if (!ct_equal(got_iv, kDefaultIv, 8U)) {
+  if (((blk[0] ^ kKeyWrapIv) | (blk[1] ^ kKeyWrapIv)) != 0U) {
+    std::memset(out, 0, n * 8U);
     return false;
   }
-
-  std::memcpy(out, r, n * 8U);
   out_len = n * 8U;
   return true;
 }

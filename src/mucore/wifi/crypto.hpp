@@ -53,7 +53,8 @@ void derive_ptk_384(const uint8_t pmk[32], const uint8_t ap_mac[6],
                     const uint8_t snonce[32], uint8_t ptk[48]);
 
 // RFC 3394 AES-128 Key Wrap & Unwrap (plaintext length must be >= 16 and a
-// multiple of 8 bytes; wrapped length is plaintext length + 8).
+// multiple of 8 bytes; wrapped length is plaintext length + 8). If the wrapped
+// key fails its integrity check, unwrap returns false and leaves `out` zeroed.
 bool aes_key_wrap(const uint8_t kek[16], const uint8_t* plain, size_t plain_len,
                   uint8_t* out, size_t out_cap, size_t& out_len);
 

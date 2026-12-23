@@ -166,6 +166,8 @@ void test_prf384_and_aes_kw() {
   wrapped[5] ^= 0x01U;
   assert(!crypto::aes_key_unwrap(kKek, wrapped, wlen, unwrapped,
                                  sizeof(unwrapped), ulen));
+  // Nothing of the rejected key is left behind.
+  for (size_t i = 0U; i < 16U; i++) assert(unwrapped[i] == 0U);
 }
 
 // Key data of every length up to that of an M3 with several KDEs. The wrapped
