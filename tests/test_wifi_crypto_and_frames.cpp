@@ -168,6 +168,38 @@ void test_prf384_and_aes_kw() {
                                  sizeof(unwrapped), ulen));
 }
 
+// Key data of every length up to that of an M3 with several KDEs. The wrapped
+// results are folded into one digest, to compare with the same calculation by
+// Python's `cryptography`.
+void test_aes_kw_all_lengths() {
+  constexpr uint8_t kKek[16] = {0xC9, 0x7C, 0x1F, 0x67, 0xCE, 0x37, 0x11, 0x85,
+                                0x51, 0x4A, 0x8A, 0x19, 0xF2, 0xBD, 0xD5, 0x2F};
+  uint8_t plain[200];
+  for (size_t i = 0U; i < sizeof(plain); i++) {
+    plain[i] = static_cast<uint8_t>(i * 7U + 3U);
+  }
+  crypto::Sha1Ctx all{};
+  crypto::sha1_init(all);
+  for (size_t n = 16U; n < sizeof(plain); n += 8U) {
+    uint8_t wrapped[208]{};
+    size_t wrapped_len = 0U;
+    assert(crypto::aes_key_wrap(kKek, plain, n, wrapped, sizeof(wrapped),
+                                wrapped_len));
+    crypto::sha1_update(all, wrapped, wrapped_len);
+    uint8_t back[200]{};
+    size_t back_len = 0U;
+    assert(crypto::aes_key_unwrap(kKek, wrapped, wrapped_len, back,
+                                  sizeof(back), back_len));
+    assert(back_len == n && std::memcmp(back, plain, n) == 0);
+  }
+  uint8_t digest[20];
+  crypto::sha1_final(all, digest);
+  constexpr uint8_t kWant[20] = {0x5F, 0x66, 0xE8, 0x63, 0xAC, 0xDE, 0x9B,
+                                 0xED, 0xA7, 0xC9, 0x49, 0xB2, 0x51, 0xE1,
+                                 0x6A, 0x69, 0xDD, 0xCE, 0xAB, 0x1A};
+  assert(std::memcmp(digest, kWant, 20U) == 0);
+}
+
 void test_ccmp_encrypt_decrypt_and_aad() {
   constexpr uint8_t kTk[16] = {0xC9, 0x7C, 0x1F, 0x67, 0xCE, 0x37, 0x11, 0x85,
                                0x51, 0x4A, 0x8A, 0x19, 0xF2, 0xBD, 0xD5, 0x2F};
@@ -238,6 +270,83 @@ void test_ccmp_encrypt_decrypt_and_aad() {
                               pn_out, key_id));
   assert(dec_len == sizeof(pt) && pn_out == 99ULL && key_id == 0U);
   assert(std::memcmp(dec, pt, sizeof(pt)) == 0);
+}
+
+// IEEE 802.11-2020 Annex J.6.4 CCMP test vector, then every payload length up
+// to 10 blocks, at every alignment, in place and not. The ciphertexts are
+// folded into one digest, to compare with the same calculation by Python's
+// `cryptography`.
+void test_ccmp_vector_and_all_lengths() {
+  constexpr uint8_t kTk[16] = {0xC9, 0x7C, 0x1F, 0x67, 0xCE, 0x37, 0x11, 0x85,
+                               0x51, 0x4A, 0x8A, 0x19, 0xF2, 0xBD, 0xD5, 0x2F};
+  constexpr uint8_t kHdr[24] = {0x08, 0x48, 0xC3, 0x2C, 0x0F, 0xD2, 0xE1, 0x28,
+                                0xA5, 0x7C, 0x50, 0x30, 0xF1, 0x84, 0x44, 0x08,
+                                0xAB, 0xAE, 0xA5, 0xB8, 0xFC, 0xBA, 0x80, 0x33};
+  constexpr uint64_t kPn = 0xB5039776E70CULL;
+  constexpr uint8_t kPt[20] = {0xF8, 0xBA, 0x1A, 0x55, 0xD0, 0x2F, 0x85,
+                               0xAE, 0x96, 0x7B, 0xB6, 0x2F, 0xB6, 0xCD,
+                               0xA8, 0xEB, 0x7E, 0x78, 0xA0, 0x50};
+  constexpr uint8_t kWantCt[28] = {0xF3, 0xD0, 0xA2, 0xFE, 0x9A, 0x3D, 0xBF,
+                                   0x23, 0x42, 0xA6, 0x43, 0xE4, 0x32, 0x46,
+                                   0xE8, 0x0C, 0x3C, 0x04, 0xD0, 0x19, 0x78,
+                                   0x45, 0xCE, 0x0B, 0x16, 0xF9, 0x76, 0x23};
+  constexpr size_t kHead = 24U + 8U;
+
+  uint8_t mpdu[256];
+  size_t len = crypto::ccmp_encrypt(kTk, 0U, kPn, kHdr, 24U, kPt, sizeof(kPt),
+                                    mpdu, sizeof(mpdu));
+  assert(len == kHead + sizeof(kWantCt));
+  assert(std::memcmp(mpdu + kHead, kWantCt, sizeof(kWantCt)) == 0);
+
+  uint8_t plain[161];
+  for (size_t i = 0U; i < sizeof(plain); i++) {
+    plain[i] = static_cast<uint8_t>(i * 7U + 3U);
+  }
+  constexpr uint8_t kWant[20] = {0x49, 0x6F, 0x71, 0xE6, 0x90, 0xC3, 0xB4,
+                                 0x63, 0x74, 0x87, 0xE9, 0x3A, 0x28, 0xB4,
+                                 0x23, 0xF7, 0x12, 0xDE, 0x60, 0xDC};
+  for (size_t shift = 0U; shift < 4U; shift++) {
+    crypto::Sha1Ctx all{};
+    crypto::sha1_init(all);
+    for (size_t n = 0U; n < sizeof(plain); n++) {
+      alignas(4) uint8_t src_buf[168];
+      alignas(4) uint8_t mpdu_buf[232];
+      uint8_t* const src = src_buf + shift;
+      uint8_t* const out = mpdu_buf + (shift ^ (n & 1U));
+      std::memcpy(src, plain, n);
+      len = crypto::ccmp_encrypt(kTk, 0U, kPn, kHdr, 24U, src, n, out, 228U);
+      assert(len == kHead + n + 8U);
+      crypto::sha1_update(all, out + kHead, n + 8U);
+
+      uint8_t copy[232];
+      std::memcpy(copy + shift, kHdr, 24U);
+      std::memcpy(copy + shift + kHead, plain, n);
+      assert(crypto::ccmp_encrypt(kTk, 0U, kPn, copy + shift, 24U,
+                                  copy + shift + kHead, n, copy + shift,
+                                  228U) == len);
+      assert(std::memcmp(copy + shift, out, len) == 0);
+
+      size_t pt_len = 0U;
+      uint64_t pn = 0ULL;
+      uint8_t key_id = 9U;
+      std::memset(src, 0xEE, n);
+      assert(crypto::ccmp_decrypt(kTk, out, len, src, n, pt_len, pn, key_id));
+      assert(pt_len == n && pn == kPn && key_id == 0U);
+      assert(std::memcmp(src, plain, n) == 0);
+
+      // In place, and with one bit wrong in turn everywhere.
+      out[kHead + (n * 5U) % (n + 8U)] ^= 0x10U;
+      assert(!crypto::ccmp_decrypt(kTk, out, len, out + kHead, n, pt_len, pn,
+                                   key_id));
+      for (size_t i = 0U; i < n; i++) assert(out[kHead + i] == 0U);
+      assert(crypto::ccmp_decrypt(kTk, copy + shift, len, copy + shift + kHead,
+                                  n, pt_len, pn, key_id));
+      assert(std::memcmp(copy + shift + kHead, plain, n) == 0);
+    }
+    uint8_t digest[20];
+    crypto::sha1_final(all, digest);
+    assert(std::memcmp(digest, kWant, 20U) == 0);
+  }
 }
 
 void test_ethernet_llc_and_vendor_action() {
@@ -335,7 +444,9 @@ int main() {
   test_sha1_hmac_pbkdf2();
   test_sha1_hmac_all_lengths();
   test_prf384_and_aes_kw();
+  test_aes_kw_all_lengths();
   test_ccmp_encrypt_decrypt_and_aad();
+  test_ccmp_vector_and_all_lengths();
   test_ethernet_llc_and_vendor_action();
   test_beacon_rsn_group_cipher_validation();
   std::printf("test_wifi_crypto_and_frames: OK\n");

@@ -74,7 +74,7 @@ class WifiSta {
                                   const uint8_t oui[3], const uint8_t* body,
                                   size_t len, int8_t rssi_dbm);
 
-  explicit WifiSta(hal::WifiMac& mac, crypto::Aes128BlockFn aes_fn = nullptr);
+  explicit WifiSta(hal::WifiMac& mac);
 
   // Open underlying MAC with `sta_mac` (6 bytes). Must be called before scan
   // or connect.
@@ -164,7 +164,6 @@ class WifiSta {
   void generate_snonce(uint64_t now_us, uint8_t out[32]);
 
   hal::WifiMac& mac_;
-  crypto::Aes128BlockFn aes_fn_;
   std::atomic<bool> busy_{false};
   bool initialized_ = false;
   StaState state_ = StaState::idle;

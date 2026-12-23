@@ -42,10 +42,7 @@ uint64_t group_rsc_to_pn(const uint8_t key_rsc[8]) {
 
 }  // namespace
 
-WifiSta::WifiSta(hal::WifiMac& mac, crypto::Aes128BlockFn aes_fn)
-    : mac_(mac),
-      aes_fn_(aes_fn != nullptr ? aes_fn
-                                : crypto::default_aes128_encrypt_fn()) {}
+WifiSta::WifiSta(hal::WifiMac& mac) : mac_(mac) {}
 
 bool WifiSta::init(const uint8_t sta_mac[6]) {
   if (sta_mac == nullptr) return false;
@@ -307,7 +304,7 @@ bool WifiSta::send_eapol_frame(const uint8_t* eapol, size_t eapol_len,
   if (encrypt && ptk_installed_) {
     const size_t mpdu_len =
         crypto::ccmp_encrypt(tk_, 0U, tx_pn_++, hdr, 24U, llc_scratch_, llc_len,
-                             tx_mpdu_buf_, sizeof(tx_mpdu_buf_), aes_fn_);
+                             tx_mpdu_buf_, sizeof(tx_mpdu_buf_));
     if (mpdu_len == 0U) return false;
     return mac_.transmit(tx_mpdu_buf_, mpdu_len, hal::WifiTxRate::g_6m, true);
   }
@@ -690,8 +687,7 @@ void WifiSta::handle_data_frame(const MacHeader& hdr, const uint8_t* mpdu,
 
     size_t pt_len = 0U;
     if (!crypto::ccmp_decrypt(key, mpdu, len, llc_scratch_,
-                              sizeof(llc_scratch_), pt_len, pn, key_id,
-                              aes_fn_)) {
+                              sizeof(llc_scratch_), pt_len, pn, key_id)) {
       stats_.decrypt_fail++;
       return;
     }
@@ -852,7 +848,7 @@ bool WifiSta::send_eth(const uint8_t* eth_frame, size_t len) {
     if (!ptk_installed_) return false;
     const size_t mpdu_len =
         crypto::ccmp_encrypt(tk_, 0U, tx_pn_++, hdr, 24U, llc_scratch_, llc_len,
-                             tx_mpdu_buf_, sizeof(tx_mpdu_buf_), aes_fn_);
+                             tx_mpdu_buf_, sizeof(tx_mpdu_buf_));
     if (mpdu_len == 0U) return false;
     if (!mac_.transmit(tx_mpdu_buf_, mpdu_len, rate, true)) return false;
   } else {

@@ -5,7 +5,7 @@
 #include <initializer_list>
 
 #if defined(MUCORE_ESP32C3)
-#include "mucore/chip/esp32c3/peripherals.hpp"
+#include "mucore/chip/esp32c3/aes.hpp"
 #endif
 
 namespace mucore::wifi::crypto {
@@ -117,6 +117,97 @@ void aes128_expand_key(const uint8_t key[16], uint8_t rk[176]) {
     }
     for (size_t j = 0; j < 4U; j++) {
       rk[i + j] = static_cast<uint8_t>(rk[i - 16U + j] ^ t[j]);
+    }
+  }
+}
+
+void aes128_encrypt_state(const uint8_t rk[176], uint8_t s[16]) {
+  for (int i = 0; i < 16; i++) s[i] ^= rk[i];
+
+  for (int round = 1; round <= 10; round++) {
+    for (int i = 0; i < 16; i++) s[i] = kSbox[s[i]];
+
+    // ShiftRows (column-major state).
+    uint8_t t = s[1];
+    s[1] = s[5];
+    s[5] = s[9];
+    s[9] = s[13];
+    s[13] = t;
+    t = s[2];
+    s[2] = s[10];
+    s[10] = t;
+    t = s[6];
+    s[6] = s[14];
+    s[14] = t;
+    t = s[15];
+    s[15] = s[11];
+    s[11] = s[7];
+    s[7] = s[3];
+    s[3] = t;
+
+    if (round < 10) {
+      for (int c = 0; c < 4; c++) {
+        const int i = c * 4;
+        const uint8_t a0 = s[i];
+        const uint8_t a1 = s[i + 1];
+        const uint8_t a2 = s[i + 2];
+        const uint8_t a3 = s[i + 3];
+        const uint8_t x = static_cast<uint8_t>(a0 ^ a1 ^ a2 ^ a3);
+        s[i] = static_cast<uint8_t>(a0 ^ x ^ gf_xtime(a0 ^ a1));
+        s[i + 1] = static_cast<uint8_t>(a1 ^ x ^ gf_xtime(a1 ^ a2));
+        s[i + 2] = static_cast<uint8_t>(a2 ^ x ^ gf_xtime(a2 ^ a3));
+        s[i + 3] = static_cast<uint8_t>(a3 ^ x ^ gf_xtime(a3 ^ a0));
+      }
+    }
+
+    const uint8_t* rkp = rk + static_cast<size_t>(round) * 16U;
+    for (int i = 0; i < 16; i++) s[i] ^= rkp[i];
+  }
+}
+
+void aes128_decrypt_state(const uint8_t rk[176], uint8_t s[16]) {
+  for (int i = 0; i < 16; i++) s[i] ^= rk[160 + i];
+
+  for (int round = 9; round >= 0; round--) {
+    // InvShiftRows.
+    uint8_t t = s[13];
+    s[13] = s[9];
+    s[9] = s[5];
+    s[5] = s[1];
+    s[1] = t;
+    t = s[2];
+    s[2] = s[10];
+    s[10] = t;
+    t = s[6];
+    s[6] = s[14];
+    s[14] = t;
+    t = s[3];
+    s[3] = s[7];
+    s[7] = s[11];
+    s[11] = s[15];
+    s[15] = t;
+
+    for (int i = 0; i < 16; i++) s[i] = kInvSbox[s[i]];
+
+    const uint8_t* rkp = rk + static_cast<size_t>(round) * 16U;
+    for (int i = 0; i < 16; i++) s[i] ^= rkp[i];
+
+    if (round > 0) {
+      for (int c = 0; c < 4; c++) {
+        const int i = c * 4;
+        const uint8_t a0 = s[i];
+        const uint8_t a1 = s[i + 1];
+        const uint8_t a2 = s[i + 2];
+        const uint8_t a3 = s[i + 3];
+        s[i] = static_cast<uint8_t>(gf_mul(a0, 14) ^ gf_mul(a1, 11) ^
+                                    gf_mul(a2, 13) ^ gf_mul(a3, 9));
+        s[i + 1] = static_cast<uint8_t>(gf_mul(a0, 9) ^ gf_mul(a1, 14) ^
+                                        gf_mul(a2, 11) ^ gf_mul(a3, 13));
+        s[i + 2] = static_cast<uint8_t>(gf_mul(a0, 13) ^ gf_mul(a1, 9) ^
+                                        gf_mul(a2, 14) ^ gf_mul(a3, 11));
+        s[i + 3] = static_cast<uint8_t>(gf_mul(a0, 11) ^ gf_mul(a1, 13) ^
+                                        gf_mul(a2, 9) ^ gf_mul(a3, 14));
+      }
     }
   }
 }
@@ -300,73 +391,180 @@ size_t build_ccmp_aad_and_nonce(const uint8_t* hdr, size_t hdr_len, uint64_t pn,
   return pos;
 }
 
-// Compute 8-byte unencrypted CBC-MAC tag T over (nonce, aad, plaintext).
-void ccm_cbc_mac(const uint8_t tk[16], const uint8_t nonce[13],
-                 const uint8_t* aad, size_t aad_len, const uint8_t* pt,
-                 size_t pt_len, uint8_t tag[8], Aes128BlockFn enc_fn) {
-  uint8_t x[16]{};
-  uint8_t b[16]{};
+// RFC 3394 initial value, which unwrapping must bring back.
+constexpr uint32_t kKeyWrapIv = 0xA6A6A6A6U;
 
-  // B_0: Flags=0x59 (Adata=1, M'=3 for M=8, L'=1 for L=2), Nonce(13), Len(2).
-  b[0] = 0x59U;
-  std::memcpy(b + 1U, nonce, 13U);
-  b[14] = static_cast<uint8_t>((pt_len >> 8) & 0xFFU);
-  b[15] = static_cast<uint8_t>(pt_len & 0xFFU);
-  enc_fn(tk, b, x);
+#if defined(MUCORE_ESP32C3)
+using Aes = esp32c3::aes::Engine;
+using AesDirection = esp32c3::aes::Direction;
+#else
+enum class AesDirection : uint8_t { encrypt, decrypt };
 
-  // AAD stream: 2-byte big-endian length followed by aad bytes, zero-padded.
-  uint8_t aad_buf[32]{};
-  aad_buf[0] = static_cast<uint8_t>((aad_len >> 8) & 0xFFU);
-  aad_buf[1] = static_cast<uint8_t>(aad_len & 0xFFU);
-  std::memcpy(aad_buf + 2U, aad, aad_len);
-  const size_t aad_total = 2U + aad_len;
-  for (size_t off = 0U; off < aad_total; off += 16U) {
-    for (size_t i = 0U; i < 16U; i++) {
-      const uint8_t v = (off + i < aad_total) ? aad_buf[off + i] : 0U;
-      b[i] = static_cast<uint8_t>(x[i] ^ v);
-    }
-    enc_fn(tk, b, x);
+// Software stand-in for esp32c3::aes::Engine, which describes the interface.
+class Aes {
+ public:
+  explicit Aes(const uint8_t key[16], AesDirection dir = AesDirection::encrypt)
+      : dir_(dir) {
+    aes128_expand_key(key, rk_);
   }
 
-  // Plaintext blocks (zero-padded final block).
-  for (size_t off = 0U; off < pt_len; off += 16U) {
-    for (size_t i = 0U; i < 16U; i++) {
-      const uint8_t v = (off + i < pt_len) ? pt[off + i] : 0U;
-      b[i] = static_cast<uint8_t>(x[i] ^ v);
-    }
-    enc_fn(tk, b, x);
+  template <typename F>
+  void batch(F&& f) {
+    f();
   }
 
-  std::memcpy(tag, x, 8U);
+  void block(const uint32_t in[4], uint32_t out[4]) const {
+    uint8_t s[16];
+    std::memcpy(s, in, sizeof(s));
+    if (dir_ == AesDirection::encrypt) {
+      aes128_encrypt_state(rk_, s);
+    } else {
+      aes128_decrypt_state(rk_, s);
+    }
+    std::memcpy(out, s, sizeof(s));
+  }
+
+ private:
+  uint8_t rk_[176];
+  const AesDirection dir_;
+};
+#endif
+
+// Aes::block() out of line, for where size matters more than speed.
+[[gnu::noinline]] void aes_block(const Aes& aes, const uint32_t in[4],
+                                 uint32_t out[4]) {
+  aes.block(in, out);
 }
 
-// Apply CTR keystream (i = 1, 2, ...) to `in` -> `out`, and also return
-// S_0[0..7] (i = 0) for MIC masking.
-void ccm_ctr_crypt(const uint8_t tk[16], const uint8_t nonce[13],
-                   const uint8_t* in, size_t len, uint8_t* out, uint8_t s0[8],
-                   Aes128BlockFn enc_fn) {
-  uint8_t ctr[16]{};
-  uint8_t ks[16]{};
-  ctr[0] = 0x01U;  // L' = L - 1 = 1
-  std::memcpy(ctr + 1U, nonce, 13U);
+inline bool is_word_aligned(const void* p) {
+  return (reinterpret_cast<uintptr_t>(p) & 3U) == 0U;
+}
 
-  // S_0 for MIC.
-  ctr[14] = 0U;
-  ctr[15] = 0U;
-  enc_fn(tk, ctr, ks);
-  std::memcpy(s0, ks, 8U);
+inline void xor_block(uint32_t x[4], const uint32_t y[4]) {
+  x[0] ^= y[0];
+  x[1] ^= y[1];
+  x[2] ^= y[2];
+  x[3] ^= y[3];
+}
 
-  uint16_t block_idx = 1U;
-  for (size_t off = 0U; off < len; off += 16U) {
-    ctr[14] = static_cast<uint8_t>((block_idx >> 8) & 0xFFU);
-    ctr[15] = static_cast<uint8_t>(block_idx & 0xFFU);
-    enc_fn(tk, ctr, ks);
-    const size_t n = (len - off) < 16U ? (len - off) : 16U;
-    for (size_t i = 0U; i < n; i++) {
-      out[off + i] = static_cast<uint8_t>(in[off + i] ^ ks[i]);
+// CCM with an 8-byte tag and a 2-byte length field, as CCMP uses it. Blocks are
+// held as 4 words in memory order.
+struct CcmState {
+  uint32_t mac[4];
+  uint32_t ctr[4];
+  uint32_t ctr_end;  // the last word of ctr, with a counter of 0
+  uint32_t count;    // the counter
+};
+
+static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
+              "ccm_next_ctr() places the counter for a little-endian CPU");
+
+// The counter is the last 2 bytes of its block, high byte first.
+inline void ccm_next_ctr(CcmState& s) {
+  s.count++;
+  s.ctr[3] = s.ctr_end | ((s.count & 0xFF00U) << 8) | (s.count << 24);
+}
+
+// Encrypt or decrypt whole blocks and add the plaintext to the CBC-MAC. Runs
+// inside a batch. `in` and `out` may be the same.
+void ccm_blocks(const Aes& aes, CcmState& state, bool encrypt,
+                const uint8_t* in, uint8_t* out, size_t blocks) {
+  CcmState s = state;  // a local copy can live in registers
+  const bool aligned = is_word_aligned(in) && is_word_aligned(out);
+  for (; blocks > 0U; blocks--) {
+    uint32_t text[4];
+    if (aligned) {
+      std::memcpy(text, __builtin_assume_aligned(in, 4), 16U);
+    } else {
+      std::memcpy(text, in, 16U);
     }
-    block_idx++;
+    if (encrypt) xor_block(s.mac, text);
+    uint32_t stream[4];
+    ccm_next_ctr(s);
+    aes.block(s.ctr, stream);
+    xor_block(text, stream);
+    if (!encrypt) xor_block(s.mac, text);
+    aes.block(s.mac, s.mac);
+    if (aligned) {
+      std::memcpy(__builtin_assume_aligned(out, 4), text, 16U);
+    } else {
+      std::memcpy(out, text, 16U);
+    }
+    in += 16U;
+    out += 16U;
   }
+  state = s;
+}
+
+// Encrypt or decrypt `len` bytes, and compute the encrypted tag over nonce, AAD
+// and plaintext. `in` and `out` may be the same.
+void ccm_crypt(const uint8_t tk[16], bool encrypt, const uint8_t nonce[13],
+               const uint8_t* aad, size_t aad_len, const uint8_t* in,
+               size_t len, uint8_t* out, uint8_t mic[8]) {
+  CcmState s;
+  uint8_t block[16];
+  // First CBC-MAC block. Flags 0x59: AAD present, 8-byte tag, 2-byte length.
+  block[0] = 0x59U;
+  std::memcpy(block + 1U, nonce, 13U);
+  block[14] = static_cast<uint8_t>((len >> 8) & 0xFFU);
+  block[15] = static_cast<uint8_t>(len & 0xFFU);
+  std::memcpy(s.mac, block, sizeof(s.mac));
+  // Counter block 0, whose keystream encrypts the tag. Flags 0x01: 2-byte
+  // counter.
+  block[0] = 0x01U;
+  block[14] = 0U;
+  block[15] = 0U;
+  std::memcpy(s.ctr, block, sizeof(s.ctr));
+  s.ctr_end = s.ctr[3];
+  s.count = 0U;
+
+  // AAD: 2-byte big-endian length, then the data, zero-padded.
+  uint8_t aad_bytes[32]{};
+  aad_bytes[1] = static_cast<uint8_t>(aad_len);  // at most 30
+  std::memcpy(aad_bytes + 2U, aad, aad_len);
+  uint32_t aad_words[8];
+  std::memcpy(aad_words, aad_bytes, sizeof(aad_words));
+
+  Aes aes(tk);
+  uint32_t tag_stream[4];
+  aes.batch([&]() {
+    aes_block(aes, s.ctr, tag_stream);
+    aes_block(aes, s.mac, s.mac);
+    xor_block(s.mac, aad_words);
+    aes_block(aes, s.mac, s.mac);
+    if (aad_len + 2U > 16U) {
+      xor_block(s.mac, aad_words + 4U);
+      aes_block(aes, s.mac, s.mac);
+    }
+  });
+
+  constexpr size_t kBatchBlocks = 4U;
+  while (len >= 16U) {
+    const size_t n = len / 16U < kBatchBlocks ? len / 16U : kBatchBlocks;
+    aes.batch([&]() { ccm_blocks(aes, s, encrypt, in, out, n); });
+    in += n * 16U;
+    out += n * 16U;
+    len -= n * 16U;
+  }
+  if (len > 0U) {
+    aes.batch([&]() {
+      // The tag covers the last block padded with zeros. To make the padding
+      // decrypt to zeros, it has to be the keystream.
+      uint32_t pad[4]{};
+      if (!encrypt) {
+        CcmState next = s;
+        ccm_next_ctr(next);
+        aes_block(aes, next.ctr, pad);
+      }
+      uint8_t* const last = reinterpret_cast<uint8_t*>(pad);
+      std::memcpy(last, in, len);
+      ccm_blocks(aes, s, encrypt, last, last, 1U);
+      std::memcpy(out, last, len);
+    });
+  }
+
+  xor_block(s.mac, tag_stream);
+  std::memcpy(mic, s.mac, 8U);
 }
 
 }  // namespace
@@ -383,111 +581,20 @@ void aes128_encrypt_block_sw(const uint8_t key[16], const uint8_t in[16],
                              uint8_t out[16]) {
   uint8_t rk[176];
   aes128_expand_key(key, rk);
-
   uint8_t s[16];
-  for (int i = 0; i < 16; i++) s[i] = static_cast<uint8_t>(in[i] ^ rk[i]);
-
-  for (int round = 1; round <= 10; round++) {
-    for (int i = 0; i < 16; i++) s[i] = kSbox[s[i]];
-
-    // ShiftRows (column-major state).
-    uint8_t t = s[1];
-    s[1] = s[5];
-    s[5] = s[9];
-    s[9] = s[13];
-    s[13] = t;
-    t = s[2];
-    s[2] = s[10];
-    s[10] = t;
-    t = s[6];
-    s[6] = s[14];
-    s[14] = t;
-    t = s[15];
-    s[15] = s[11];
-    s[11] = s[7];
-    s[7] = s[3];
-    s[3] = t;
-
-    if (round < 10) {
-      for (int c = 0; c < 4; c++) {
-        const int i = c * 4;
-        const uint8_t a0 = s[i];
-        const uint8_t a1 = s[i + 1];
-        const uint8_t a2 = s[i + 2];
-        const uint8_t a3 = s[i + 3];
-        const uint8_t x = static_cast<uint8_t>(a0 ^ a1 ^ a2 ^ a3);
-        s[i] = static_cast<uint8_t>(a0 ^ x ^ gf_xtime(a0 ^ a1));
-        s[i + 1] = static_cast<uint8_t>(a1 ^ x ^ gf_xtime(a1 ^ a2));
-        s[i + 2] = static_cast<uint8_t>(a2 ^ x ^ gf_xtime(a2 ^ a3));
-        s[i + 3] = static_cast<uint8_t>(a3 ^ x ^ gf_xtime(a3 ^ a0));
-      }
-    }
-
-    const uint8_t* rkp = rk + static_cast<size_t>(round) * 16U;
-    for (int i = 0; i < 16; i++) s[i] ^= rkp[i];
-  }
-  std::memcpy(out, s, 16U);
+  std::memcpy(s, in, sizeof(s));
+  aes128_encrypt_state(rk, s);
+  std::memcpy(out, s, sizeof(s));
 }
 
 void aes128_decrypt_block_sw(const uint8_t key[16], const uint8_t in[16],
                              uint8_t out[16]) {
   uint8_t rk[176];
   aes128_expand_key(key, rk);
-
   uint8_t s[16];
-  for (int i = 0; i < 16; i++) s[i] = static_cast<uint8_t>(in[i] ^ rk[160 + i]);
-
-  for (int round = 9; round >= 0; round--) {
-    // InvShiftRows.
-    uint8_t t = s[13];
-    s[13] = s[9];
-    s[9] = s[5];
-    s[5] = s[1];
-    s[1] = t;
-    t = s[2];
-    s[2] = s[10];
-    s[10] = t;
-    t = s[6];
-    s[6] = s[14];
-    s[14] = t;
-    t = s[3];
-    s[3] = s[7];
-    s[7] = s[11];
-    s[11] = s[15];
-    s[15] = t;
-
-    for (int i = 0; i < 16; i++) s[i] = kInvSbox[s[i]];
-
-    const uint8_t* rkp = rk + static_cast<size_t>(round) * 16U;
-    for (int i = 0; i < 16; i++) s[i] ^= rkp[i];
-
-    if (round > 0) {
-      for (int c = 0; c < 4; c++) {
-        const int i = c * 4;
-        const uint8_t a0 = s[i];
-        const uint8_t a1 = s[i + 1];
-        const uint8_t a2 = s[i + 2];
-        const uint8_t a3 = s[i + 3];
-        s[i] = static_cast<uint8_t>(gf_mul(a0, 14) ^ gf_mul(a1, 11) ^
-                                    gf_mul(a2, 13) ^ gf_mul(a3, 9));
-        s[i + 1] = static_cast<uint8_t>(gf_mul(a0, 9) ^ gf_mul(a1, 14) ^
-                                        gf_mul(a2, 11) ^ gf_mul(a3, 13));
-        s[i + 2] = static_cast<uint8_t>(gf_mul(a0, 13) ^ gf_mul(a1, 9) ^
-                                        gf_mul(a2, 14) ^ gf_mul(a3, 11));
-        s[i + 3] = static_cast<uint8_t>(gf_mul(a0, 11) ^ gf_mul(a1, 13) ^
-                                        gf_mul(a2, 9) ^ gf_mul(a3, 14));
-      }
-    }
-  }
-  std::memcpy(out, s, 16U);
-}
-
-Aes128BlockFn default_aes128_encrypt_fn() {
-#if defined(MUCORE_ESP32C3)
-  return mucore::esp32c3::aes::encrypt_block_128;
-#else
-  return aes128_encrypt_block_sw;
-#endif
+  std::memcpy(s, in, sizeof(s));
+  aes128_decrypt_state(rk, s);
+  std::memcpy(out, s, sizeof(s));
 }
 
 void sha1_init(Sha1Ctx& ctx) {
@@ -615,35 +722,26 @@ void derive_ptk_384(const uint8_t pmk[32], const uint8_t ap_mac[6],
 }
 
 bool aes_key_wrap(const uint8_t kek[16], const uint8_t* plain, size_t plain_len,
-                  uint8_t* out, size_t out_cap, size_t& out_len,
-                  Aes128BlockFn enc_fn) {
+                  uint8_t* out, size_t out_cap, size_t& out_len) {
   if (plain == nullptr || out == nullptr || plain_len < 16U ||
       (plain_len & 7U) != 0U || plain_len > 256U || out_cap < plain_len + 8U) {
     return false;
   }
-  if (enc_fn == nullptr) enc_fn = default_aes128_encrypt_fn();
-
   const size_t n = plain_len / 8U;
-  uint64_t a = 0xA6A6A6A6A6A6A6A6ULL;
-  uint8_t r[32 * 8]{};
-  std::memcpy(r, plain, plain_len);
+  std::memmove(out + 8U, plain, plain_len);
 
-  uint8_t blk_in[16];
-  uint8_t blk_out[16];
+  Aes aes(kek);
+  uint32_t blk[4] = {kKeyWrapIv, kKeyWrapIv, 0U, 0U};
+  uint8_t t = 0U;  // step number: at most 6 * 32
   for (size_t j = 0U; j < 6U; j++) {
-    for (size_t i = 0U; i < n; i++) {
-      store_be64(blk_in, a);
-      std::memcpy(blk_in + 8U, r + i * 8U, 8U);
-      enc_fn(kek, blk_in, blk_out);
-      const uint64_t t = static_cast<uint64_t>(n) * static_cast<uint64_t>(j) +
-                         static_cast<uint64_t>(i) + 1ULL;
-      a = load_be64(blk_out) ^ t;
-      std::memcpy(r + i * 8U, blk_out + 8U, 8U);
+    for (size_t i = 1U; i <= n; i++) {
+      std::memcpy(blk + 2U, out + i * 8U, 8U);
+      aes.batch([&]() { aes_block(aes, blk, blk); });
+      reinterpret_cast<uint8_t*>(blk)[7] ^= ++t;
+      std::memcpy(out + i * 8U, blk + 2U, 8U);
     }
   }
-
-  store_be64(out, a);
-  std::memcpy(out + 8U, r, plain_len);
+  std::memcpy(out, blk, 8U);
   out_len = plain_len + 8U;
   return true;
 }
@@ -691,17 +789,15 @@ bool aes_key_unwrap(const uint8_t kek[16], const uint8_t* wrapped,
 
 size_t ccmp_encrypt(const uint8_t tk[16], uint8_t key_id, uint64_t pn,
                     const uint8_t* hdr, size_t hdr_len, const uint8_t* pt,
-                    size_t pt_len, uint8_t* out_mpdu, size_t out_cap,
-                    Aes128BlockFn enc_fn) {
+                    size_t pt_len, uint8_t* out_mpdu, size_t out_cap) {
   if (hdr == nullptr || out_mpdu == nullptr || hdr_len < 24U ||
       hdr_len != ieee80211_hdr_len(hdr, hdr_len) ||
       out_cap < hdr_len + 8U + pt_len + 8U) {
     return 0U;
   }
-  if (enc_fn == nullptr) enc_fn = default_aes128_encrypt_fn();
 
   // Copy MAC header and set Protected Frame bit (FC byte 1, bit 6).
-  std::memcpy(out_mpdu, hdr, hdr_len);
+  if (hdr != out_mpdu) std::memcpy(out_mpdu, hdr, hdr_len);
   out_mpdu[1] |= 0x40U;
 
   // Build 8-byte CCMP header.
@@ -720,17 +816,8 @@ size_t ccmp_encrypt(const uint8_t tk[16], uint8_t key_id, uint64_t pn,
   const size_t aad_len =
       build_ccmp_aad_and_nonce(out_mpdu, hdr_len, pn, aad, nonce);
 
-  uint8_t tag[8]{};
-  ccm_cbc_mac(tk, nonce, aad, aad_len, pt, pt_len, tag, enc_fn);
-
-  uint8_t s0[8]{};
-  uint8_t* ct = out_mpdu + hdr_len + 8U;
-  ccm_ctr_crypt(tk, nonce, pt, pt_len, ct, s0, enc_fn);
-
-  uint8_t* mic = ct + pt_len;
-  for (int i = 0; i < 8; i++) {
-    mic[i] = static_cast<uint8_t>(tag[i] ^ s0[i]);
-  }
+  uint8_t* const ct = ccmp + 8U;
+  ccm_crypt(tk, true, nonce, aad, aad_len, pt, pt_len, ct, ct + pt_len);
   return hdr_len + 8U + pt_len + 8U;
 }
 
@@ -754,14 +841,13 @@ bool ccmp_peek_header(const uint8_t* mpdu, size_t mpdu_len, uint64_t& out_pn,
 
 bool ccmp_decrypt(const uint8_t tk[16], const uint8_t* mpdu, size_t mpdu_len,
                   uint8_t* out_pt, size_t out_pt_cap, size_t& out_pt_len,
-                  uint64_t& out_pn, uint8_t& out_key_id, Aes128BlockFn enc_fn) {
+                  uint64_t& out_pn, uint8_t& out_key_id) {
   if (mpdu == nullptr || out_pt == nullptr) return false;
   if (!ccmp_peek_header(mpdu, mpdu_len, out_pn, out_key_id)) return false;
 
   const size_t hdr_len = ieee80211_hdr_len(mpdu, mpdu_len);
   const size_t pt_len = mpdu_len - hdr_len - 16U;
   if (pt_len > out_pt_cap) return false;
-  if (enc_fn == nullptr) enc_fn = default_aes128_encrypt_fn();
 
   uint8_t aad[30]{};
   uint8_t nonce[13]{};
@@ -771,16 +857,8 @@ bool ccmp_decrypt(const uint8_t tk[16], const uint8_t* mpdu, size_t mpdu_len,
   const uint8_t* ct = mpdu + hdr_len + 8U;
   const uint8_t* rx_mic = ct + pt_len;
 
-  uint8_t s0[8]{};
-  ccm_ctr_crypt(tk, nonce, ct, pt_len, out_pt, s0, enc_fn);
-
-  uint8_t tag[8]{};
-  ccm_cbc_mac(tk, nonce, aad, aad_len, out_pt, pt_len, tag, enc_fn);
-
   uint8_t calc_mic[8];
-  for (int i = 0; i < 8; i++) {
-    calc_mic[i] = static_cast<uint8_t>(tag[i] ^ s0[i]);
-  }
+  ccm_crypt(tk, false, nonce, aad, aad_len, ct, pt_len, out_pt, calc_mic);
   if (!ct_equal(calc_mic, rx_mic, 8U)) {
     std::memset(out_pt, 0, pt_len);
     return false;
