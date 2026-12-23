@@ -47,7 +47,9 @@ class Uart : public hal::UartPort {
   size_t read(uint8_t* data, size_t max) override;
   size_t available() const override { return rx_.size(); }
   size_t write_space() const override { return tx_.free(); }
+  // Waits for queued TX bytes to leave: up to a second at 1200 baud.
   bool set_baud(uint32_t baud) override;
+  bool tx_idle() const override;
   uint32_t rx_overruns() const override {
     return overruns_.load(std::memory_order_relaxed);
   }
@@ -56,6 +58,7 @@ class Uart : public hal::UartPort {
 
  private:
   void apply_baud(uint32_t baud);
+  bool drain_tx() const;
 
   USART_TypeDef* reg_;
   Pin tx_pin_;

@@ -1,6 +1,7 @@
 // Concrete STM32G4 peripheral classes implementing mucore/hal/interfaces.hpp.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -77,11 +78,17 @@ class Uart final : public hal::UartPort {
   size_t read(uint8_t* data, size_t max) override;
   size_t available() const override { return rx_.size(); }
   size_t write_space() const override { return tx_.free(); }
+  // Waits for queued TX bytes to leave: up to 4.3 seconds at 1200 baud.
   bool set_baud(uint32_t baud) override;
+  bool tx_idle() const override;
+  uint32_t rx_overruns() const override {
+    return overruns_.load(std::memory_order_relaxed);
+  }
   void on_irq();
 
  private:
-  void apply_baud(uint32_t baud);
+  bool apply_baud(uint32_t baud);
+  bool drain_tx() const;
   bool is_lpuart() const { return reg_ == LPUART1; }
 
   USART_TypeDef* reg_;
@@ -91,6 +98,7 @@ class Uart final : public hal::UartPort {
   uint8_t irq_priority_;
   ByteRing<512> rx_;
   ByteRing<512> tx_;
+  std::atomic<uint32_t> overruns_{0};
 };
 
 // Internal STM32G4 flash storage over a contiguous range of 2 KiB pages.
