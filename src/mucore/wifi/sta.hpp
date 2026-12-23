@@ -2,6 +2,7 @@
 // over any mucore::hal::WifiMac and exposing an L2 Ethernet II frame interface.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -48,6 +49,21 @@ struct StaStats {
   uint32_t ptk_rekeys = 0;
 };
 
+// Execution contexts (single core, priority-preemptive rate groups):
+//   - poll(), send_eth(), send_vendor_action(), start_scan(), connect() and
+//     disconnect() share the TX buffer, the keys and the CCMP packet counter.
+//     Call them from one context if you can, such as the rate group that runs
+//     poll(). They may be called from several priorities: one that preempts
+//     another does nothing and returns false, because going ahead could send
+//     two frames under one packet number. A poll() in that position returns at
+//     once and the next one carries on. With a passphrase, connect() keeps
+//     poll() out for the whole PBKDF2 derivation (about a second on ESP32-C3).
+//   - recv_eth() may run in one other context, at any priority.
+//   - init() and shutdown() may only run while none of the above can.
+//   - The vendor action callback runs inside poll() and may call any of the
+//     functions in the first group except poll().
+//   - None of these may be called from an interrupt handler at or above the
+//     MAC's own interrupt priority.
 class WifiSta {
  public:
   static constexpr size_t kMaxScanResults = 16;
@@ -73,7 +89,7 @@ class WifiSta {
 
   // Begin connecting to the configured SSID (open or WPA2-PSK CCMP).
   bool connect(const StaConfig& cfg, uint64_t now_us);
-  void disconnect();
+  bool disconnect();
 
   // Drive state machine, RX processing, timeouts, and underlying MAC/PHY poll.
   void poll(uint64_t now_us);
@@ -88,7 +104,8 @@ class WifiSta {
   const StaStats& stats() const { return stats_; }
 
   // L2 Ethernet II interface (available once state() == StaState::connected).
-  // `eth_frame` = [dst6][src6][ethertype2][payload].
+  // `eth_frame` = [dst6][src6][ethertype2][payload]. recv_eth() returns 0 when
+  // no frame of the current connection is waiting.
   bool send_eth(const uint8_t* eth_frame, size_t len);
   size_t recv_eth(uint8_t* out, size_t max_len);
 
@@ -100,8 +117,30 @@ class WifiSta {
   void set_vendor_action_callback(VendorActionCb cb) { vendor_cb_ = cb; }
 
  private:
+  // Held by whichever call owns the TX buffer, keys and packet counters.
+  // A preempting context always finishes before the one it preempted resumes,
+  // so a load and a store are enough here; no atomic exchange is needed.
+  class Guard {
+   public:
+    explicit Guard(std::atomic<bool>& busy)
+        : busy_(busy), owned_(!busy.load(std::memory_order_acquire)) {
+      if (owned_) busy_.store(true, std::memory_order_release);
+    }
+    ~Guard() {
+      if (owned_) busy_.store(false, std::memory_order_release);
+    }
+    Guard(const Guard&) = delete;
+    Guard& operator=(const Guard&) = delete;
+    explicit operator bool() const { return owned_; }
+
+   private:
+    std::atomic<bool>& busy_;
+    const bool owned_;
+  };
+
   struct EthSlot {
     uint16_t len = 0;
+    uint16_t epoch = 0;
     uint8_t data[kMaxEthFrameBytes]{};
   };
 
@@ -126,6 +165,7 @@ class WifiSta {
 
   hal::WifiMac& mac_;
   crypto::Aes128BlockFn aes_fn_;
+  std::atomic<bool> busy_{false};
   bool initialized_ = false;
   StaState state_ = StaState::idle;
 
@@ -190,6 +230,10 @@ class WifiSta {
   BeaconInfo scan_results_[kMaxScanResults]{};
   size_t scan_count_ = 0U;
   SpscRing<EthSlot, kEthRxQueueDepth> eth_rx_{};
+  // Frames queued under an earlier epoch belong to a connection that has ended.
+  // recv_eth() skips them: only the consumer may take slots off the ring, so a
+  // reset inside poll() cannot clear it.
+  std::atomic<uint16_t> eth_epoch_{0};
   StaStats stats_{};
   VendorActionCb vendor_cb_ = nullptr;
 

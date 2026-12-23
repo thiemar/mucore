@@ -60,6 +60,7 @@ class ScriptedMac final : public mucore::hal::WifiMac {
 
   bool transmit(const uint8_t* mpdu, size_t len, mucore::hal::WifiTxRate,
                 bool) override {
+    preempt();
     if (len > max_mpdu_bytes || tx_len == kMaxTx) return false;
     tx[tx_len].len = len;
     std::memcpy(tx[tx_len].data, mpdu, len);
@@ -69,6 +70,7 @@ class ScriptedMac final : public mucore::hal::WifiMac {
 
   size_t receive(uint8_t* out, size_t max_len,
                  mucore::hal::WifiRxMeta& meta) override {
+    preempt();
     if (rx == nullptr || rx->len > max_len) return 0U;
     const size_t n = rx->len;
     meta = mucore::hal::WifiRxMeta{};
@@ -77,6 +79,11 @@ class ScriptedMac final : public mucore::hal::WifiMac {
     return n;
   }
 
+  // Runs once inside the next transmit() or receive(), as a higher-priority
+  // rate group would.
+  void (*on_preempt)(WifiSta&) = nullptr;
+  WifiSta* preempt_sta = nullptr;
+
   const Frame* rx = nullptr;
   Frame tx[kMaxTx]{};
   size_t tx_len = 0;
@@ -84,6 +91,12 @@ class ScriptedMac final : public mucore::hal::WifiMac {
   size_t channel_log_len = 0;
 
  private:
+  void preempt() {
+    void (*const fn)(WifiSta&) = on_preempt;
+    on_preempt = nullptr;
+    if (fn != nullptr) fn(*preempt_sta);
+  }
+
   bool open_ = false;
   uint8_t channel_ = 0U;
 };
@@ -499,6 +512,102 @@ void test_scan_dwells_on_first_channel() {
   CHECK(c.mac.channel_log_len == 2U && c.mac.channel_log[1] == 2U);
 }
 
+constexpr uint8_t kEthOuter[14 + 5] = {
+    0x02, 0, 0, 0, 0, 0x09, 0x02, 0,   0,  // to kPeer
+    0,    0, 1, 8, 0, 'o',  'u',  't', 'e', 'r'};
+constexpr uint8_t kEthInner[14 + 5] = {
+    0x02, 0, 0, 0, 0, 0x09, 0x02, 0,   0,  // to kPeer
+    0,    0, 1, 8, 0, 'i',  'n',  'n', 'e', 'r'};
+
+bool g_nested_ok = false;
+void nested_send_eth(WifiSta& sta) {
+  g_nested_ok = sta.send_eth(kEthInner, sizeof(kEthInner));
+}
+void nested_controls(WifiSta& sta) {
+  StaConfig cfg{};
+  cfg.ssid = "y";
+  g_nested_ok = sta.connect(cfg, 0U) || sta.start_scan(0U) ||
+                sta.disconnect() ||
+                sta.send_vendor_action(kPeer, kPeer, kPeer, sizeof(kPeer));
+  sta.poll(~0ULL);  // would time the link out if it ran
+}
+
+// A higher-priority context that preempts send_eth() or poll() must not touch
+// the shared TX buffer or packet counter: the frame it interrupted would go out
+// corrupted, or twice under one packet number.
+void test_preempting_calls_back_off() {
+  for (void (*nested)(WifiSta&) : {nested_send_eth, nested_controls}) {
+    Link l;
+    l.connect_wpa2();
+    l.mac.preempt_sta = &l.sta;
+
+    g_nested_ok = true;
+    l.mac.on_preempt = nested;
+    CHECK(l.sta.send_eth(kEthOuter, sizeof(kEthOuter)));
+    CHECK(!g_nested_ok);
+    CHECK(l.sta.is_connected());
+    CHECK(l.mac.tx_len == 1U);
+    uint8_t clear[64]{};
+    size_t clear_len = 0U;
+    uint64_t pn = 0ULL;
+    uint8_t key_id = 0U;
+    CHECK(crypto::ccmp_decrypt(l.ptk + 32U, l.mac.tx[0].data, l.mac.tx[0].len,
+                               clear, sizeof(clear), clear_len, pn, key_id));
+    CHECK(clear_len == 8U + 5U && std::memcmp(clear + 8U, "outer", 5U) == 0);
+
+    g_nested_ok = true;
+    l.mac.on_preempt = nested;
+    l.sta.poll(l.now);
+    CHECK(!g_nested_ok);
+    CHECK(l.sta.is_connected());
+
+    // Once the outer call is done, both work again.
+    CHECK(l.sta.send_eth(kEthInner, sizeof(kEthInner)));
+    CHECK(l.sta.disconnect());
+  }
+}
+
+WifiSta* g_callback_sta = nullptr;
+int g_callback_replies = 0;
+void reply_to_vendor_action(const uint8_t src[6], const uint8_t oui[3],
+                            const uint8_t* body, size_t len, int8_t) {
+  if (g_callback_sta->send_vendor_action(src, oui, body, len)) {
+    g_callback_replies++;
+  }
+}
+
+// The vendor action callback runs inside poll() and may still transmit.
+void test_vendor_callback_may_reply() {
+  Link l;
+  l.connect_wpa2();
+  g_callback_sta = &l.sta;
+  l.sta.set_vendor_action_callback(reply_to_vendor_action);
+  const uint8_t oui[3] = {0x18, 0xFE, 0x34};
+  Frame f{};
+  f.len = build_vendor_action(f.data, sizeof(f.data), kSta, kPeer, kBroadcast,
+                              70U, oui, oui, sizeof(oui));
+  l.deliver(f);
+  CHECK(g_callback_replies == 1);
+  CHECK(l.mac.tx_len == 1U);
+}
+
+// recv_eth() skips frames left over from a connection that has ended, without
+// losing the ones that follow them in the queue.
+void test_stale_eth_frames_are_skipped() {
+  Link l;
+  l.associate(false);
+  const uint8_t payload[8] = "OLD";
+  const auto send = [&](uint16_t seq, size_t len) {
+    l.deliver(Link::data(kSta, kPeer, kEtherTypeIpv4, payload, len, seq));
+  };
+  send(80U, 3U);
+  send(81U, 3U);
+  l.associate(false);
+  send(82U, 4U);
+  CHECK(l.recv() == 14U + 4U);
+  CHECK(l.recv() == 0U);
+}
+
 }  // namespace
 
 int main() {
@@ -510,5 +619,8 @@ int main() {
   test_broadcast_deauth_disconnects();
   test_own_broadcast_echo_is_dropped();
   test_scan_dwells_on_first_channel();
+  test_preempting_calls_back_off();
+  test_vendor_callback_may_reply();
+  test_stale_eth_frames_are_skipped();
   return test::result();
 }

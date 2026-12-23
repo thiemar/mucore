@@ -62,7 +62,7 @@ bool WifiSta::init(const uint8_t sta_mac[6]) {
 
 void WifiSta::shutdown() {
   if (!initialized_) return;
-  disconnect();
+  (void)disconnect();
   mac_.close();
   initialized_ = false;
 }
@@ -93,7 +93,9 @@ void WifiSta::reset_connection_state() {
   aid_ = 0U;
   retry_count_ = 0U;
   restart_dwell_ = false;
-  eth_rx_.clear();
+  eth_epoch_.store(
+      static_cast<uint16_t>(eth_epoch_.load(std::memory_order_relaxed) + 1U),
+      std::memory_order_release);
 }
 
 bool WifiSta::install_gtk_if_changed(const GtkInfo& gtk,
@@ -151,7 +153,8 @@ void WifiSta::send_probe_on_channel(uint8_t ch) {
 }
 
 bool WifiSta::start_scan(uint64_t now_us) {
-  if (!initialized_) return false;
+  const Guard guard(busy_);
+  if (!guard || !initialized_) return false;
   reset_connection_state();
   connect_requested_ = false;
   scan_count_ = 0U;
@@ -166,7 +169,8 @@ bool WifiSta::start_scan(uint64_t now_us) {
 }
 
 bool WifiSta::connect(const StaConfig& cfg, uint64_t now_us) {
-  if (!initialized_ || cfg.ssid == nullptr) return false;
+  const Guard guard(busy_);
+  if (!guard || !initialized_ || cfg.ssid == nullptr) return false;
   const size_t slen = std::strlen(cfg.ssid);
   if (slen == 0U || slen > 32U) return false;
 
@@ -213,7 +217,9 @@ bool WifiSta::connect(const StaConfig& cfg, uint64_t now_us) {
   return true;
 }
 
-void WifiSta::disconnect() {
+bool WifiSta::disconnect() {
+  const Guard guard(busy_);
+  if (!guard) return false;
   if (initialized_ &&
       (state_ == StaState::associating || state_ == StaState::handshake_4way ||
        state_ == StaState::connected)) {
@@ -230,6 +236,7 @@ void WifiSta::disconnect() {
     mac_.set_scan_filter(false, false);
   }
   state_ = StaState::idle;
+  return true;
 }
 
 void WifiSta::record_scan_result(const BeaconInfo& info) {
@@ -562,7 +569,10 @@ void WifiSta::handle_mgmt_frame(const MacHeader& hdr, const uint8_t* mpdu,
       const uint8_t* body = nullptr;
       size_t body_len = 0U;
       if (parse_vendor_action(mpdu, len, src, oui, body, body_len)) {
+        // Nothing is half-done here, so let the callback transmit a reply.
+        busy_.store(false, std::memory_order_release);
         vendor_cb_(src, oui, body, body_len, meta.rssi_dbm);
+        busy_.store(true, std::memory_order_release);
       }
     }
     return;
@@ -718,6 +728,7 @@ void WifiSta::handle_data_frame(const MacHeader& hdr, const uint8_t* mpdu,
       llc_to_eth(hdr, llc_body, llc_len, slot.data, sizeof(slot.data));
   if (eth_len > 0U) {
     slot.len = static_cast<uint16_t>(eth_len);
+    slot.epoch = eth_epoch_.load(std::memory_order_relaxed);
     (void)eth_rx_.push(slot);
     stats_.data_rx++;
   }
@@ -743,7 +754,8 @@ void WifiSta::handle_rx_frame(const uint8_t* mpdu, size_t len,
 }
 
 void WifiSta::poll(uint64_t now_us) {
-  if (!initialized_) return;
+  const Guard guard(busy_);
+  if (!guard || !initialized_) return;
   mac_.poll();
 
   // Drain all currently queued RX frames from the MAC.
@@ -819,8 +831,9 @@ void WifiSta::poll(uint64_t now_us) {
 }
 
 bool WifiSta::send_eth(const uint8_t* eth_frame, size_t len) {
-  if (!initialized_ || state_ != StaState::connected || eth_frame == nullptr ||
-      len < 14U || len > kMaxEthFrameBytes) {
+  const Guard guard(busy_);
+  if (!guard || !initialized_ || state_ != StaState::connected ||
+      eth_frame == nullptr || len < 14U || len > kMaxEthFrameBytes) {
     return false;
   }
   uint8_t hdr[24];
@@ -855,7 +868,9 @@ bool WifiSta::send_eth(const uint8_t* eth_frame, size_t len) {
 size_t WifiSta::recv_eth(uint8_t* out, size_t max_len) {
   if (out == nullptr || max_len == 0U) return 0U;
   EthSlot slot{};
-  if (!eth_rx_.pop(slot)) return 0U;
+  do {
+    if (!eth_rx_.pop(slot)) return 0U;
+  } while (slot.epoch != eth_epoch_.load(std::memory_order_acquire));
   const size_t n = slot.len < max_len ? slot.len : max_len;
   std::memcpy(out, slot.data, n);
   return n;
@@ -864,7 +879,8 @@ size_t WifiSta::recv_eth(uint8_t* out, size_t max_len) {
 bool WifiSta::send_vendor_action(const uint8_t dst[6], const uint8_t oui[3],
                                  const uint8_t* body, size_t body_len,
                                  hal::WifiTxRate rate) {
-  if (!initialized_ || dst == nullptr || oui == nullptr) return false;
+  const Guard guard(busy_);
+  if (!guard || !initialized_ || dst == nullptr || oui == nullptr) return false;
   static constexpr uint8_t kBcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
   const uint8_t* bssid_use = (state_ == StaState::connected) ? bssid_ : kBcast;
   const size_t n =
