@@ -82,6 +82,7 @@ class WifiMac : public hal::WifiMac {
   void init_mac_hw();
   void init_rx_dma();
   void reload_rx_descriptors();
+  DmaDesc* rx_desc_at(uint32_t bus_addr);
   void drain_rx_dma(bool& wake);
   void kick_tx();
   void start_tx_slot(const TxPacket& pkt);

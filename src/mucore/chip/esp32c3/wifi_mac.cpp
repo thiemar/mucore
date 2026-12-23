@@ -2,6 +2,7 @@
 // esp-pacs/esp32c3 WIFI peripheral @ 0x60033000 & esp32-open-mac).
 #include "mucore/chip/esp32c3/wifi_mac.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 
@@ -166,6 +167,14 @@ constexpr size_t kEsp32c3RxCtrlBytes = 48U;
 
 WifiMac* g_wifi_mac = nullptr;
 
+// Order normal-memory accesses against the DMA engine's (fence rw, rw).
+inline void dma_fence() { std::atomic_thread_fence(std::memory_order_seq_cst); }
+
+// Address of a DRAM object as the DMA engine sees it.
+inline uint32_t bus_addr(const void* p) {
+  return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p));
+}
+
 void wifi_mac_isr() {
   if (g_wifi_mac != nullptr) g_wifi_mac->on_irq();
 }
@@ -197,7 +206,7 @@ WifiMac::WifiMac(hal::FlashStorage* phy_cal_flash, int8_t max_tx_power_qdbm,
 
 void WifiMac::reset_mac() {
   mmio::set_bits(SYSCON_WIFI_RST_EN_REG, SYSTEM_WIFIMAC_RST);
-  __asm volatile("fence rw, rw" ::: "memory");
+  dma_fence();
   mmio::clear_bits(SYSCON_WIFI_RST_EN_REG, SYSTEM_WIFIMAC_RST);
   mmio::clear_bits(kRxCtrlReg, kRxEnableBit);
 }
@@ -341,18 +350,23 @@ void WifiMac::reload_rx_descriptors() {
 void WifiMac::init_rx_dma() {
   for (size_t i = 0; i < kRxDmaCount; i++) {
     rx_descs_[i].flags = kRxDescReadyFlags;
-    rx_descs_[i].buf = reinterpret_cast<uintptr_t>(rx_dma_bufs_[i]);
-    rx_descs_[i].next = (i + 1U < kRxDmaCount)
-                            ? static_cast<uint32_t>(reinterpret_cast<uintptr_t>(
-                                  &rx_descs_[i + 1U]))
-                            : 0U;
+    rx_descs_[i].buf = bus_addr(rx_dma_bufs_[i]);
+    rx_descs_[i].next =
+        (i + 1U < kRxDmaCount) ? bus_addr(&rx_descs_[i + 1U]) : 0U;
   }
   rx_head_ = &rx_descs_[0];
   rx_tail_ = &rx_descs_[kRxDmaCount - 1U];
-  __asm volatile("fence rw, rw" ::: "memory");
-  mmio::write(kRxDescrBaseReg,
-              static_cast<uint32_t>(reinterpret_cast<uintptr_t>(rx_head_)));
+  dma_fence();
+  mmio::write(kRxDescrBaseReg, bus_addr(rx_head_));
   reload_rx_descriptors();
+}
+
+// Map a descriptor's bus address back to the object, or nullptr if the address
+// is not one of ours (including the 0 that ends the chain).
+WifiMac::DmaDesc* WifiMac::rx_desc_at(uint32_t addr) {
+  const uint32_t off = addr - bus_addr(&rx_descs_[0]);
+  if (off >= sizeof(rx_descs_) || (off % sizeof(DmaDesc)) != 0U) return nullptr;
+  return &rx_descs_[off / sizeof(DmaDesc)];
 }
 
 bool WifiMac::open(const uint8_t mac_addr[6]) {
@@ -480,13 +494,12 @@ void WifiMac::start_tx_slot(const TxPacket& pkt) {
   tx_desc_.flags = (frame_len & kDmaSizeMask) |
                    ((frame_len << kDmaLenShift) & kDmaLenMask) | kDmaSucEofBit |
                    kDmaOwnerBit;
-  tx_desc_.buf =
-      static_cast<uint32_t>(reinterpret_cast<uintptr_t>(tx_active_buf_));
+  tx_desc_.buf = bus_addr(tx_active_buf_);
   tx_desc_.next = 0U;
-  __asm volatile("fence rw, rw" ::: "memory");
+  dma_fence();
 
-  const uint16_t dur = static_cast<uint16_t>(pkt.data[2]) |
-                       (static_cast<uint16_t>(pkt.data[3]) << 8);
+  const uint32_t dur = static_cast<uint32_t>(pkt.data[2]) |
+                       (static_cast<uint32_t>(pkt.data[3]) << 8);
   const bool is_unicast = (pkt.data[4] & 0x01U) == 0U;
   const bool ack = pkt.wait_for_ack && is_unicast;
 
@@ -494,9 +507,7 @@ void WifiMac::start_tx_slot(const TxPacket& pkt) {
   mmio::write(tx_slot_cfg_reg(kTxSlot),
               (10U & 0xFFFU) | ((7U & 0x3FFU) << 12) | ((2U & 0xFU) << 24));
 
-  const uint32_t desc_addr =
-      static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&tx_desc_)) &
-      kPlcp0DmaAddrMask;
+  const uint32_t desc_addr = bus_addr(&tx_desc_) & kPlcp0DmaAddrMask;
   const uint32_t plcp0 =
       desc_addr | kPlcp0BaseBit | (ack ? kPlcp0WaitAckBit : 0U);
   mmio::write(tx_slot_plcp0_reg(kTxSlot), plcp0);
@@ -523,8 +534,7 @@ void WifiMac::start_tx_slot(const TxPacket& pkt) {
   plcp2 |= kPlcp2EnableBit | (ack_rate << 6) | (1U << 22);
   mmio::write(tx_slot_plcp2_reg(kTxSlot), plcp2);
 
-  mmio::write(tx_slot_duration_reg(kTxSlot),
-              static_cast<uint32_t>(dur) | (static_cast<uint32_t>(dur) << 16));
+  mmio::write(tx_slot_duration_reg(kTxSlot), dur | (dur << 16));
 
   // HT/length metadata register (programmed for both legacy and HT frames).
   mmio::write(tx_slot_ht_unk_reg(kTxSlot),
@@ -537,7 +547,7 @@ void WifiMac::start_tx_slot(const TxPacket& pkt) {
   }
 
   tx_in_flight_.store(true, std::memory_order_release);
-  __asm volatile("fence rw, rw" ::: "memory");
+  dma_fence();
   mmio::write(tx_slot_plcp0_reg(kTxSlot),
               plcp0 | kPlcp0SlotValidBit | kPlcp0SlotEnabledBit);
 }
@@ -594,7 +604,7 @@ void WifiMac::poll() {
 
 void WifiMac::drain_rx_dma(bool& wake) {
   while (rx_head_ != nullptr) {
-    __asm volatile("fence rw, rw" ::: "memory");
+    dma_fence();
     const uint32_t flags =
         *static_cast<const volatile uint32_t*>(&rx_head_->flags);
     // ESP32-C3 Wi-Fi RX DMA signals descriptor completion by setting EOF
@@ -603,11 +613,11 @@ void WifiMac::drain_rx_dma(bool& wake) {
       break;
     }
     DmaDesc* desc = rx_head_;
-    DmaDesc* next = reinterpret_cast<DmaDesc*>(desc->next);
+    DmaDesc* next = rx_desc_at(desc->next);
     const size_t dma_len = (flags & kDmaLenMask) >> kDmaLenShift;
 
     if (dma_len > kEsp32c3RxCtrlBytes && dma_len <= kRxDmaBufBytes) {
-      const auto* buf = reinterpret_cast<const uint8_t*>(desc->buf);
+      const uint8_t* buf = rx_dma_bufs_[desc - rx_descs_];
       uint32_t w[12]{};
       std::memcpy(w, buf, kEsp32c3RxCtrlBytes);
 
@@ -653,35 +663,27 @@ void WifiMac::drain_rx_dma(bool& wake) {
     // if hardware exhausted RX_DESCR_NEXT).
     desc->flags = kRxDescReadyFlags;
     desc->next = 0U;
-    __asm volatile("fence rw, rw" ::: "memory");
+    dma_fence();
 
     if (next != nullptr) {
       rx_head_ = next;
-      rx_tail_->next = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(desc));
-      __asm volatile("fence rw, rw" ::: "memory");
+      rx_tail_->next = bus_addr(desc);
+      dma_fence();
       rx_tail_ = desc;
       reload_rx_descriptors();
       if (mmio::read(kRxDescrNextReg) == 0U) {
         const uint32_t last_off = mmio::read(kRxDescrLastReg) & 0x000FFFFFU;
         const uint32_t high = mmio::read(kMacDmaAddrHighReg) & 0xFFF00000U;
-        const uintptr_t last_addr = static_cast<uintptr_t>(last_off | high);
-        const uintptr_t base_addr = reinterpret_cast<uintptr_t>(&rx_descs_[0]);
-        const uintptr_t end_addr =
-            reinterpret_cast<uintptr_t>(&rx_descs_[kRxDmaCount]);
-        if (last_addr >= base_addr && last_addr < end_addr &&
-            ((last_addr - base_addr) % sizeof(DmaDesc)) == 0U) {
-          auto* last = reinterpret_cast<DmaDesc*>(last_addr);
-          if (last != desc && last->next != 0U) {
-            mmio::write(kRxDescrBaseReg, last->next);
-            reload_rx_descriptors();
-          }
+        const DmaDesc* last = rx_desc_at(last_off | high);
+        if (last != nullptr && last != desc && last->next != 0U) {
+          mmio::write(kRxDescrBaseReg, last->next);
+          reload_rx_descriptors();
         }
       }
     } else {
       rx_head_ = desc;
       rx_tail_ = desc;
-      mmio::write(kRxDescrBaseReg,
-                  static_cast<uint32_t>(reinterpret_cast<uintptr_t>(rx_head_)));
+      mmio::write(kRxDescrBaseReg, bus_addr(rx_head_));
       reload_rx_descriptors();
       break;
     }

@@ -1,0 +1,295 @@
+// Host ASan+UBSan tests of the ESP32-C3 Wi-Fi MAC driver. wifi_mac.cpp is
+// compiled as is, with tests/esp32c3_model ahead of src/ on the include path,
+// and runs against the register and DMA model below. The model covers what the
+// driver relies on; where the silicon's behaviour is not known, the test says
+// which behaviour it assumes.
+#include <cstdint>
+#include <cstring>
+#include <new>
+
+#include "check.hpp"
+#include "mucore/arch/riscv32/irq.hpp"
+#include "mucore/arch/riscv32/mmio.hpp"
+#include "mucore/chip/esp32c3/phy.hpp"
+#include "mucore/chip/esp32c3/wifi_mac.hpp"
+#include "mucore/chip/host/platform.hpp"
+#include "mucore/hal/platform.hpp"
+
+using mucore::esp32c3::WifiMac;
+using mucore::hal::WifiRxMeta;
+using mucore::hal::WifiTxRate;
+
+namespace {
+
+constexpr uint32_t kRxCtrl = 0x60033084U;
+constexpr uint32_t kRxBase = 0x60033088U;
+constexpr uint32_t kRxNext = 0x6003308CU;
+constexpr uint32_t kRxLast = 0x60033090U;
+constexpr uint32_t kDmaAddrHigh = 0x60033C64U;
+constexpr uint32_t kIntStatus = 0x60033C3CU;
+constexpr uint32_t kIntClear = 0x60033C40U;
+constexpr uint32_t kTxErrorClear = 0x60033CA4U;
+constexpr uint32_t kTxErrorStatus = 0x60033CA8U;
+constexpr uint32_t kTxDoneClear = 0x60033CACU;
+constexpr uint32_t kTxDoneStatus = 0x60033CB0U;
+constexpr uint32_t kTxPlcp0 = 0x60033D08U;  // slot 4
+constexpr uint32_t kTxPmd = 0x60034320U;    // slot 4
+
+constexpr uint32_t kRxIrq = 0x00004000U;
+constexpr uint32_t kTxDoneIrq = 0x00000080U;
+constexpr uint32_t kTxTimeoutIrq = 0x00080000U;
+
+constexpr uint32_t kDescEof = 1U << 30;
+constexpr uint32_t kDescOwner = 1U << 31;
+constexpr size_t kRxHeaderBytes = 48U;
+
+struct Desc {
+  uint32_t flags;
+  uint32_t buf;
+  uint32_t next;
+};
+
+// The driver under test lives at a 1 MiB boundary, so that rebuilding its
+// addresses from the registers' 20-bit fields is exact on a 64-bit host too.
+constexpr size_t kMiB = 1U << 20;
+alignas(16) uint8_t g_arena[2U * kMiB];
+
+uint8_t* arena() {
+  const uintptr_t base = reinterpret_cast<uintptr_t>(g_arena);
+  return g_arena + ((kMiB - (base & (kMiB - 1U))) & (kMiB - 1U));
+}
+
+template <typename T>
+T* from_bus(uint32_t addr) {
+  return reinterpret_cast<T*>(arena() + (addr & (kMiB - 1U)));
+}
+
+struct Model {
+  uint32_t regs[0x3000 / 4]{};  // 0x60033000 .. 0x60035FFF
+  mucore::irq::Handler isr = nullptr;
+  bool irq_enabled = false;
+
+  // RX DMA: the descriptor that takes the next frame, or 0 once the chain has
+  // run out. It then stays idle until RX_DESCR_BASE is rewritten.
+  uint32_t rx_cur = 0U;
+  uint32_t rx_last = 0U;
+  bool rx_base_written = false;
+
+  // TX slot 4.
+  bool tx_active = false;
+  uint32_t tx_starts = 0U;
+  size_t tx_len = 0U;
+  uint8_t tx_frame[2048]{};
+};
+
+Model g_hw;
+
+uint32_t& reg(uint32_t addr) {
+  static uint32_t other = 0U;  // clock, reset and coexistence registers
+  if (addr < 0x60033000U || addr >= 0x60036000U) return other;
+  return g_hw.regs[(addr - 0x60033000U) / 4U];
+}
+
+void raise_irq(uint32_t cause) {
+  reg(kIntStatus) |= cause;
+  if (g_hw.irq_enabled && g_hw.isr != nullptr) g_hw.isr();
+}
+
+// Receive one MPDU of `len` bytes, each `fill`. `chain` selects how the DMA
+// treats a frame larger than one buffer: spread over several descriptors with
+// EOF on the last, or cut off at the first with EOF there.
+bool rx_frame(size_t len, uint8_t fill, bool chain = true, bool irq = true) {
+  const size_t padded = kRxHeaderBytes + ((len + 3U) & ~size_t{3});
+  size_t left = padded;
+  bool first = true;
+  while (left > 0U) {
+    if (g_hw.rx_cur == 0U || (reg(kRxCtrl) & (1U << 31)) == 0U) return false;
+    Desc* d = from_bus<Desc>(g_hw.rx_cur);
+    CHECK((d->flags & kDescOwner) != 0U);
+    uint8_t* buf = from_bus<uint8_t>(d->buf);
+    const size_t cap = d->flags & 0xFFFU;
+    const size_t n = left < cap ? left : cap;
+    left -= n;
+    const bool end = left == 0U || !chain;
+    std::memset(buf, fill, n);
+    if (first) {
+      const uint32_t sig_len = static_cast<uint32_t>(len + 4U);
+      std::memset(buf, 0, kRxHeaderBytes);
+      std::memcpy(buf + 44U, &sig_len, sizeof(sig_len));
+      first = false;
+    }
+    d->flags = static_cast<uint32_t>(cap | (n << 12)) | kDescOwner |
+               (end ? kDescEof : 0U);
+    g_hw.rx_last = g_hw.rx_cur;
+    g_hw.rx_cur = d->next;
+    if (end) break;
+  }
+  if (irq) raise_irq(kRxIrq);
+  return true;
+}
+
+// Finish the frame on air: acknowledged, or not.
+void tx_finish(bool acked) {
+  CHECK(g_hw.tx_active);
+  g_hw.tx_active = false;
+  if (acked) {
+    reg(kTxDoneStatus) |= 1U;
+    reg(kTxPmd) = 0U;
+    raise_irq(kTxDoneIrq);
+  } else {
+    reg(kTxErrorStatus) |= 1U;
+    raise_irq(kTxTimeoutIrq);
+  }
+}
+
+WifiMac& fresh_mac() {
+  g_hw = Model{};
+  mucore::host::set_time_us(1000000ULL);
+  auto* mac = new (arena()) WifiMac();
+  const uint8_t addr[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
+  CHECK(mac->open(addr));
+  return *mac;
+}
+
+size_t receive(WifiMac& mac, uint8_t* first_byte = nullptr) {
+  uint8_t buf[WifiMac::max_mpdu_bytes]{};
+  WifiRxMeta meta{};
+  const size_t n = mac.receive(buf, sizeof(buf), meta);
+  if (first_byte != nullptr) *first_byte = buf[0];
+  return n;
+}
+
+bool send(WifiMac& mac, uint8_t tag, bool wait_for_ack = true) {
+  uint8_t frame[40]{};
+  frame[0] = 0x08U;  // Data; A1 unicast
+  frame[39] = tag;
+  return mac.transmit(frame, sizeof(frame), WifiTxRate::g_24m, wait_for_ack);
+}
+
+void test_rx_recycles_descriptors() {
+  WifiMac& mac = fresh_mac();
+  for (unsigned i = 0; i < 40U; i++) {
+    CHECK(rx_frame(100U + i, static_cast<uint8_t>(i)));
+    uint8_t tag = 0U;
+    CHECK(receive(mac, &tag) == 100U + i);
+    CHECK(tag == static_cast<uint8_t>(i));
+  }
+  CHECK(receive(mac) == 0U);
+
+  // An interrupt held off for a whole ring's worth of frames loses none of
+  // those that fit, and reception carries on afterwards.
+  g_hw.irq_enabled = false;
+  unsigned taken = 0U;
+  while (rx_frame(60U, 0x11U)) taken++;
+  CHECK(taken == WifiMac::kRxDmaCount);
+  g_hw.irq_enabled = true;
+  raise_irq(kRxIrq);
+  unsigned got = 0U;
+  while (receive(mac) == 60U) got++;
+  CHECK(got + mac.rx_dropped() == taken);
+  for (unsigned i = 0; i < 20U; i++) {
+    CHECK(rx_frame(70U, 0x22U));
+    CHECK(receive(mac) == 70U);
+  }
+  mac.close();
+}
+
+void test_tx_in_order() {
+  WifiMac& mac = fresh_mac();
+  for (uint8_t tag = 1U; tag <= 5U; tag++) CHECK(send(mac, tag));
+  for (uint8_t tag = 1U; tag <= 5U; tag++) {
+    CHECK(g_hw.tx_active);
+    CHECK(g_hw.tx_len == 40U && g_hw.tx_frame[39] == tag);
+    tx_finish(true);
+  }
+  CHECK(!g_hw.tx_active);
+  CHECK(mac.tx_done_count() == 5U);
+  CHECK(mac.tx_fail_count() == 0U);
+  mac.close();
+}
+
+}  // namespace
+
+namespace mucore::mmio {
+
+uint32_t read(uint32_t addr) {
+  switch (addr) {
+    case kRxNext:
+      return g_hw.rx_cur;
+    case kRxLast:
+      return g_hw.rx_last & 0x000FFFFFU;
+    case kDmaAddrHigh:
+      return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arena())) &
+             0xFFF00000U;
+    default:
+      return reg(addr);
+  }
+}
+
+void write(uint32_t addr, uint32_t val) {
+  switch (addr) {
+    case kIntClear:
+      reg(kIntStatus) &= ~val;
+      return;
+    case kTxDoneClear:
+      reg(kTxDoneStatus) &= ~val;
+      return;
+    case kTxErrorClear:
+      reg(kTxErrorStatus) &= ~val;
+      return;
+    case kRxBase:
+      g_hw.rx_base_written = true;
+      break;
+    case kRxCtrl:
+      if ((val & 1U) != 0U && g_hw.rx_base_written) {
+        g_hw.rx_cur = reg(kRxBase);
+        g_hw.rx_base_written = false;
+      }
+      val &= ~1U;  // the reload bit clears itself
+      break;
+    case kTxPlcp0:
+      g_hw.tx_active = (val >> 30) == 3U;  // valid | enabled
+      if (g_hw.tx_active) {
+        const Desc* d = from_bus<const Desc>(val);
+        g_hw.tx_len = ((d->flags >> 12) & 0xFFFU) - 4U;
+        std::memcpy(g_hw.tx_frame, from_bus<const uint8_t>(d->buf),
+                    g_hw.tx_len);
+        g_hw.tx_starts++;
+      }
+      break;
+    default:
+      break;
+  }
+  reg(addr) = val;
+}
+
+}  // namespace mucore::mmio
+
+namespace mucore::irq {
+
+void attach(int, Handler handler, uint8_t) {
+  g_hw.isr = handler;
+  g_hw.irq_enabled = true;
+}
+void disable(int) { g_hw.irq_enabled = false; }
+
+}  // namespace mucore::irq
+
+namespace mucore::esp32c3::phy {
+
+bool init(hal::FlashStorage*, int8_t) { return true; }
+void deinit() {}
+bool set_channel(uint8_t, uint8_t) { return true; }
+void track_pll() {}
+void tx_pwctrl_step() {}
+void disable_agc() {}
+void enable_agc() {}
+void disable_low_rate() {}
+
+}  // namespace mucore::esp32c3::phy
+
+int main() {
+  test_rx_recycles_descriptors();
+  test_tx_in_order();
+  return test::result();
+}
