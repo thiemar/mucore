@@ -1,0 +1,52 @@
+// Board support package for {{BOARD_SLUG}} ({{BOARD_NAME}}).
+// TODO: Verify every pin, oscillator, and peripheral against the board
+// schematic before bring-up.
+#include "board/board.hpp"
+
+#include "mubl/board.h"
+#include "mucore/chip/stm32g4/peripherals.hpp"
+
+namespace {{PROJECT_IDENT}}::board {
+
+namespace {
+
+using namespace mucore::stm32g4;
+
+// Default: 24 MHz crystal / 6 * 85 / 2 = 170 MHz SYSCLK and PCLK1/PCLK2.
+constexpr ClockConfig clock_cfg = {
+    MUBL_HSE_HZ,           // hse_hz
+    MUBL_HSE_BYPASS != 0,  // hse_bypass
+    6,                     // pll_m
+    85,                    // pll_n
+    2,                     // pll_r
+    2,                     // pll_q
+    4,                     // flash_latency
+    true,                  // boost_mode
+};
+
+InternalFlash config_flash(MUCORE_CONFIG_FLASH_ORIGIN,
+                           MUCORE_CONFIG_FLASH_FIRST_PAGE,
+                           MUCORE_CONFIG_FLASH_PAGES);
+
+// µcore has no FDCAN driver for the STM32G4, so the application runs without a
+// CAN bus. µBL still accepts updates over DroneCAN.
+const Description board_desc = {
+    "{{BOARD_SLUG}}",
+    nullptr,
+    &config_flash,
+};
+
+}  // namespace
+
+void init() { clock::init(clock_cfg); }
+
+void start_tick() { tick::start(); }
+
+const Description& describe() { return board_desc; }
+
+void set_can_rx_wakeup(void (*fn)()) { (void)fn; }
+
+// clock::init() returns only once the PLL runs from HSE.
+bool hse_active() { return true; }
+
+}  // namespace {{PROJECT_IDENT}}::board

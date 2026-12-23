@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import struct
 import subprocess
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import unittest
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 MUCORE_ROOT = Path(__file__).resolve().parent.parent
@@ -78,6 +80,68 @@ class MucoreCliTest(unittest.TestCase):
             subprocess.run(["cmake", "--preset", "demo001-r1-swd"], cwd=str(proj), check=True)
             subprocess.run(["cmake", "--build", "--preset", "demo001-r1-swd"], cwd=str(proj), check=True)
             self.assertTrue((proj / "build" / "demo001-r1-swd" / "demo_sensor.elf").exists())
+
+    def _build_stm32(self, tmp: Path, chip: str, layout: str) -> dict[str, tuple[int, int]]:
+        """Scaffold `chip`, build its µBL or SWD preset and return the linked memory regions."""
+        proj = tmp / f"{chip}-{layout}"
+        res = json.loads(subprocess.check_output(
+            [sys.executable, str(MUCORE_CLI), "init", str(proj), "--name", "node", "--board", "node-r1",
+             "--chip", chip, "--board-name", "org.example.node-v2", "--mucore-path", str(MUCORE_ROOT),
+             "--no-git"], text=True))
+        board_h = (proj / "boards" / "node-r1" / "mubl" / "board.h").read_text(encoding="utf-8")
+        self.assertIn('#define MUBL_BOARD_NAME "org.example.node-v2"', board_h)
+        self.assertIn(f"{chip}x.cfg", (proj / "boards" / "node-r1" / "openocd.cfg").read_text())
+        self.assertNotIn("{{", "".join(p.read_text(encoding="utf-8")
+                                       for p in (proj / "boards").rglob("*") if p.is_file()))
+
+        preset = "node-r1" if layout == "mubl" else "node-r1-swd"
+        for cmd in (["cmake", "--preset", preset], ["cmake", "--build", "--preset", preset]):
+            out = subprocess.run(cmd, cwd=proj, capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, msg=f"{chip} {preset}: {out.stdout}{out.stderr}")
+        build = proj / "build" / preset
+        self.assertTrue((build / "node.elf").is_file())
+        if layout == "mubl":
+            app = (build / "node.bin").read_bytes()
+            boot = (build / "mubl.bin").read_bytes()
+            combined = (build / "node-combined.bin").read_bytes()
+            offset = struct.unpack_from("<I", app, 4)[0] - 0x08000000
+            self.assertEqual(combined[:len(boot)], boot)
+            self.assertEqual(combined[-len(app):], app)
+            # The reset vector must point into the application where the combined image puts it.
+            self.assertTrue(len(combined) - len(app) <= offset < len(combined), msg=res["chip"])
+            self.assertTrue((build / "org.example.node-v2-1.0-1.0.00000000.bin").is_file())
+        link_map = (build / "node.map").read_text(encoding="utf-8")
+        return {name: (int(origin, 16), int(size, 16)) for name, origin, size in
+                re.findall(r"^(\w+)\s+(0x\w+)\s+(0x\w+)\s+\w+$", link_map, re.MULTILINE)}
+
+    def test_init_stm32_families_build(self) -> None:
+        flash = 0x08000000
+        expected = {
+            ("stm32f4", "mubl"): {"FLASH": (flash + 0xC000, 464 * 1024),
+                                  "RAM": (0x20000100, 128 * 1024 - 128 - 256),
+                                  "NOINIT": (0x2001FF80, 128)},
+            ("stm32f4", "swd"): {"FLASH_VECTORS": (flash, 16 * 1024),
+                                 "FLASH": (flash + 0xC000, 464 * 1024),
+                                 "RAM": (0x20000000, 128 * 1024 - 128),
+                                 "NOINIT": (0x2001FF80, 128)},
+            ("stm32g4", "mubl"): {"FLASH": (flash + 0x4000, 108 * 1024),
+                                  "CONFIG_FLASH": (flash + 0x1F000, 4 * 1024),
+                                  "RAM": (0x20000100, 32 * 1024 - 256)},
+            ("stm32g4", "swd"): {"FLASH": (flash, 124 * 1024),
+                                 "CONFIG_FLASH": (flash + 0x1F000, 4 * 1024),
+                                 "RAM": (0x20000000, 32 * 1024)},
+            ("stm32h7", "mubl"): {"FLASH": (flash + 0x20000, 1920 * 1024),
+                                  "DTCM": (0x20000100, 128 * 1024 - 256)},
+            ("stm32h7", "swd"): {"FLASH": (flash, 2048 * 1024),
+                                 "DTCM": (0x20000000, 128 * 1024)},
+        }
+        with tempfile.TemporaryDirectory(prefix="mucore-init-stm32-") as tmp, \
+                ThreadPoolExecutor(max_workers=os.cpu_count() or 2) as pool:
+            builds = {key: pool.submit(self._build_stm32, Path(tmp), *key) for key in expected}
+            for key, regions in expected.items():
+                with self.subTest(chip=key[0], layout=key[1]):
+                    linked = builds[key].result()
+                    self.assertEqual({name: linked.get(name) for name in regions}, regions)
 
     def test_init_gd32e230_builds_standalone(self) -> None:
         # The smallest density exercises the RAM vector table and stack reservation.

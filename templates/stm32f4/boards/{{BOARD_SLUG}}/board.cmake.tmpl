@@ -1,0 +1,13 @@
+# Board definition for {{BOARD_SLUG}} ({{BOARD_NAME}}).
+# Identity and memory map for µBL builds are defined once in boards/{{BOARD_SLUG}}/mubl/board.h.
+set({{PROJECT_UPPER}}_CHIP {{CHIP}})
+set({{PROJECT_UPPER}}_DEVICE {{MCU_DEFINE}})
+# µBL fills sector 0. Sectors 1 and 2 hold parameters, so the application starts at sector 3.
+set({{PROJECT_UPPER}}_BOOTLOADER_MAX_SIZE 16384)
+set({{PROJECT_UPPER}}_COMBINED_APP_OFFSET 0xC000)
+# SWD builds keep the vector table in sector 0 and the code clear of the parameter sectors.
+set({{PROJECT_UPPER}}_FLASH_VECTORS_ORIGIN_NO_BL 0x08000000)
+set({{PROJECT_UPPER}}_FLASH_VECTORS_SIZE_NO_BL 16K)
+set({{PROJECT_UPPER}}_FLASH_ORIGIN_NO_BL 0x0800C000)
+set({{PROJECT_UPPER}}_FLASH_SIZE_NO_BL 464K)
+set({{PROJECT_UPPER}}_RAM_SIZE 128K)

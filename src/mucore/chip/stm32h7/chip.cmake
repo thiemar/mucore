@@ -49,5 +49,19 @@ foreach(_axi_pat IN LISTS MUCORE_AXI_BSS_FILES)
     string(APPEND MUCORE_AXI_BSS_EXTRA "        ${_axi_pat}(.bss .bss.* COMMON)\n")
 endforeach()
 
+# µBL builds take the memory map from mubl/board.h (memory.ld.S); otherwise the caller's sizes apply.
+if(MUCORE_MEMORY_INCLUDE)
+    set(MUCORE_MEMORY_BLOCK "${MUCORE_MEMORY_INCLUDE}")
+else()
+    set(MUCORE_MEMORY_BLOCK
+"MEMORY
+{
+    FLASH (rx)  : ORIGIN = ${MUCORE_FLASH_ORIGIN}, LENGTH = ${MUCORE_FLASH_SIZE}
+    DTCM (rwx)  : ORIGIN = 0x20000000 + ${MUCORE_RAM_RESERVED}, LENGTH = 128K - ${MUCORE_RAM_RESERVED}
+    AXI (rwx)   : ORIGIN = 0x24000000, LENGTH = ${MUCORE_AXI_SIZE}
+    ITCM (rwx)  : ORIGIN = 0x00000000, LENGTH = 64K
+}")
+endif()
+
 configure_file("${MUCORE_ROOT}/src/mucore/chip/stm32h7/stm32h7.ld.in" "${CMAKE_BINARY_DIR}/mucore.ld" @ONLY)
 set(MUCORE_LINKER_SCRIPT "${CMAKE_BINARY_DIR}/mucore.ld")

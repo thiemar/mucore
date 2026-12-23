@@ -1,0 +1,31 @@
+/*
+ * µBL bootloader board configuration for {{BOARD_SLUG}}
+ * ({{BOARD_NAME}}). Single source of truth for board identity,
+ * flash partitions, clocks, and CAN pins.
+ *
+ * TODO: Verify every pin, oscillator, supply setting, and flash partition
+ * against the board schematic. The map assumes 2 MiB of flash (STM32H743xI).
+ */
+#define MUBL_FAMILY MUBL_FAMILY_H7
+#define MUBL_BOARD_NAME "{{BOARD_NAME}}"
+#define MUBL_BOARD_ID {{BOARD_ID}}
+#define MUBL_HW_VERSION_MAJOR 1
+#define MUBL_HW_VERSION_MINOR 0
+
+/* The bootloader is sector 0 (128 KiB). */
+#define MUBL_BL_SIZE (128 * 1024)
+#define MUBL_APP_SIZE (2048 * 1024 - MUBL_BL_SIZE)
+#define MUBL_RAM_BASE 0x20000000 /* DTCM */
+#define MUBL_RAM_SIZE (128 * 1024)
+#define MUBL_HSE_HZ 8000000
+#define MUBL_HSE_BYPASS 1
+#define MUBL_H7_PWR_CR3 0x2 /* LDOEN with SCUEN cleared: LDO supply, locked */
+#define MUBL_H7_SRAM3 1     /* H74x: SRAM1-3 in the D2 domain */
+
+#define MUBL_DRONECAN 1
+#define MUBL_LINK_PRIORITY MUBL_LINK_DRONECAN
+#define MUBL_DC_WAIT_ALLOC 1
+#define MUBL_MAX_BOOT_ATTEMPTS 3
+
+#define MUBL_CAN_RX_PIN MUBL_PIN('D', 0, 9)
+#define MUBL_CAN_TX_PIN MUBL_PIN('D', 1, 9)
