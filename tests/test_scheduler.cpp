@@ -205,6 +205,91 @@ void test_deferred_priority_ordering() {
   host::set_auto_run_groups(true);
 }
 
+// A wake that lands while the group runs must run it again: the run may already
+// have passed the point where it looks for the event.
+void test_wake_during_run_runs_again() {
+  using namespace mucore;
+
+  host::set_time_us(0);
+  host::set_auto_run_groups(false);
+
+  auto& s = sched::scheduler();
+  s.reset();
+  static int runs;
+  runs = 0;
+  CHECK(s.add({"tick", 1, 2, sched::Deadline::hard, []() {}}));
+  CHECK(s.add({"rx", 100, 6, sched::Deadline::soft,
+               []() {
+                 host::advance_us(30);
+                 if (++runs == 1) sched::scheduler().wake(1);
+                 host::advance_us(20);
+               },
+               50}));
+  s.start();
+
+  s.wake(1);
+  s.wake(1);  // coalesces with the wake that has not started yet
+  host::drain_pending_groups();
+  CHECK(runs == 2);
+  CHECK(s.stats(1).runs == 2);
+  CHECK(s.stats(1).overruns == 0);
+  // The second run counts from its own wake (30 us into the first run), so its
+  // latency is the 20 us left of that run plus its own 50 us.
+  CHECK(s.stats(1).last_us == 70);
+
+  // The same applies when groups run as soon as they are pended.
+  host::set_auto_run_groups(true);
+  runs = 0;
+  s.wake(1);
+  CHECK(runs == 2);
+}
+
+void test_tick_during_woken_run_is_not_an_overrun() {
+  using namespace mucore;
+
+  host::set_time_us(0);
+  host::set_auto_run_groups(false);
+
+  auto& s = sched::scheduler();
+  s.reset();
+  static int ticks_in_run;
+  static int runs;
+  ticks_in_run = 0;
+  runs = 0;
+  CHECK(s.add({"tick", 1, 2, sched::Deadline::hard, []() {}}));
+  CHECK(s.add({"loop", 1, 6, sched::Deadline::hard, []() {
+                 runs++;
+                 const int n = ticks_in_run;
+                 ticks_in_run = 0;
+                 for (int i = 0; i < n; i++) sched::scheduler().on_tick();
+               }}));
+  s.start();
+
+  // The tick preempts a run that only a wake asked for: the periodic run
+  // follows, and nothing was missed.
+  ticks_in_run = 1;
+  s.wake(1);
+  host::drain_pending_groups();
+  CHECK(runs == 2);
+  CHECK(s.stats(1).overruns == 0);
+  CHECK(!s.hard_overrun());
+
+  // The next release finds the periodic run finished.
+  s.on_tick();
+  host::drain_pending_groups();
+  CHECK(runs == 3);
+  CHECK(s.stats(1).overruns == 0);
+
+  // A second periodic release during that same woken run is a real overrun.
+  ticks_in_run = 2;
+  s.wake(1);
+  host::drain_pending_groups();
+  CHECK(s.stats(1).overruns == 1);
+  CHECK(s.hard_overrun());
+
+  host::set_auto_run_groups(true);
+}
+
 }  // namespace
 
 int main() {
@@ -212,5 +297,7 @@ int main() {
   test_dividers_overruns_and_stats();
   test_phase_and_group0_overrun();
   test_deferred_priority_ordering();
+  test_wake_during_run_runs_again();
+  test_tick_during_woken_run_is_not_an_overrun();
   return test::result();
 }

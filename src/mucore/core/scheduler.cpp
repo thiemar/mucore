@@ -10,7 +10,8 @@ Scheduler& scheduler() { return g_scheduler; }
 
 void Scheduler::reset() {
   count_ = 0;
-  ticks_ = 0;
+  ticks_lo_.store(0, std::memory_order_relaxed);
+  ticks_hi_.store(0, std::memory_order_relaxed);
   started_ = false;
   hard_overrun_.store(false, std::memory_order_relaxed);
   for (unsigned i = 0; i < max_groups; i++) {
@@ -20,6 +21,18 @@ void Scheduler::reset() {
     rt_[i].release_cycles.store(0, std::memory_order_relaxed);
     rt_[i].last_us.store(0, std::memory_order_relaxed);
     rt_[i].max_us.store(0, std::memory_order_relaxed);
+    rt_[i].periodic.store(false, std::memory_order_relaxed);
+    rt_[i].stamped.store(false, std::memory_order_relaxed);
+  }
+}
+
+uint64_t Scheduler::ticks() const {
+  for (;;) {
+    const uint32_t hi = ticks_hi_.load(std::memory_order_acquire);
+    const uint32_t lo = ticks_lo_.load(std::memory_order_acquire);
+    if (hi == ticks_hi_.load(std::memory_order_acquire)) {
+      return (static_cast<uint64_t>(hi) << 32) | lo;
+    }
   }
 }
 
@@ -38,24 +51,40 @@ void Scheduler::start() {
   started_ = true;
 }
 
+void Scheduler::release(unsigned g, uint32_t now) {
+  Runtime& r = rt_[g];
+  // Latency counts from the first of the releases that one run serves.
+  if (!r.stamped.load(std::memory_order_relaxed)) {
+    r.release_cycles.store(now, std::memory_order_relaxed);
+    r.stamped.store(true, std::memory_order_relaxed);
+  }
+  backend::pend(g);
+}
+
 void Scheduler::on_tick() {
   if (!started_) return;
-  const uint64_t tick = ticks_++;
+  const uint64_t tick = ticks();
+  const auto next = static_cast<uint32_t>(tick) + 1U;
+  if (next == 0U) {
+    ticks_hi_.store(static_cast<uint32_t>(tick >> 32) + 1U,
+                    std::memory_order_relaxed);
+  }
+  ticks_lo_.store(next, std::memory_order_release);
   const uint32_t now = backend::cycles();
 
   // Release lower-rate groups first so a long tick group cannot delay their
   // release timestamp.
   for (unsigned g = 1; g < count_; g++) {
     if ((tick % cfg_[g].divider) != (cfg_[g].phase % cfg_[g].divider)) continue;
-    if (backend::busy(g)) {
+    if (rt_[g].periodic.load(std::memory_order_acquire)) {
       rt_[g].overruns.fetch_add(1, std::memory_order_relaxed);
       if (cfg_[g].deadline == Deadline::hard) {
         hard_overrun_.store(true, std::memory_order_relaxed);
       }
       continue;
     }
-    rt_[g].release_cycles.store(now, std::memory_order_relaxed);
-    backend::pend(g);
+    rt_[g].periodic.store(true, std::memory_order_relaxed);
+    release(g, now);
   }
 
   if (count_ > 0 &&
@@ -67,16 +96,21 @@ void Scheduler::on_tick() {
 
 void Scheduler::wake(unsigned g) {
   if (!started_ || g == 0 || g >= count_) return;
-  if (!backend::busy(g)) {
-    rt_[g].release_cycles.store(backend::cycles(), std::memory_order_relaxed);
-    backend::pend(g);
-  }
+  release(g, backend::cycles());
+}
+
+void Scheduler::hold(unsigned g, bool held) {
+  if (g < max_groups) rt_[g].periodic.store(held, std::memory_order_relaxed);
 }
 
 void Scheduler::run_group(unsigned g) {
   if (g >= count_ || cfg_[g].fn == nullptr) return;
+  // From here a wake or a tick asks for another run and stamps its own release.
+  rt_[g].stamped.store(false, std::memory_order_relaxed);
   const uint32_t start = rt_[g].release_cycles.load(std::memory_order_relaxed);
+  const bool periodic = rt_[g].periodic.load(std::memory_order_relaxed);
   cfg_[g].fn();
+  if (periodic) rt_[g].periodic.store(false, std::memory_order_release);
   const uint32_t elapsed = backend::cycles() - start;
   const uint32_t cpu = backend::cycles_per_us();
   const uint32_t us = cpu > 0 ? elapsed / cpu : 0;

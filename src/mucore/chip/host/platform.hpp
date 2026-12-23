@@ -13,6 +13,8 @@ namespace mucore::host {
 void set_time_us(uint64_t t);
 void advance_us(uint64_t dt);
 void set_abnormal_reset(bool abnormal);
+// Simulate a run of g, released by the tick, that has not finished: periodic
+// releases overrun and wake() waits. Clearing it ends the run.
 void set_group_busy(unsigned g, bool busy);
 void set_auto_run_groups(bool enable);
 // Run pending groups with priority < below, most urgent (smallest number)
@@ -30,7 +32,8 @@ class MemoryFlash : public hal::FlashStorage {
   size_t page_count() const override { return page_count_; }
 
   bool read(size_t page, size_t offset, uint8_t* out, size_t n) const override {
-    if (page >= page_count_ || offset + n > page_size_) return false;
+    if (page >= page_count_ || offset > page_size_ || n > page_size_ - offset)
+      return false;
     std::memcpy(out, mem_.data() + page * page_size_ + offset, n);
     return true;
   }
@@ -44,7 +47,8 @@ class MemoryFlash : public hal::FlashStorage {
 
   bool program(size_t page, size_t offset, const uint8_t* data,
                size_t n) override {
-    if (fail_program || page >= page_count_ || offset + n > page_size_)
+    if (fail_program || page >= page_count_ || offset > page_size_ ||
+        n > page_size_ - offset)
       return false;
     uint8_t* dst = mem_.data() + page * page_size_ + offset;
     for (size_t i = 0; i < n; i++) {

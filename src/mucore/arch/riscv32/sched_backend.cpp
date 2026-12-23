@@ -3,7 +3,6 @@
 // group 5 uses SYSTIMER_TARGET2 (armed at target=0 so enabling it immediately
 // asserts ETS_SYSTIMER_TARGET2_INTR_SOURCE). Timestamps use the fixed 16 MHz
 // SYSTIMER_UNIT0 counter so WFI idle sleep never pauses latency measurement.
-#include <atomic>
 #include <cstdint>
 
 #include "mucore/arch/riscv32/irq.hpp"
@@ -30,10 +29,6 @@ constexpr uint32_t kSoftIntRegs[4] = {
     SYSTEM_CPU_INTR_FROM_CPU_3_REG,
 };
 
-// Track pending + active bits in software since ESP32-C3 has no NVIC_GetActive.
-std::atomic<uint32_t> pending_mask{0};
-std::atomic<uint32_t> active_mask{0};
-
 __attribute__((section(".iram.text"))) void clear_hw_pending(unsigned g) {
   if (g >= 1U && g <= 4U) {
     mmio::write(kSoftIntRegs[g - 1U], 0U);
@@ -45,12 +40,10 @@ __attribute__((section(".iram.text"))) void clear_hw_pending(unsigned g) {
 
 template <unsigned G>
 void group_isr() {
-  const uint32_t bit = 1U << G;
-  active_mask.fetch_or(bit, std::memory_order_acq_rel);
+  // Clear the request before the run, so that a pend() during it holds.
   clear_hw_pending(G);
-  pending_mask.fetch_and(~bit, std::memory_order_release);
+  __asm volatile("fence rw, rw" ::: "memory");
   scheduler().run_group(G);
-  active_mask.fetch_and(~bit, std::memory_order_release);
 }
 
 constexpr irq::Handler kHandlers[max_groups] = {
@@ -81,21 +74,12 @@ void attach(unsigned g, uint8_t priority) {
 
 void pend(unsigned g) {
   if (g == 0U || g >= max_groups) return;
-  pending_mask.fetch_or(1U << g, std::memory_order_release);
   if (g <= 4U) {
     mmio::write(kSoftIntRegs[g - 1U], 1U);
   } else {
     mmio::set_bits(SYSTIMER_CONF_REG, SYSTIMER_TARGET2_WORK_EN);
   }
   __asm volatile("fence rw, rw" ::: "memory");
-}
-
-bool busy(unsigned g) {
-  if (g == 0U || g >= max_groups) return false;
-  const uint32_t bit = 1U << g;
-  return ((pending_mask.load(std::memory_order_acquire) |
-           active_mask.load(std::memory_order_acquire)) &
-          bit) != 0U;
 }
 
 uint32_t cycles() {

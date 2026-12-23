@@ -18,6 +18,16 @@ uint8_t g_prio[sched::max_groups]{};
 bool g_auto_run = true;
 bool g_abnormal_reset = false;
 
+// Run g until no request for it is left, as its interrupt line would.
+void run_now(unsigned g) {
+  g_busy[g] = true;
+  while (g_pending[g]) {
+    g_pending[g] = false;
+    sched::scheduler().run_group(g);
+  }
+  g_busy[g] = false;
+}
+
 }  // namespace
 
 void set_time_us(uint64_t t) { g_time_us = t; }
@@ -25,7 +35,10 @@ void advance_us(uint64_t dt) { g_time_us += dt; }
 void set_abnormal_reset(bool abnormal) { g_abnormal_reset = abnormal; }
 
 void set_group_busy(unsigned g, bool b) {
-  if (g < sched::max_groups) g_busy[g] = b;
+  if (g >= sched::max_groups) return;
+  g_busy[g] = b;
+  sched::scheduler().hold(g, b);
+  if (!b && g_auto_run) run_now(g);
 }
 
 void set_auto_run_groups(bool enable) { g_auto_run = enable; }
@@ -84,15 +97,8 @@ void attach(unsigned g, uint8_t priority) {
 
 void pend(unsigned g) {
   if (g >= max_groups) return;
-  if (host::g_auto_run) {
-    scheduler().run_group(g);
-  } else {
-    host::g_pending[g] = true;
-  }
-}
-
-bool busy(unsigned g) {
-  return g < max_groups && (host::g_busy[g] || host::g_pending[g]);
+  host::g_pending[g] = true;
+  if (host::g_auto_run && !host::g_busy[g]) host::run_now(g);
 }
 uint32_t cycles() { return static_cast<uint32_t>(host::g_time_us); }
 uint32_t cycles_per_us() { return 1U; }

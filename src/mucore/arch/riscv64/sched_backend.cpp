@@ -16,10 +16,8 @@ namespace mucore::sched::backend {
 
 namespace {
 
-// Pending and active group bitmasks, modified only with interrupts masked so
-// busy() never observes a gap between pend() and run_group() entry.
+// Pending group bitmask, modified only with interrupts masked.
 std::atomic<uint32_t> pending_mask{0};
-std::atomic<uint32_t> active_mask{0};
 uint32_t level[max_groups]{};
 
 template <unsigned G>
@@ -48,12 +46,8 @@ uint32_t run_groups(uint32_t threshold) {
     }
     if (best == 0U) break;
     const uint32_t bit = 1U << best;
-    active_mask.store(active_mask.load(std::memory_order_relaxed) | bit,
-                      std::memory_order_release);
     pending_mask.store(pending & ~bit, std::memory_order_release);
     irq::run_at(best_level, threshold, kRun[best]);
-    active_mask.store(active_mask.load(std::memory_order_relaxed) & ~bit,
-                      std::memory_order_release);
   }
   uint32_t levels = 0;
   const uint32_t pending = pending_mask.load(std::memory_order_relaxed);
@@ -81,14 +75,6 @@ void pend(unsigned g) {
   if ((mstatus & 8U) != 0U) {
     __asm volatile("csrsi mstatus, 8" ::: "memory");
   }
-}
-
-bool busy(unsigned g) {
-  if (g == 0U || g >= max_groups) return false;
-  const uint32_t bit = 1U << g;
-  return ((pending_mask.load(std::memory_order_acquire) |
-           active_mask.load(std::memory_order_acquire)) &
-          bit) != 0U;
 }
 
 uint32_t cycles() {
