@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 
 #include "check.hpp"
 #include "mucore/hal/wifi.hpp"
@@ -422,6 +423,30 @@ void test_group_replay_window_starts_at_rsc() {
   CHECK(swapped.recv() == 14U + sizeof(payload));
 }
 
+// An AP that restarts deauthenticates all of its stations with one broadcast.
+void test_broadcast_deauth_disconnects() {
+  for (const uint8_t subtype : {kMgmtDeauth, kMgmtDisassoc}) {
+    Link l;
+    l.connect_wpa2();
+    Frame f{};
+    f.len = build_deauth(f.data, sizeof(f.data), kBroadcast, kPeer, kPeer, 50U);
+    f.data[0] = static_cast<uint8_t>(subtype << 4);
+    l.deliver(f);
+    CHECK(l.sta.is_connected());  // another BSS
+
+    f.len = build_deauth(f.data, sizeof(f.data), kPeer, kAp, kAp, 51U);
+    f.data[0] = static_cast<uint8_t>(subtype << 4);
+    l.deliver(f);
+    CHECK(l.sta.is_connected());  // another station
+
+    f.len = build_deauth(f.data, sizeof(f.data), kBroadcast, kAp, kAp, 52U);
+    f.data[0] = static_cast<uint8_t>(subtype << 4);
+    l.deliver(f);
+    CHECK(l.sta.state() == StaState::scanning);
+    CHECK(l.sta.stats().disconnects == 1U);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -430,5 +455,6 @@ int main() {
   test_fragments_are_dropped();
   test_mac_retries_are_deduplicated();
   test_group_replay_window_starts_at_rsc();
+  test_broadcast_deauth_disconnects();
   return test::result();
 }

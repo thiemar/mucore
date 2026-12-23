@@ -548,9 +548,14 @@ void WifiSta::handle_mgmt_frame(const MacHeader& hdr, const uint8_t* mpdu,
   }
 
   // Remaining management frames require an active BSS context and must come
-  // from our target BSSID and address us.
+  // from our target BSSID and address us. An AP that restarts or shuts down
+  // may send one broadcast deauth/disassoc for all of its stations.
   if (state_ == StaState::idle || state_ == StaState::scanning) return;
-  if (!mac_equal(hdr.addr3, bssid_) || !mac_equal(hdr.addr1, sta_mac_)) {
+  if (!mac_equal(hdr.addr3, bssid_)) return;
+  const bool is_teardown =
+      hdr.subtype == kMgmtDeauth || hdr.subtype == kMgmtDisassoc;
+  if (!mac_equal(hdr.addr1, sta_mac_) &&
+      !(is_teardown && is_multicast_mac(hdr.addr1))) {
     return;
   }
 
@@ -586,7 +591,7 @@ void WifiSta::handle_mgmt_frame(const MacHeader& hdr, const uint8_t* mpdu,
     return;
   }
 
-  if (hdr.subtype == kMgmtDeauth || hdr.subtype == kMgmtDisassoc) {
+  if (is_teardown) {
     stats_.disconnects++;
     reset_connection_state();
     if (auto_reconnect_ && connect_requested_) {
