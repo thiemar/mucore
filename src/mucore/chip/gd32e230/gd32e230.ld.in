@@ -25,6 +25,8 @@ SECTIONS {
     } > FLASH
     .ARM.extab : { *(.ARM.extab* .gnu.linkonce.armextab.*) } > FLASH
     .ARM.exidx : { *(.ARM.exidx* .gnu.linkonce.armexidx.*) } > FLASH
+    /* The RAM vector table is aligned to 256 bytes, so it goes first in RAM. */
+    .ram_vectors (NOLOAD) : { *(.bss.ram_vectors) } > RAM
     _sidata = LOADADDR(.data);
     .data : {
         . = ALIGN(4); _sdata = .;

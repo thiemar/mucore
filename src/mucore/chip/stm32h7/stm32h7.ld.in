@@ -94,6 +94,10 @@ SECTIONS
         _ebss_axi = .;
     } > AXI
 
+    /* The RAM vector table is aligned to 1 KB. Here, .data takes up some of the gap after µBL's
+     * handoff block, and .bss follows without another. */
+    .ram_vectors (NOLOAD) : { *(.bss.ram_vectors) } > DTCM
+
     .bss (NOLOAD) : ALIGN(4)
     {
         _sbss = .;

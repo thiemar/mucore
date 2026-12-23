@@ -15,7 +15,10 @@ constexpr uint32_t align_bytes = vector_count * 4 <= 256    ? 256
                                  : vector_count * 4 <= 512  ? 512
                                  : vector_count * 4 <= 1024 ? 1024
                                                             : 2048;
-alignas(align_bytes) Handler ram_vectors[vector_count];
+// The linker scripts put .bss.ram_vectors where its alignment wastes the least
+// RAM. init() fills every entry.
+alignas(align_bytes) __attribute__((section(".bss.ram_vectors"))) Handler
+    ram_vectors[vector_count];
 
 std::atomic<uint32_t> unexpected{0};
 

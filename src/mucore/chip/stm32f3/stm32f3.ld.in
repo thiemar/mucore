@@ -59,6 +59,10 @@ SECTIONS {
         _edata = .;
     } > RAM AT > FLASH
 
+    /* The RAM vector table is aligned to 512 bytes. Here, .data takes up some of the gap after
+     * µBL's handoff block, and .bss follows without another. */
+    .ram_vectors (NOLOAD) : { *(.bss.ram_vectors) } > RAM
+
     .bss (NOLOAD) : {
         . = ALIGN(4);
         _sbss = .;
