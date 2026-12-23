@@ -447,6 +447,22 @@ void test_broadcast_deauth_disconnects() {
   }
 }
 
+// The AP relays our broadcasts to the whole BSS. Seeing our own ARP come back
+// would look like an address conflict to an IP stack.
+void test_own_broadcast_echo_is_dropped() {
+  Link l;
+  l.connect_wpa2();
+  const uint8_t payload[8] = "WHOHAS";
+  l.deliver(l.encrypt_gtk(Link::data(kBroadcast, kSta, kEtherTypeArp, payload,
+                                     sizeof(payload), 60U),
+                          5U));
+  CHECK(l.recv() == 0U);
+  l.deliver(l.encrypt_gtk(Link::data(kBroadcast, kPeer, kEtherTypeArp, payload,
+                                     sizeof(payload), 61U),
+                          6U));
+  CHECK(l.recv() == 14U + sizeof(payload));
+}
+
 }  // namespace
 
 int main() {
@@ -456,5 +472,6 @@ int main() {
   test_mac_retries_are_deduplicated();
   test_group_replay_window_starts_at_rsc();
   test_broadcast_deauth_disconnects();
+  test_own_broadcast_echo_is_dropped();
   return test::result();
 }

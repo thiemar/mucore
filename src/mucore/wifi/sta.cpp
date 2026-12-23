@@ -622,6 +622,8 @@ void WifiSta::handle_data_frame(const MacHeader& hdr, const uint8_t* mpdu,
 
   const bool mcast = is_multicast_mac(hdr.addr1);
   if (!mcast && !mac_equal(hdr.addr1, sta_mac_)) return;
+  // The AP repeats our own broadcasts (SA = A3) to the whole BSS, us included.
+  if (mcast && mac_equal(hdr.addr3, sta_mac_)) return;
 
   // TID 0..15 for QoS Data, 16 for non-QoS Data.
   const size_t tid_slot =
