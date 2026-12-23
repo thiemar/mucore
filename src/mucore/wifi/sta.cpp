@@ -72,6 +72,7 @@ void WifiSta::reset_connection_state() {
   tx_pn_ = 1ULL;
   std::memset(rx_pn_ptk_, 0, sizeof(rx_pn_ptk_));
   std::memset(rx_pn_gtk_, 0, sizeof(rx_pn_gtk_));
+  for (uint16_t& seq_ctrl : last_seq_ctrl_) seq_ctrl = kNoSeqCtrl;
   last_eapol_replay_ = 0ULL;
   have_eapol_replay_ = false;
   aid_ = 0U;
@@ -599,6 +600,19 @@ void WifiSta::handle_data_frame(const MacHeader& hdr, const uint8_t* mpdu,
   const bool mcast = is_multicast_mac(hdr.addr1);
   if (!mcast && !mac_equal(hdr.addr1, sta_mac_)) return;
 
+  // TID 0..15 for QoS Data, 16 for non-QoS Data.
+  const size_t tid_slot =
+      hdr.is_qos ? static_cast<size_t>(hdr.qos_tid & 0x0FU) : 16U;
+
+  // The AP's MAC resends a frame, with Retry set, when our ACK was lost.
+  if (!mcast) {
+    if (hdr.retry && hdr.seq_ctrl == last_seq_ctrl_[tid_slot]) {
+      stats_.duplicate_drop++;
+      return;
+    }
+    last_seq_ctrl_[tid_slot] = hdr.seq_ctrl;
+  }
+
   const uint8_t* llc_body = nullptr;
   size_t llc_len = 0U;
 
@@ -611,22 +625,20 @@ void WifiSta::handle_data_frame(const MacHeader& hdr, const uint8_t* mpdu,
     }
     const uint8_t* key = nullptr;
     uint64_t* last_pn = nullptr;
-    const size_t replay_slot =
-        hdr.is_qos ? static_cast<size_t>(hdr.qos_tid & 0x0FU) : 16U;
     if (mcast) {
       if (key_id >= 4U || !gtk_valid_[key_id]) {
         stats_.decrypt_fail++;
         return;
       }
       key = gtk_[key_id];
-      last_pn = &rx_pn_gtk_[key_id][replay_slot];
+      last_pn = &rx_pn_gtk_[key_id][tid_slot];
     } else {
       if (!ptk_installed_ || key_id != 0U) {
         stats_.decrypt_fail++;
         return;
       }
       key = tk_;
-      last_pn = &rx_pn_ptk_[replay_slot];
+      last_pn = &rx_pn_ptk_[tid_slot];
     }
 
     if (pn <= *last_pn) {

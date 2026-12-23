@@ -339,11 +339,51 @@ void test_fragments_are_dropped() {
   CHECK(l.recv() == 14U + sizeof(payload));
 }
 
+// When our ACK is lost the AP's MAC sends the same frame again with Retry set.
+void test_mac_retries_are_deduplicated() {
+  // Open network: no CCMP packet number to catch the copy.
+  Link l;
+  l.associate(false);
+  const uint8_t payload[8] = "DUP";
+  const auto frame = [&](uint16_t seq, uint8_t fc1_bits) {
+    return Link::data(kSta, kPeer, kEtherTypeIpv4, payload, sizeof(payload),
+                      seq, fc1_bits);
+  };
+  l.deliver(frame(100U, 0U));
+  l.deliver(frame(100U, kFcRetry));
+  CHECK(l.recv() == 14U + sizeof(payload));
+  CHECK(l.recv() == 0U);
+  CHECK(l.sta.stats().duplicate_drop == 1U);
+
+  // A retry of a frame we never received is new, and so is a sequence number
+  // reused without Retry.
+  l.deliver(frame(101U, kFcRetry));
+  CHECK(l.recv() == 14U + sizeof(payload));
+  l.deliver(frame(101U, 0U));
+  CHECK(l.recv() == 14U + sizeof(payload));
+
+  // Broadcasts are never retried.
+  const Frame bcast = Link::data(kBroadcast, kPeer, kEtherTypeArp, payload,
+                                 sizeof(payload), 101U, kFcRetry);
+  l.deliver(bcast);
+  CHECK(l.recv() == 14U + sizeof(payload));
+
+  // A duplicated M1 is answered once.
+  Link w;
+  w.associate(true);
+  Frame m1 = w.m1(1U, 10U);
+  w.deliver(m1);
+  m1.data[1] = static_cast<uint8_t>(m1.data[1] | kFcRetry);
+  w.deliver(m1);
+  CHECK(w.mac.tx_len == 1U);
+}
+
 }  // namespace
 
 int main() {
   test_repeated_m1_keeps_snonce();
   test_forged_cleartext_m1_during_rekey();
   test_fragments_are_dropped();
+  test_mac_retries_are_deduplicated();
   return test::result();
 }

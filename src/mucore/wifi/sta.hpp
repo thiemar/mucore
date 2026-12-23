@@ -42,6 +42,7 @@ struct StaStats {
   uint32_t decrypt_fail = 0;
   uint32_t replay_drop = 0;
   uint32_t fragment_drop = 0;
+  uint32_t duplicate_drop = 0;
   uint32_t disconnects = 0;
   uint32_t gtk_rotations = 0;
   uint32_t ptk_rekeys = 0;
@@ -168,6 +169,11 @@ class WifiSta {
   uint64_t tx_pn_ = 1ULL;
   uint64_t rx_pn_ptk_[kNumReplaySlots]{};
   uint64_t rx_pn_gtk_[4][kNumReplaySlots]{};
+  // Sequence Control of the last unicast data frame per TID (same slots), for
+  // discarding MAC-level retries that were already received. kNoSeqCtrl cannot
+  // match: it has a non-zero fragment number, and fragments are dropped first.
+  static constexpr uint16_t kNoSeqCtrl = 0xFFFFU;
+  uint16_t last_seq_ctrl_[kNumReplaySlots]{};
   uint64_t last_eapol_replay_ = 0ULL;
   bool have_eapol_replay_ = false;
   uint32_t nonce_counter_ = 1U;
