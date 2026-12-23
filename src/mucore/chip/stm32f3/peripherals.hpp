@@ -78,6 +78,8 @@ class SpiMaster : public hal::SpiDevice {
   void init();
   bool transfer(const uint8_t* tx, uint8_t* rx, size_t n) override;
   void set_bus_powered(bool powered) override;
+  void set_max_hz(uint32_t hz) override;
+  void set_min_gap_us(uint32_t us) override { min_gap_us_ = us; }
 
  private:
   void configure_peripheral();

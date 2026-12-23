@@ -22,6 +22,21 @@ constexpr uint32_t tbe = 1U << 1;
 constexpr uint32_t trans = 1U << 7;
 constexpr uint32_t errors = (1U << 5) | (1U << 6);  // CONFERR, RXORERR.
 
+// SPI1's FIFO takes a half-word or word access as more than one 8-bit frame
+// (section 18.11.4), so its data register needs byte accesses. SPI0 has no FIFO
+// and allows half-word and word accesses only.
+void write_data(Spi port, Registers& regs, uint8_t value) {
+  if (port == Spi::spi0)
+    regs.data = value;
+  else
+    *reinterpret_cast<volatile uint8_t*>(&regs.data) = value;
+}
+
+uint8_t read_data(Spi port, const Registers& regs) {
+  if (port == Spi::spi0) return static_cast<uint8_t>(regs.data);
+  return *reinterpret_cast<const volatile uint8_t*>(&regs.data);
+}
+
 bool wait_status(const Registers& regs, uint32_t mask, uint32_t expected) {
   // A byte takes at most 2048 peripheral clocks with the /256 prescaler.
   for (uint32_t i = 0; i < 100000U; ++i) {
@@ -109,12 +124,12 @@ bool SpiMaster::transfer(const uint8_t* tx, uint8_t* rx, size_t n) {
       ok = false;
       break;
     }
-    regs.data = tx != nullptr ? tx[i] : 0U;
+    write_data(port_, regs, tx != nullptr ? tx[i] : 0U);
     if (!wait_status(regs, rbne, rbne)) {
       ok = false;
       break;
     }
-    const auto byte = static_cast<uint8_t>(regs.data);
+    const uint8_t byte = read_data(port_, regs);
     if (rx != nullptr) rx[i] = byte;
   }
   ok = ok && wait_status(regs, trans, 0U);

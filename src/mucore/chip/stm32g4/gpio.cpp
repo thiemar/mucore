@@ -43,7 +43,6 @@ void exti15_10_isr() { dispatch_exti(10, 15); }
 void set_mode(Pin p, uint32_t mode, Pull pull, Speed speed, bool open_drain) {
   enable_port(p.port);
   const uint32_t shift2 = static_cast<uint32_t>(p.num) * 2U;
-  p.port->MODER = (p.port->MODER & ~(3U << shift2)) | (mode << shift2);
   p.port->PUPDR = (p.port->PUPDR & ~(3U << shift2)) |
                   (static_cast<uint32_t>(pull) << shift2);
   p.port->OSPEEDR = (p.port->OSPEEDR & ~(3U << shift2)) |
@@ -53,6 +52,8 @@ void set_mode(Pin p, uint32_t mode, Pull pull, Speed speed, bool open_drain) {
   } else {
     p.port->OTYPER &= ~(1U << p.num);
   }
+  // Last, so that an open-drain pin never drives push-pull for a moment.
+  p.port->MODER = (p.port->MODER & ~(3U << shift2)) | (mode << shift2);
 }
 
 }  // namespace
