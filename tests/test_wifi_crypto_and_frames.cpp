@@ -68,6 +68,55 @@ void test_sha1_hmac_pbkdf2() {
   crypto::derive_pmk("password", 8U, reinterpret_cast<const uint8_t*>("IEEE"),
                      4U, pmk);
   assert(std::memcmp(pmk, kWantPmk, 32U) == 0);
+
+  // RFC 6070 Test Case 5: two output blocks, the second one cut short.
+  constexpr uint8_t kDk5[25] = {0x3D, 0x2E, 0xEC, 0x4F, 0xE4, 0x1C, 0x84,
+                                0x9B, 0x80, 0xC8, 0xD8, 0x36, 0x62, 0xC0,
+                                0xE4, 0x4A, 0x8B, 0x29, 0x1A, 0x96, 0x4C,
+                                0xF2, 0xF0, 0x70, 0x38};
+  uint8_t dk[25]{};
+  crypto::pbkdf2_sha1(
+      reinterpret_cast<const uint8_t*>("passwordPASSWORDpassword"), 24U,
+      reinterpret_cast<const uint8_t*>("saltSALTsaltSALTsaltSALTsaltSALTsalt"),
+      36U, 4096U, dk, sizeof(dk));
+  assert(std::memcmp(dk, kDk5, sizeof(dk)) == 0);
+}
+
+// Every message length around the block boundaries, and keys from empty to
+// longer than a block. Each result is folded into one digest, to compare with
+// the same calculation by Python's hashlib and hmac.
+void test_sha1_hmac_all_lengths() {
+  uint8_t buf[200];
+  for (size_t i = 0U; i < sizeof(buf); i++) {
+    buf[i] = static_cast<uint8_t>(i * 7U + 3U);
+  }
+  uint8_t digest[20];
+
+  crypto::Sha1Ctx all{};
+  crypto::sha1_init(all);
+  for (size_t n = 0U; n < sizeof(buf); n++) {
+    crypto::sha1(buf, n, digest);
+    crypto::sha1_update(all, digest, sizeof(digest));
+  }
+  crypto::sha1_final(all, digest);
+  constexpr uint8_t kWantSha1[20] = {0x8B, 0x12, 0xEE, 0x1D, 0x73, 0xDE, 0x52,
+                                     0x87, 0xDB, 0x7F, 0xC3, 0xD8, 0x64, 0xD1,
+                                     0xC7, 0x32, 0xAC, 0x69, 0x9E, 0x94};
+  assert(std::memcmp(digest, kWantSha1, 20U) == 0);
+
+  crypto::sha1_init(all);
+  for (size_t key_len = 0U; key_len < 131U; key_len += 13U) {
+    for (size_t n = 0U; n < 150U; n++) {
+      const size_t at = key_len + n <= 200U ? key_len : 200U - n;
+      crypto::hmac_sha1(buf, key_len, buf + at, n, digest);
+      crypto::sha1_update(all, digest, sizeof(digest));
+    }
+  }
+  crypto::sha1_final(all, digest);
+  constexpr uint8_t kWantHmac[20] = {0x88, 0xB2, 0xFF, 0xA4, 0xBE, 0x6A, 0xFA,
+                                     0x3B, 0xEE, 0x6A, 0x4C, 0xFA, 0x52, 0x59,
+                                     0x95, 0x27, 0xAB, 0xEF, 0xFE, 0xA9};
+  assert(std::memcmp(digest, kWantHmac, 20U) == 0);
 }
 
 void test_prf384_and_aes_kw() {
@@ -284,6 +333,7 @@ void test_beacon_rsn_group_cipher_validation() {
 int main() {
   test_aes128_fips197();
   test_sha1_hmac_pbkdf2();
+  test_sha1_hmac_all_lengths();
   test_prf384_and_aes_kw();
   test_ccmp_encrypt_decrypt_and_aad();
   test_ethernet_llc_and_vendor_action();

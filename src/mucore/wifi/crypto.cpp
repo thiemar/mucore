@@ -2,6 +2,7 @@
 #include "mucore/wifi/crypto.hpp"
 
 #include <cstring>
+#include <initializer_list>
 
 #if defined(MUCORE_ESP32C3)
 #include "mucore/chip/esp32c3/peripherals.hpp"
@@ -120,50 +121,123 @@ void aes128_expand_key(const uint8_t key[16], uint8_t rk[176]) {
   }
 }
 
-void sha1_compress(uint32_t state[5], const uint8_t block[64]) {
-  uint32_t w[80];
-  for (size_t i = 0U; i < 16U; i++) {
-    w[i] = load_be32(block + i * 4U);
-  }
-  for (int i = 16; i < 80; i++) {
-    w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1U);
-  }
+constexpr uint32_t kSha1Init[5] = {0x67452301U, 0xEFCDAB89U, 0x98BADCFEU,
+                                   0x10325476U, 0xC3D2E1F0U};
 
+// Hash one block, given as 16 big-endian words. The message schedule overwrites
+// them: each new word depends only on the 16 before it.
+void sha1_compress(uint32_t state[5], uint32_t w[16]) {
   uint32_t a = state[0];
   uint32_t b = state[1];
   uint32_t c = state[2];
   uint32_t d = state[3];
   uint32_t e = state[4];
 
-  for (int i = 0; i < 80; i++) {
-    uint32_t f = 0;
-    uint32_t k = 0;
-    if (i < 20) {
-      f = (b & c) | ((~b) & d);
-      k = 0x5A827999U;
-    } else if (i < 40) {
-      f = b ^ c ^ d;
-      k = 0x6ED9EBA1U;
-    } else if (i < 60) {
-      f = (b & c) | (b & d) | (c & d);
-      k = 0x8F1BBCDCU;
-    } else {
-      f = b ^ c ^ d;
-      k = 0xCA62C1D6U;
-    }
-    const uint32_t temp = rotl32(a, 5U) + f + e + k + w[i];
+  const auto schedule = [w](uint32_t i) {
+    const uint32_t next = rotl32(
+        w[(i + 13U) & 15U] ^ w[(i + 8U) & 15U] ^ w[(i + 2U) & 15U] ^ w[i & 15U],
+        1U);
+    w[i & 15U] = next;
+    return next;
+  };
+  const auto round = [&](uint32_t f, uint32_t k, uint32_t word) {
+    const uint32_t next = rotl32(a, 5U) + f + e + k + word;
     e = d;
     d = c;
     c = rotl32(b, 30U);
     b = a;
-    a = temp;
+    a = next;
+  };
+
+  uint32_t i = 0U;
+  for (; i < 16U; i++) round(d ^ (b & (c ^ d)), 0x5A827999U, w[i]);
+  for (; i < 20U; i++) round(d ^ (b & (c ^ d)), 0x5A827999U, schedule(i));
+  for (; i < 40U; i++) round(b ^ c ^ d, 0x6ED9EBA1U, schedule(i));
+  for (; i < 60U; i++) {
+    round((b & c) | (d & (b | c)), 0x8F1BBCDCU, schedule(i));
   }
+  for (; i < 80U; i++) round(b ^ c ^ d, 0xCA62C1D6U, schedule(i));
 
   state[0] += a;
   state[1] += b;
   state[2] += c;
   state[3] += d;
   state[4] += e;
+}
+
+void sha1_compress_bytes(uint32_t state[5], const uint8_t block[64]) {
+  uint32_t w[16];
+  for (size_t i = 0U; i < 16U; i++) w[i] = load_be32(block + i * 4U);
+  sha1_compress(state, w);
+}
+
+// Hash the padding, which leaves the digest in ctx.state.
+void sha1_pad(Sha1Ctx& ctx) {
+  ctx.buf[ctx.buf_len++] = 0x80U;
+  if (ctx.buf_len > 56U) {
+    std::memset(ctx.buf + ctx.buf_len, 0, 64U - ctx.buf_len);
+    sha1_compress_bytes(ctx.state, ctx.buf);
+    ctx.buf_len = 0U;
+  }
+  std::memset(ctx.buf + ctx.buf_len, 0, 56U - ctx.buf_len);
+  store_be64(ctx.buf + 56U, ctx.bit_count);
+  sha1_compress_bytes(ctx.state, ctx.buf);
+}
+
+// An HMAC-SHA1 key in the form that hashing needs: the SHA-1 state after the
+// block of key ^ ipad, and after the block of key ^ opad.
+struct HmacKey {
+  uint32_t inner[5];
+  uint32_t outer[5];
+};
+
+void hmac_set_key(HmacKey& hk, const uint8_t* key, size_t key_len) {
+  uint8_t kblock[64]{};
+  if (key_len > 64U) {
+    sha1(key, key_len, kblock);
+  } else if (key_len > 0U) {
+    std::memcpy(kblock, key, key_len);
+  }
+  uint32_t w[16];
+  for (size_t i = 0U; i < 16U; i++) {
+    w[i] = load_be32(kblock + i * 4U) ^ 0x36363636U;
+  }
+  std::memcpy(hk.inner, kSha1Init, sizeof(hk.inner));
+  sha1_compress(hk.inner, w);
+  for (size_t i = 0U; i < 16U; i++) {
+    w[i] = load_be32(kblock + i * 4U) ^ 0x5C5C5C5CU;
+  }
+  std::memcpy(hk.outer, kSha1Init, sizeof(hk.outer));
+  sha1_compress(hk.outer, w);
+}
+
+// digest = SHA-1(one block with state `mid` || digest), in words. Both halves
+// of an HMAC over a 20-byte message have this form, so each takes one block.
+void sha1_rehash(const uint32_t mid[5], uint32_t digest[5]) {
+  uint32_t w[16]{};
+  for (size_t i = 0U; i < 5U; i++) {
+    w[i] = digest[i];
+    digest[i] = mid[i];
+  }
+  w[5] = 0x80000000U;
+  w[15] = (64U + 20U) * 8U;
+  sha1_compress(digest, w);
+}
+
+void hmac(const HmacKey& hk, const uint8_t* data, size_t len,
+          uint32_t digest[5]) {
+  Sha1Ctx ctx;
+  std::memcpy(ctx.state, hk.inner, sizeof(ctx.state));
+  ctx.bit_count = 512U;
+  ctx.buf_len = 0U;
+  if (len > 0U) sha1_update(ctx, data, len);
+  sha1_pad(ctx);
+  std::memcpy(digest, ctx.state, sizeof(ctx.state));
+  sha1_rehash(hk.outer, digest);
+}
+
+void store_digest(uint8_t out[20], const uint32_t digest[5]) {
+  for (size_t i = 0U; i < 5U; i++) store_be32(out + i * 4U, digest[i]);
 }
 
 // Compute 802.11 MAC header length (24, 26, 30, or 32 bytes) from FC bytes.
@@ -417,11 +491,7 @@ Aes128BlockFn default_aes128_encrypt_fn() {
 }
 
 void sha1_init(Sha1Ctx& ctx) {
-  ctx.state[0] = 0x67452301U;
-  ctx.state[1] = 0xEFCDAB89U;
-  ctx.state[2] = 0x98BADCFEU;
-  ctx.state[3] = 0x10325476U;
-  ctx.state[4] = 0xC3D2E1F0U;
+  std::memcpy(ctx.state, kSha1Init, sizeof(ctx.state));
   ctx.bit_count = 0ULL;
   ctx.buf_len = 0U;
 }
@@ -435,12 +505,12 @@ void sha1_update(Sha1Ctx& ctx, const uint8_t* data, size_t len) {
     ctx.buf_len += take;
     off += take;
     if (ctx.buf_len == 64U) {
-      sha1_compress(ctx.state, ctx.buf);
+      sha1_compress_bytes(ctx.state, ctx.buf);
       ctx.buf_len = 0U;
     }
   }
   while (off + 64U <= len) {
-    sha1_compress(ctx.state, data + off);
+    sha1_compress_bytes(ctx.state, data + off);
     off += 64U;
   }
   if (off < len) {
@@ -450,18 +520,8 @@ void sha1_update(Sha1Ctx& ctx, const uint8_t* data, size_t len) {
 }
 
 void sha1_final(Sha1Ctx& ctx, uint8_t out[20]) {
-  ctx.buf[ctx.buf_len++] = 0x80U;
-  if (ctx.buf_len > 56U) {
-    std::memset(ctx.buf + ctx.buf_len, 0, 64U - ctx.buf_len);
-    sha1_compress(ctx.state, ctx.buf);
-    ctx.buf_len = 0U;
-  }
-  std::memset(ctx.buf + ctx.buf_len, 0, 56U - ctx.buf_len);
-  store_be64(ctx.buf + 56U, ctx.bit_count);
-  sha1_compress(ctx.state, ctx.buf);
-  for (size_t i = 0U; i < 5U; i++) {
-    store_be32(out + i * 4U, ctx.state[i]);
-  }
+  sha1_pad(ctx);
+  store_digest(out, ctx.state);
 }
 
 void sha1(const uint8_t* data, size_t len, uint8_t out[20]) {
@@ -473,30 +533,11 @@ void sha1(const uint8_t* data, size_t len, uint8_t out[20]) {
 
 void hmac_sha1(const uint8_t* key, size_t key_len, const uint8_t* data,
                size_t data_len, uint8_t out[20]) {
-  uint8_t kblock[64]{};
-  if (key_len > 64U) {
-    sha1(key, key_len, kblock);
-  } else if (key_len > 0U) {
-    std::memcpy(kblock, key, key_len);
-  }
-
-  uint8_t pad[64];
-  for (size_t i = 0U; i < 64U; i++)
-    pad[i] = static_cast<uint8_t>(kblock[i] ^ 0x36U);
-  Sha1Ctx inner{};
-  sha1_init(inner);
-  sha1_update(inner, pad, 64U);
-  if (data_len > 0U) sha1_update(inner, data, data_len);
-  uint8_t inner_hash[20];
-  sha1_final(inner, inner_hash);
-
-  for (size_t i = 0U; i < 64U; i++)
-    pad[i] = static_cast<uint8_t>(kblock[i] ^ 0x5CU);
-  Sha1Ctx outer{};
-  sha1_init(outer);
-  sha1_update(outer, pad, 64U);
-  sha1_update(outer, inner_hash, 20U);
-  sha1_final(outer, out);
+  HmacKey hk;
+  hmac_set_key(hk, key, key_len);
+  uint32_t digest[5];
+  hmac(hk, data, data_len, digest);
+  store_digest(out, digest);
 }
 
 void pbkdf2_sha1(const uint8_t* password, size_t pass_len, const uint8_t* salt,
@@ -507,20 +548,28 @@ void pbkdf2_sha1(const uint8_t* password, size_t pass_len, const uint8_t* salt,
   const size_t use_salt = salt_len > 64U ? 64U : salt_len;
   if (use_salt > 0U) std::memcpy(salt_block, salt, use_salt);
 
+  // Every iteration uses the same key, so prepare it once.
+  HmacKey hk;
+  hmac_set_key(hk, password, pass_len);
+
   size_t produced = 0U;
   uint32_t block_idx = 1U;
   while (produced < out_len) {
     store_be32(salt_block + use_salt, block_idx);
-    uint8_t u[20];
-    uint8_t t[20];
-    hmac_sha1(password, pass_len, salt_block, use_salt + 4U, u);
-    std::memcpy(t, u, 20U);
+    uint32_t u[5];
+    uint32_t t[5];
+    hmac(hk, salt_block, use_salt + 4U, u);
+    std::memcpy(t, u, sizeof(t));
     for (uint32_t c = 1U; c < iterations; c++) {
-      hmac_sha1(password, pass_len, u, 20U, u);
-      for (int i = 0; i < 20; i++) t[i] ^= u[i];
+      for (const uint32_t* const mid : {hk.inner, hk.outer}) {
+        sha1_rehash(mid, u);
+      }
+      for (size_t i = 0U; i < 5U; i++) t[i] ^= u[i];
     }
+    uint8_t block[20];
+    store_digest(block, t);
     const size_t take = (out_len - produced) < 20U ? (out_len - produced) : 20U;
-    std::memcpy(out + produced, t, take);
+    std::memcpy(out + produced, block, take);
     produced += take;
     block_idx++;
   }
@@ -550,13 +599,17 @@ void derive_ptk_384(const uint8_t pmk[32], const uint8_t ap_mac[6],
   std::memcpy(msg + 35U, anonce_first ? anonce : snonce, 32U);
   std::memcpy(msg + 67U, anonce_first ? snonce : anonce, 32U);
 
-  uint8_t digest[20];
+  HmacKey hk;
+  hmac_set_key(hk, pmk, 32U);
   size_t produced = 0U;
   for (uint8_t ctr = 0U; produced < 48U; ctr++) {
     msg[99] = ctr;
-    hmac_sha1(pmk, 32U, msg, sizeof(msg), digest);
+    uint32_t digest[5];
+    hmac(hk, msg, sizeof(msg), digest);
+    uint8_t block[20];
+    store_digest(block, digest);
     const size_t take = (48U - produced) < 20U ? (48U - produced) : 20U;
-    std::memcpy(ptk + produced, digest, take);
+    std::memcpy(ptk + produced, block, take);
     produced += take;
   }
 }
