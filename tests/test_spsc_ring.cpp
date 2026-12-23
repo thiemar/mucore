@@ -1,6 +1,7 @@
 #include <cstdint>
 
 #include "check.hpp"
+#include "mucore/core/isr_mailbox.hpp"
 #include "mucore/core/spsc_ring.hpp"
 
 namespace {
@@ -128,10 +129,54 @@ void test_byte_ring_wraparound_and_edges() {
   CHECK(blk.empty());
 }
 
+// A value whose copy can be interrupted between its two halves.
+struct Pair {
+  uint32_t a = 0;
+  uint32_t b = 0;
+  static inline void (*interrupt)() = nullptr;
+
+  Pair() = default;
+  Pair(uint32_t first, uint32_t second) : a(first), b(second) {}
+  Pair(const Pair&) = default;
+  Pair& operator=(const Pair& other) {
+    if (this == &other) return *this;
+    a = other.a;
+    if (void (*isr)() = interrupt; isr != nullptr) {
+      interrupt = nullptr;
+      isr();
+    }
+    b = other.b;
+    return *this;
+  }
+};
+
+mucore::IsrMailbox<Pair> pair_mailbox;
+
+void test_isr_mailbox() {
+  Pair out;
+  CHECK(!pair_mailbox.take(out));
+  pair_mailbox.post(Pair(1U, 1U));
+  pair_mailbox.post(Pair(2U, 2U));
+  CHECK(pair_mailbox.take(out) && out.a == 2U && out.b == 2U);
+  CHECK(!pair_mailbox.take(out));
+
+  // An interrupt posts halfway through the copy: no mixture, and the new value
+  // is reported once.
+  pair_mailbox.post(Pair(3U, 3U));
+  Pair::interrupt = [] { pair_mailbox.post(Pair(4U, 4U)); };
+  CHECK(pair_mailbox.take(out) && out.a == 4U && out.b == 4U);
+  CHECK(!pair_mailbox.take(out));
+
+  pair_mailbox.post(Pair(5U, 5U));
+  pair_mailbox.clear();
+  CHECK(!pair_mailbox.take(out));
+}
+
 }  // namespace
 
 int main() {
   test_spsc_basic_and_wraparound();
   test_byte_ring_wraparound_and_edges();
+  test_isr_mailbox();
   return test::result();
 }

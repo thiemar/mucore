@@ -13,6 +13,7 @@
 #include <cstring>
 
 #include "mucore/core/can_timing.hpp"
+#include "mucore/core/isr_mailbox.hpp"
 #include "mucore/core/spsc_ring.hpp"
 #include "mucore/hal/interfaces.hpp"
 
@@ -119,7 +120,7 @@ class BxCanCore : public hal::CanBus {
     rx_ring_.clear();
     sticky_status_.store(0, std::memory_order_relaxed);
     track_ts_mask_.store(0, std::memory_order_relaxed);
-    tx_ts_ready_.store(false, std::memory_order_relaxed);
+    tx_ts_.clear();
     bus_error_latched_.store(false, std::memory_order_relaxed);
 
     hw_.enable_clock_and_reset();
@@ -273,10 +274,7 @@ class BxCanCore : public hal::CanBus {
   }
 
   bool take_tx_timestamp(uint64_t& ts_us) override {
-    if (!tx_ts_ready_.load(std::memory_order_acquire)) return false;
-    ts_us = last_tx_ts_us_;
-    tx_ts_ready_.store(false, std::memory_order_release);
-    return true;
+    return tx_ts_.take(ts_us);
   }
 
   bool take_bus_error() override {
@@ -367,8 +365,7 @@ class BxCanCore : public hal::CanBus {
                                       std::memory_order_relaxed) &
              mask) != 0U &&
             (tsr & txok_bits[mb]) != 0U) {
-          last_tx_ts_us_ = now;
-          tx_ts_ready_.store(true, std::memory_order_release);
+          tx_ts_.post(now);
         }
       }
     }
@@ -439,9 +436,8 @@ class BxCanCore : public hal::CanBus {
   std::atomic<uint8_t> sticky_status_{0};
   std::atomic<uint32_t> rx_dropped_{0};
   std::atomic<uint8_t> track_ts_mask_{0};
-  std::atomic<bool> tx_ts_ready_{false};
+  IsrMailbox<uint64_t> tx_ts_;
   std::atomic<bool> bus_error_latched_{false};
-  uint64_t last_tx_ts_us_ = 0;
   void (*wakeup_)() = nullptr;
 };
 
