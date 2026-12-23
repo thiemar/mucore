@@ -54,14 +54,15 @@ void test_job(const tpu::Options& options) {
     CHECK(p.prepare(nullptr) && !p.prepare(nullptr));
     CHECK(!tpu::close());  // a job is in flight
     CHECK(mmio::read(kClockGates) == (0x100U | kGates));
+    line.silenced = 0;
     p.arm(nullptr);
     CHECK((line.priority != 0U) == options.irq);
-    if (options.irq) {
-      line.handler();
-      CHECK(line.priority == 0U);
-    }
+    // The interrupt comes before the driver sees the end of the first job, and
+    // not at all in the second one.
+    if (options.irq && i == 0U) line.handler();
     p.disarm(nullptr);
     p.release(nullptr);
+    CHECK(line.priority == 0U && line.silenced == (options.irq ? 1U : 0U));
     CHECK((mmio::read(kClockGates) == 0x100U) == !options.keep_clocked);
   }
   CHECK(tpu::close() && !tpu::is_open() && !ram.vacated);

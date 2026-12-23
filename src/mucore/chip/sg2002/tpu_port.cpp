@@ -132,10 +132,16 @@ void disarm() {
   g_armed.store(false, std::memory_order_relaxed);
 }
 
-void disarm_cb(void* /*user*/) { disarm(); }
+// Source 52 is silenced already unless a group is armed whose interrupt has not
+// come yet, so a job without one leaves the PLIC alone.
+void disarm_if_armed() {
+  if (g_armed.load(std::memory_order_relaxed)) disarm();
+}
+
+void disarm_cb(void* /*user*/) { disarm_if_armed(); }
 
 void release(void* /*user*/) {
-  disarm();
+  disarm_if_armed();
   g.in_flight = false;
   if (!g.options.keep_clocked) {
     gates_restore();
