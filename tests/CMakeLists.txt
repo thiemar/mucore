@@ -23,6 +23,8 @@ mucore_add_host_test(test_wifi_crypto_and_frames test_wifi_crypto_and_frames.cpp
 target_link_libraries(test_wifi_crypto_and_frames PRIVATE mucore::wifi)
 mucore_add_host_test(test_wifi_sta test_wifi_sta.cpp)
 target_link_libraries(test_wifi_sta PRIVATE mucore::wifi)
+mucore_add_host_test(test_wifi_sta_regressions test_wifi_sta_regressions.cpp)
+target_link_libraries(test_wifi_sta_regressions PRIVATE mucore::wifi)
 
 # SG2002 DDR park-block reader test (src/mucore/mubl/sg2002.hpp against
 # app/mubl_sg2002.h from third_party/mubl or MUCORE_MUBL_DIR). Omitted if

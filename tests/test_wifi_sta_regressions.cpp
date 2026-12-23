@@ -1,0 +1,326 @@
+// Host ASan+UBSan regression tests for mucore::wifi::WifiSta against a scripted
+// AP that builds every frame byte by byte, so each test controls sequence
+// numbers, replay counters, packet numbers and header bits exactly.
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+#include "check.hpp"
+#include "mucore/hal/wifi.hpp"
+#include "mucore/wifi/crypto.hpp"
+#include "mucore/wifi/frame.hpp"
+#include "mucore/wifi/sta.hpp"
+
+using namespace mucore::wifi;
+
+namespace {
+
+constexpr uint8_t kSta[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
+constexpr uint8_t kAp[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x02};
+constexpr uint8_t kPeer[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x09};
+constexpr uint8_t kBroadcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+constexpr uint8_t kPmk[32] = {0x01, 0x02, 0x03};
+constexpr uint8_t kChannel = 1U;
+constexpr uint8_t kGtkId = 1U;
+
+constexpr uint8_t kFcMoreFrag = 0x04U;
+constexpr uint8_t kFcRetry = 0x08U;
+
+constexpr uint16_t kM1Info = 0x008AU;       // AES | Pairwise | Ack
+constexpr uint16_t kM3Info = 0x13CAU;       // M1 | Install | Mic | Secure | Enc
+constexpr uint16_t kGroupM1Info = 0x1382U;  // AES | Ack | Mic | Secure | Enc
+
+struct Frame {
+  size_t len = 0;
+  uint8_t data[mucore::hal::WifiMac::max_mpdu_bytes]{};
+};
+
+// Records what the STA transmits and hands it one received frame at a time.
+class ScriptedMac final : public mucore::hal::WifiMac {
+ public:
+  static constexpr size_t kMaxTx = 32;
+  static constexpr size_t kMaxChannelLog = 32;
+
+  bool open(const uint8_t*) override {
+    open_ = true;
+    return true;
+  }
+  void close() override { open_ = false; }
+  bool is_open() const override { return open_; }
+
+  bool set_channel(uint8_t ch, uint8_t) override {
+    channel_ = ch;
+    if (channel_log_len < kMaxChannelLog) channel_log[channel_log_len++] = ch;
+    return true;
+  }
+  uint8_t channel() const override { return channel_; }
+  void set_bssid_filter(const uint8_t*, bool) override {}
+  void set_scan_filter(bool, bool) override {}
+
+  bool transmit(const uint8_t* mpdu, size_t len, mucore::hal::WifiTxRate,
+                bool) override {
+    if (len > max_mpdu_bytes || tx_len == kMaxTx) return false;
+    tx[tx_len].len = len;
+    std::memcpy(tx[tx_len].data, mpdu, len);
+    tx_len++;
+    return true;
+  }
+
+  size_t receive(uint8_t* out, size_t max_len,
+                 mucore::hal::WifiRxMeta& meta) override {
+    if (rx == nullptr || rx->len > max_len) return 0U;
+    const size_t n = rx->len;
+    meta = mucore::hal::WifiRxMeta{};
+    std::memcpy(out, rx->data, n);
+    rx = nullptr;
+    return n;
+  }
+
+  const Frame* rx = nullptr;
+  Frame tx[kMaxTx]{};
+  size_t tx_len = 0;
+  uint8_t channel_log[kMaxChannelLog]{};
+  size_t channel_log_len = 0;
+
+ private:
+  bool open_ = false;
+  uint8_t channel_ = 0U;
+};
+
+// One STA plus the AP side of its association. Methods build and deliver
+// frames; nothing is answered unless the test asks for it.
+struct Link {
+  ScriptedMac mac{};
+  WifiSta sta{mac};
+  uint64_t now = 1000000ULL;
+  uint8_t anonce[32] = {0x09};
+  uint8_t gtk[16] = {0x07, 0x07, 0x07};
+  uint8_t ptk[48]{};
+
+  void deliver(const Frame& f) {
+    mac.rx = &f;
+    sta.poll(now);
+  }
+
+  size_t recv() {
+    uint8_t eth[1600]{};
+    return sta.recv_eth(eth, sizeof(eth));
+  }
+
+  // Cleartext FromDS data frame carrying an LLC/SNAP payload.
+  static Frame data(const uint8_t dst[6], const uint8_t src[6],
+                    uint16_t ethertype, const uint8_t* payload, size_t len,
+                    uint16_t seq, uint8_t fc1_bits = 0U, uint8_t frag = 0U) {
+    Frame f{};
+    CHECK(build_data_header(f.data, sizeof(f.data), false, true, dst, kAp, src,
+                            seq) == 24U);
+    f.data[1] = static_cast<uint8_t>(f.data[1] | fc1_bits);
+    f.data[22] = static_cast<uint8_t>(f.data[22] | frag);
+    f.len = 24U + build_llc_snap(f.data + 24U, sizeof(f.data) - 24U, ethertype,
+                                 payload, len);
+    return f;
+  }
+
+  static Frame encrypt(const Frame& clear, const uint8_t key[16],
+                       uint8_t key_id, uint64_t pn) {
+    Frame f{};
+    f.len =
+        crypto::ccmp_encrypt(key, key_id, pn, clear.data, 24U, clear.data + 24U,
+                             clear.len - 24U, f.data, sizeof(f.data));
+    CHECK(f.len > 0U);
+    return f;
+  }
+  Frame encrypt_ptk(const Frame& clear, uint64_t pn) const {
+    return encrypt(clear, ptk + 32U, 0U, pn);
+  }
+  Frame encrypt_gtk(const Frame& clear, uint64_t pn) const {
+    return encrypt(clear, gtk, kGtkId, pn);
+  }
+
+  static Frame beacon(bool wpa2) {
+    Frame f{};
+    f.data[0] = static_cast<uint8_t>(kMgmtBeacon << 4);
+    std::memcpy(f.data + 4U, kBroadcast, 6U);
+    std::memcpy(f.data + 10U, kAp, 6U);
+    std::memcpy(f.data + 16U, kAp, 6U);
+    f.data[34] = wpa2 ? 0x11U : 0x01U;  // ESS | Privacy
+    size_t pos = 36U;
+    f.data[pos++] = 0U;
+    f.data[pos++] = 1U;
+    f.data[pos++] = 'x';
+    if (wpa2) pos += build_wpa2_rsn_ie(f.data + pos, sizeof(f.data) - pos, 4U);
+    f.len = pos;
+    return f;
+  }
+
+  void start(bool wpa2, uint8_t channel_hint) {
+    CHECK(sta.init(kSta));
+    StaConfig cfg{};
+    cfg.ssid = "x";
+    cfg.has_pmk = wpa2;
+    std::memcpy(cfg.pmk, kPmk, sizeof(kPmk));
+    cfg.channel = channel_hint;
+    CHECK(sta.connect(cfg, now));
+  }
+
+  void associate(bool wpa2, uint8_t channel_hint = kChannel) {
+    start(wpa2, channel_hint);
+    deliver(beacon(wpa2));
+    CHECK(sta.state() == StaState::authenticating);
+
+    Frame auth{};
+    auth.len = build_auth_open(auth.data, sizeof(auth.data), kAp, kAp, 1U, 2U);
+    std::memcpy(auth.data + 4U, kSta, 6U);
+    deliver(auth);
+    CHECK(sta.state() == StaState::associating);
+
+    Frame assoc{};
+    assoc.data[0] = static_cast<uint8_t>(kMgmtAssocResp << 4);
+    std::memcpy(assoc.data + 4U, kSta, 6U);
+    std::memcpy(assoc.data + 10U, kAp, 6U);
+    std::memcpy(assoc.data + 16U, kAp, 6U);
+    assoc.data[28] = 0x01U;  // AID
+    assoc.data[29] = 0xC0U;
+    assoc.len = 30U;
+    deliver(assoc);
+    CHECK(sta.state() ==
+          (wpa2 ? StaState::handshake_4way : StaState::connected));
+    mac.tx_len = 0U;
+  }
+
+  // EAPOL-Key frame from the AP; `kck` signs it when non-null.
+  static Frame eapol(uint16_t info, uint64_t replay, const uint8_t* nonce,
+                     const uint8_t* key_data, size_t key_data_len,
+                     const uint8_t* kck, uint16_t seq, uint64_t rsc = 0ULL) {
+    uint8_t buf[256]{};
+    const size_t n =
+        build_eapol_key(buf, sizeof(buf), info, 16U, replay, nonce, key_data,
+                        static_cast<uint16_t>(key_data_len), nullptr);
+    CHECK(n > 0U);
+    for (size_t i = 0; i < 6U; i++) {
+      buf[4U + 61U + i] = static_cast<uint8_t>(rsc >> (8U * i));
+    }
+    if (kck != nullptr) {
+      uint8_t mic[20]{};
+      crypto::hmac_sha1(kck, 16U, buf, n, mic);
+      std::memcpy(buf + 4U + 77U, mic, 16U);
+    }
+    return data(kSta, kAp, kEtherTypeEapol, buf, n, seq);
+  }
+
+  Frame m1(uint64_t replay, uint16_t seq, const uint8_t* nonce) const {
+    return eapol(kM1Info, replay, nonce, nullptr, 0U, nullptr, seq);
+  }
+  Frame m1(uint64_t replay, uint16_t seq) const {
+    return m1(replay, seq, anonce);
+  }
+
+  // Key Data = RSN IE (when `with_rsn`) + GTK KDE + padding, wrapped with KEK.
+  Frame key_message(uint16_t info, uint64_t replay, const uint8_t* nonce,
+                    const uint8_t keys[48], uint16_t seq, uint64_t rsc) const {
+    uint8_t kd[48]{};
+    size_t pos = build_wpa2_rsn_ie(kd, sizeof(kd), 4U);
+    const uint8_t kde_hdr[8] = {0xDDU, 22U,   0x00U,  0x0FU,
+                                0xACU, 0x01U, kGtkId, 0x00U};
+    std::memcpy(kd + pos, kde_hdr, sizeof(kde_hdr));
+    pos += sizeof(kde_hdr);
+    std::memcpy(kd + pos, gtk, sizeof(gtk));
+    pos += sizeof(gtk);
+    kd[pos] = 0xDDU;
+    uint8_t wrapped[56]{};
+    size_t wrapped_len = 0U;
+    CHECK(crypto::aes_key_wrap(keys + 16U, kd, sizeof(kd), wrapped,
+                               sizeof(wrapped), wrapped_len));
+    return eapol(info, replay, nonce, wrapped, wrapped_len, keys, seq, rsc);
+  }
+  Frame m3(uint64_t replay, uint16_t seq, uint64_t rsc = 0ULL) const {
+    return key_message(kM3Info, replay, anonce, ptk, seq, rsc);
+  }
+
+  // Derive the PTK from the SNonce of a cleartext M2.
+  void derive_from_m2(const Frame& m2, const uint8_t* nonce, uint8_t out[48]) {
+    CHECK(m2.len >= 24U + 8U + 99U);
+    crypto::derive_ptk_384(kPmk, kAp, kSta, nonce,
+                           m2.data + 24U + 8U + 4U + 13U, out);
+  }
+
+  void connect_wpa2(uint64_t rsc = 0ULL) {
+    associate(true);
+    deliver(m1(1U, 10U));
+    CHECK(mac.tx_len == 1U);
+    derive_from_m2(mac.tx[0], anonce, ptk);
+    deliver(m3(2U, 11U, rsc));
+    CHECK(sta.is_connected());
+    mac.tx_len = 0U;
+  }
+};
+
+// The AP retransmits M1 when M2 is slow to arrive, and may act on either M2.
+// Every M2 for one ANonce must carry the same SNonce, or the PTK that the AP
+// derives no longer matches ours and each M3 fails its MIC.
+void test_repeated_m1_keeps_snonce() {
+  Link l;
+  l.associate(true);
+  l.deliver(l.m1(1U, 10U));
+  l.deliver(l.m1(2U, 11U));
+  CHECK(l.mac.tx_len == 2U);
+  const uint8_t* m2_a = l.mac.tx[0].data + 24U + 8U + 4U;
+  const uint8_t* m2_b = l.mac.tx[1].data + 24U + 8U + 4U;
+  CHECK(std::memcmp(m2_a + 13U, m2_b + 13U, 32U) == 0);  // same SNonce
+  CHECK(m2_a[12] == 1U && m2_b[12] == 2U);               // own replay counter
+
+  l.derive_from_m2(l.mac.tx[0], l.anonce, l.ptk);
+  l.deliver(l.m3(3U, 12U));
+  CHECK(l.sta.is_connected());
+
+  // A new ANonce is a new handshake and does get a new SNonce.
+  Link n;
+  n.associate(true);
+  n.deliver(n.m1(1U, 10U));
+  const uint8_t other[32] = {0x55};
+  n.deliver(n.m1(2U, 11U, other));
+  CHECK(n.mac.tx_len == 2U);
+  CHECK(std::memcmp(n.mac.tx[0].data + 49U, n.mac.tx[1].data + 49U, 32U) != 0);
+}
+
+// M1 carries no MIC. Once a PTK is installed the AP sends it encrypted, so a
+// cleartext one is forged and must not disturb a rekey in progress.
+void test_forged_cleartext_m1_during_rekey() {
+  for (int forge = 0; forge < 2; forge++) {
+    Link l;
+    l.connect_wpa2();
+    const uint8_t new_anonce[32] = {0x77};
+    l.deliver(l.encrypt_ptk(l.m1(3U, 20U, new_anonce), 50U));
+    CHECK(l.mac.tx_len == 1U);
+
+    // Our M2 is encrypted under the old PTK; recover its SNonce.
+    Frame m2{};
+    std::memcpy(m2.data, l.mac.tx[0].data, 24U);
+    uint64_t pn = 0ULL;
+    uint8_t key_id = 0U;
+    CHECK(crypto::ccmp_decrypt(l.ptk + 32U, l.mac.tx[0].data, l.mac.tx[0].len,
+                               m2.data + 24U, sizeof(m2.data) - 24U, m2.len, pn,
+                               key_id));
+    m2.len += 24U;
+    uint8_t new_ptk[48]{};
+    l.derive_from_m2(m2, new_anonce, new_ptk);
+
+    if (forge == 1) {
+      const uint8_t evil[32] = {0x66};
+      l.deliver(l.m1(~0ULL, 21U, evil));
+      CHECK(l.mac.tx_len == 1U);  // not answered
+    }
+    l.deliver(l.encrypt_ptk(
+        l.key_message(kM3Info, 4U, new_anonce, new_ptk, 22U, 0U), 51U));
+    CHECK(l.sta.stats().ptk_rekeys == 1U);
+    CHECK(l.sta.is_connected());
+  }
+}
+
+}  // namespace
+
+int main() {
+  test_repeated_m1_keeps_snonce();
+  test_forged_cleartext_m1_during_rekey();
+  return test::result();
+}

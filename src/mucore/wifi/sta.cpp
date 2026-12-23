@@ -320,15 +320,26 @@ void WifiSta::handle_eapol(const uint8_t* eapol, size_t eapol_len,
   if (pairwise && ack && !mic && !install &&
       (state_ == StaState::handshake_4way ||
        (state_ == StaState::connected && use_wpa2_ && ptk_installed_))) {
-    std::memcpy(pending_anonce_, kf.key_nonce, 32U);
-    generate_snonce(now_us, pending_snonce_);
-    uint8_t ptk[48];
-    crypto::derive_ptk_384(pmk_, bssid_, sta_mac_, pending_anonce_,
-                           pending_snonce_, ptk);
-    std::memcpy(pending_kck_, ptk, 16U);
-    std::memcpy(pending_kek_, ptk + 16U, 16U);
-    std::memcpy(pending_tk_, ptk + 32U, 16U);
-    pending_ptk_valid_ = true;
+    // M1 has no MIC. The AP protects it like any other frame once a PTK is
+    // installed, so a cleartext M1 then is forged: answering it would replace
+    // the pending PTK and break a genuine rekey.
+    if (ptk_installed_ && !was_encrypted) return;
+
+    // A repeated M1 (our M2 was late or lost) must get the same SNonce again.
+    // The AP may already have derived the PTK from our earlier M2, and a new
+    // SNonce would make every M3 it sends fail the MIC check.
+    if (!pending_ptk_valid_ ||
+        std::memcmp(kf.key_nonce, pending_anonce_, 32U) != 0) {
+      std::memcpy(pending_anonce_, kf.key_nonce, 32U);
+      generate_snonce(now_us, pending_snonce_);
+      uint8_t ptk[48];
+      crypto::derive_ptk_384(pmk_, bssid_, sta_mac_, pending_anonce_,
+                             pending_snonce_, ptk);
+      std::memcpy(pending_kck_, ptk, 16U);
+      std::memcpy(pending_kek_, ptk + 16U, 16U);
+      std::memcpy(pending_tk_, ptk + 32U, 16U);
+      pending_ptk_valid_ = true;
+    }
 
     uint8_t rsn_ie[22];
     const size_t rsn_len =
@@ -634,8 +645,10 @@ void WifiSta::handle_data_frame(const MacHeader& hdr, const uint8_t* mpdu,
     llc_body = llc_scratch_;
     llc_len = pt_len;
   } else {
-    // Unencrypted data frames are only accepted for open networks or EAPOL
-    // handshake frames prior to PTK installation.
+    // Unencrypted data frames are only accepted for open networks or as EAPOL.
+    // EAPOL stays acceptable after PTK installation because an AP that never
+    // got our M4 retransmits M3 in the clear; handle_eapol() requires a valid
+    // MIC or encryption from then on.
     llc_body = mpdu + hdr.header_len;
     llc_len = len - hdr.header_len;
   }
