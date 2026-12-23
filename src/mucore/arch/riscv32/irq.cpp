@@ -13,16 +13,15 @@ namespace {
 constexpr int kCpuLines = 32;  // CPU lines 1..31 usable; 0 = disconnected
 constexpr int kMaxSources = ETS_MAX_INTR_SOURCE;
 
-Handler cpu_handlers[kCpuLines]{};
+Handler cpu_handlers[kCpuLines]{};  // null = unexpected
 uint8_t source_to_line[kMaxSources]{};
 uint32_t allocated_lines_mask = 1U;  // bit 0 reserved (disconnected)
 std::atomic<uint32_t> unexpected{0};
 
-__attribute__((section(".iram.text"))) void unexpected_irq() {
-  uint32_t mcause = 0;
-  __asm volatile("csrr %0, mcause" : "=r"(mcause));
-  const uint32_t line = mcause & 0x1FU;
-  if (line > 0U && line < 32U) {
+// `line` comes from the dispatcher: mcause may already belong to an interrupt
+// that nested on top of this one.
+__attribute__((section(".iram.text"))) void unexpected_irq(uint32_t line) {
+  if (line > 0U && line < static_cast<uint32_t>(kCpuLines)) {
     mmio::clear_bits(INTERRUPT_CORE0_CPU_INT_ENABLE_REG, 1U << line);
   }
   unexpected.fetch_add(1U, std::memory_order_relaxed);
@@ -67,7 +66,7 @@ void init() {
     source_to_line[s] = 0U;
   }
   for (int l = 0; l < kCpuLines; l++) {
-    cpu_handlers[l] = unexpected_irq;
+    cpu_handlers[l] = nullptr;
     mmio::write(pri_reg_for(static_cast<uint8_t>(l)), 0U);
   }
   allocated_lines_mask = 1U;
@@ -82,7 +81,7 @@ void init() {
 void set_handler(int source, Handler handler) {
   const uint8_t line = alloc_line_for(source);
   if (line == 0U) return;
-  cpu_handlers[line] = handler != nullptr ? handler : unexpected_irq;
+  cpu_handlers[line] = handler;
   __asm volatile("fence rw, rw" ::: "memory");
 }
 
@@ -119,7 +118,7 @@ mucore_riscv_irq_dispatch(uint32_t line) {
       cpu_handlers[line] != nullptr) {
     cpu_handlers[line]();
   } else {
-    unexpected_irq();
+    unexpected_irq(line);
   }
 }
 
