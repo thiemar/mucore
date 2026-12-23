@@ -12,6 +12,7 @@ Record previous;
 bool have_previous = false;
 volatile uint32_t g_guard_active = 0U;
 volatile uint32_t g_guard_faulted = 0U;
+volatile uint32_t g_recorded = 0U;  // magic_value once `retained` is valid
 
 }  // namespace
 
@@ -110,7 +111,8 @@ extern "C" __attribute__((weak)) void mucore_on_fault() {}
 
 extern "C" [[noreturn]] __attribute__((used)) void fault_record(
     const uint32_t* frame, uint32_t type) {
-  mucore_on_fault();
+  // A second fault, from the hook below: keep the first record.
+  if (g_recorded == magic_value) NVIC_SystemReset();
   const uint32_t count =
       retained.magic == magic_value ? retained.count + 1U : 1U;
   const uint32_t pc = frame != nullptr ? frame[6] : 0U;
@@ -125,7 +127,12 @@ extern "C" [[noreturn]] __attribute__((used)) void fault_record(
   retained.mmfar = SCB->MMFAR;
   retained.bfar = SCB->BFAR;
 #endif
+  g_recorded = magic_value;
   __DSB();
+#if (__CORTEX_M == 7)
+  SCB_CleanDCache_by_Addr(&retained, sizeof(retained));
+#endif
+  mucore_on_fault();
 #if (__CORTEX_M == 7)
   SCB_CleanDCache();
 #endif

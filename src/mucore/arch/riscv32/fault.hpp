@@ -22,9 +22,10 @@ void check_previous();
 const Record* last();
 
 extern "C" {
-// Optional application hook invoked at the start of every RISC-V synchronous
-// fault or unhandled trap (interrupts masked, valid stack guaranteed) before
-// recording the fault and resetting.
+// Optional application hook invoked on every RISC-V synchronous fault or
+// unhandled trap (interrupts masked, valid stack guaranteed), then the chip
+// resets. The fault is already recorded, and a fault inside the hook resets at
+// once.
 void mucore_on_fault();
 
 void exception_entry();
