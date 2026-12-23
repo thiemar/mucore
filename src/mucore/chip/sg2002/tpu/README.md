@@ -16,7 +16,7 @@ zero-stride broadcast loads or non-matrix `I32` transfers) has been tested on ha
 encodings and encodings that fail or stall on silicon are rejected (see
 [Rejected Requests](#rejected-requests)).
 
-The on-target suite executes 165 checks and 11 characterization probes:
+The on-target suite executes 166 checks and 11 characterization probes:
 
 | Category | Verified Operations |
 |---|---|
@@ -125,6 +125,9 @@ Hardware characterization probes established the following behaviors beyond the 
   `port.recover` to pulse the three subsystem resets. If draining fails, `tpu_recover` returns
   `TPU_EIO` without resetting the hardware; `tpu_port` refuses µBL handoff accesses and escalates
   platform resets to a watchdog chip reset.
+- **Array bases.** The TDMA adds a base register to every DDR address. Descriptors hold bus addresses,
+  so the bases must be 0. A port clears them with `tpu_clear_bases` after each reset pulse; jobs do not
+  write them.
 - **TDMA interrupt (PLIC source 52).** The SG2002 PLIC ignores completions for disabled sources.
   `tpu_port` therefore mutes source 52 at priority 0 (`irq::silence`) between groups (and via
   `port.disarm` on fault/reclaim) rather than disabling it, so completion from inside the ISR clears

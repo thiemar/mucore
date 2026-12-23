@@ -3504,6 +3504,26 @@ void repeat(const char* name, unsigned jobs, bool resubmit = false) {
   }
 }
 
+// While the clocks are kept, the TPU is reset only at the first claim, and jobs
+// rely on the TDMA's array base registers staying 0 from then on.
+void bases_kept() {
+  const char* const name = "array bases after 200 jobs";
+  const tpu_platform p = port::platform();
+  uint32_t bits = 0;
+  for (uintptr_t r = 0x070U; r <= 0x094U; r += 4U) {
+    bits |= p.read32(p.user, TPU_TDMA_BASE + r);
+  }
+  char detail[40];
+  std::snprintf(detail, sizeof(detail), "all bits set in them: %08x",
+                static_cast<unsigned>(bits));
+  verdict(name, bits == 0U ? "PASS" : "FAIL", 0, detail);
+  if (bits == 0U) {
+    ++g_pass;
+  } else {
+    ++g_fail;
+  }
+}
+
 // Armed, with no TDMA work to raise the interrupt, the idle hook must still
 // return while the scheduler tick is off: it then bounds its wfi with a
 // one-shot timer compare a tick (1 ms) ahead, which must never be taken (no
@@ -3894,6 +3914,7 @@ void run(const Io& io) {
   // Back-to-back jobs: keep_clocked vs. full clock-gate and reset per job.
   if (use(false, true)) {
     repeat("200 jobs, clocks kept", 200);
+    bases_kept();
     repeat("200 jobs, one batch resubmitted", 200, true);
     out("tpu   gates while kept %02x\r\n",
         static_cast<unsigned>(port::clock_gates()));

@@ -85,7 +85,9 @@ typedef enum { TPU_CLEAN, TPU_CLEAN_INVALIDATE, TPU_INVALIDATE } tpu_cache_op;
 typedef struct {
   void *user;
   /* Acquire exclusive TPU ownership, enable clocks, reset engines, and ensure
-   * CPU TPU interrupts are masked. */
+   * CPU TPU interrupts are masked. The engines may be left as the last job left
+   * them instead of being reset. After each reset, here or in recover, call
+   * tpu_clear_bases(). */
   bool (*prepare)(void *user);
   void (*release)(void *user); /* re-mask any interrupt unmasked by arm */
   /* Called by tpu_recover after TDMA drains: pulse resets with clocks active;
@@ -383,6 +385,11 @@ int tpu_recover(tpu_context *ctx);
  * `limit` reads (in which case do not reset the engines). If `status` is
  * non-NULL, stores the last read status word. */
 uint32_t tpu_drain(const tpu_platform *port, uint32_t limit, uint32_t *status);
+
+/* Zero the TDMA array base registers, which are added to the DDR addresses in
+ * descriptors, so that those are bus addresses. Jobs do not touch them: a
+ * platform port calls this after every reset of the engines, with clocks on. */
+void tpu_clear_bases(const tpu_platform *port);
 
 /* Inline (PIO) DDR-to-DDR copy jobs starting from TPU_IDLE (followed by
  * tpu_poll or tpu_wait). Offsets are within config.data. */

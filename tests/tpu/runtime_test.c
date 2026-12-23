@@ -19,17 +19,7 @@ typedef struct {
 /* Expected MMIO write sequence for a mixed TDMA+TIU batch starting from
  * non-zero preserved bits, stale TIU completion, stale lanes, and stale high
  * address. */
-static const write_pair mixed[] = {{DMA + 0x070, 0},
-                                   {DMA + 0x074, 0},
-                                   {DMA + 0x078, 0},
-                                   {DMA + 0x07c, 0},
-                                   {DMA + 0x080, 0},
-                                   {DMA + 0x084, 0},
-                                   {DMA + 0x088, 0},
-                                   {DMA + 0x08c, 0},
-                                   {DMA + 0x090, 0},
-                                   {DMA + 0x094, 0},
-                                   {TIU + 0x10c, 0x5400001f},
+static const write_pair mixed[] = {{TIU + 0x10c, 0x5400001f},
                                    {TIU + 0x10c, 0x5400001e},
                                    {TIU + 0x100, 0x3fc0002a},
                                    {TIU + 0x100, 0x3fc0002a},
@@ -330,7 +320,6 @@ static void write32(void *user, uintptr_t address, uint32_t value) {
       break;
     default:
       CHECK((address >= DMA + 0x10 && address <= DMA + 0x4c) ||
-            (address >= DMA + 0x70 && address <= DMA + 0x94) ||
             address == DMA + 0xa0 || address == DMA + 0xa4 ||
             address == TIU + 0x104);
       break;
@@ -382,9 +371,9 @@ static void check_mixed(void) {
   build_copy(&ctx);
   m.ticks = UINT32_MAX - 2u;
   CHECK(tpu_submit(&ctx, 20) == TPU_OK);
-  CHECK(ctx.state == TPU_RUNNING && m.nwrites == 27 && m.cleaned == 3);
+  CHECK(ctx.state == TPU_RUNNING && m.nwrites == 17 && m.cleaned == 3);
   /* Armed once, after the acknowledgement and before either engine starts. */
-  CHECK(m.arms == 1 && m.arm_writes[0] == 17);
+  CHECK(m.arms == 1 && m.arm_writes[0] == 7);
   /* The used lists, tail included; the read range; the written one. */
   CHECK(m.nops == 4 && m.handed == 4);
   CHECK(op_is(&m, 0, TPU_CLEAN, 0x82000200, 256));
@@ -430,7 +419,7 @@ static void check_one_engine(void) {
   CHECK(m.dma_list == 0xd608000c && m.dma_ctrl == 0x00012723);
   CHECK(op_is(&m, 0, TPU_CLEAN, UINT64_C(0x3582000300), 64));
   CHECK(tpu_wait(&ctx) == TPU_OK);
-  CHECK(m.nwrites == 23 && ctx.diag.raw == 0x10020);
+  CHECK(m.nwrites == 13 && ctx.diag.raw == 0x10020);
 
   /* TIU-only batch via internal emitter (no local data preserved on reset). */
   m = fresh_model();
@@ -444,7 +433,7 @@ static void check_one_engine(void) {
   CHECK(m.cleaned == 2 && !m.dma_started && m.tiu_started);
   CHECK(m.t_high == 0x112233de && m.nops == 1);
   CHECK(tpu_wait(&ctx) == TPU_OK);
-  CHECK(m.nwrites == 23 && m.read_tiu == 3 && !m.dma_ack);
+  CHECK(m.nwrites == 13 && m.read_tiu == 3 && !m.dma_ack);
   CHECK(m.released == 1 && m.reclaimed == 0); /* nothing written to DDR */
 }
 
@@ -680,8 +669,8 @@ static void check_without_arm(void) {
   CHECK(m.nwrites == sizeof(mixed) / sizeof(mixed[0]));
 }
 
-/* Group limit of 1: three single-engine groups preserving local SRAM,
- * resetting IDs per group, and writing array bases once per job. */
+/* Group limit of 1: three single-engine groups preserving local SRAM and
+ * resetting IDs per group. */
 static void check_groups(void) {
   model m = fresh_model();
   static tpu_context ctx;
@@ -705,16 +694,14 @@ static void check_groups(void) {
   CHECK(m.dma_started && m.dma_list == 0x0208000d);
   CHECK(tpu_poll(&ctx) == TPU_OK);
   CHECK(ctx.state == TPU_IDLE && ctx.diag.group == 2);
-  CHECK(m.nwrites == 49 && m.released == 1 && m.reclaimed == 1);
+  CHECK(m.nwrites == 39 && m.released == 1 && m.reclaimed == 1);
   /* Armed only on groups with TDMA commands (groups 0 and 2, not group 1). */
-  CHECK(m.arms == 2 && m.arm_writes[0] == 17);
+  CHECK(m.arms == 2 && m.arm_writes[0] == 7);
   CHECK(m.arm_writes[0] < m.arm_writes[1]);
-  unsigned id_resets = 0, bases = 0;
-  for (size_t i = 0; i < m.nwrites; ++i) {
+  unsigned id_resets = 0;
+  for (size_t i = 0; i < m.nwrites; ++i)
     id_resets += m.writes[i].address == DMA && m.writes[i].value == 4u;
-    bases += m.writes[i].address == DMA + 0x70;
-  }
-  CHECK(id_resets == 3 && bases == 1);
+  CHECK(id_resets == 3);
 
   /* Shared deadline expires between groups: group 1 is not launched. */
   m = fresh_model();
@@ -763,20 +750,20 @@ static void check_inline(void) {
   CHECK(!m.tiu_started && m.dma_ctrl == 0x00012721);
   CHECK(tpu_pio_copy(&ctx, 0x2000, 0, 64, 20) == TPU_EBUSY);
   CHECK(tpu_begin(&ctx) == TPU_EBUSY);
-  CHECK(m.nwrites == 37);
-  CHECK(m.arms == 1 && m.arm_writes[0] == 17); /* before the inline words */
+  CHECK(m.nwrites == 27);
+  CHECK(m.arms == 1 && m.arm_writes[0] == 7); /* before the inline words */
   for (unsigned i = 0; i < 16; ++i) {
-    CHECK(m.writes[17 + i].address == DMA + 0x10 + 4 * i);
-    CHECK(m.writes[17 + i].value == linear[i]);
+    CHECK(m.writes[7 + i].address == DMA + 0x10 + 4 * i);
+    CHECK(m.writes[7 + i].value == linear[i]);
   }
-  CHECK(m.writes[33].address == DMA + 0xa0 &&
-        m.writes[34].address == DMA + 0xa4);
-  CHECK(m.writes[35].address == DMA + 8 && m.writes[35].value == 0x20);
+  CHECK(m.writes[23].address == DMA + 0xa0 &&
+        m.writes[24].address == DMA + 0xa4);
+  CHECK(m.writes[25].address == DMA + 8 && m.writes[25].value == 0x20);
   CHECK(m.nops == 2 && m.cleaned == 0);
   CHECK(op_is(&m, 0, TPU_CLEAN, 0x82110000, 64));
   CHECK(op_is(&m, 1, TPU_CLEAN_INVALIDATE, 0x82111000, 64));
   CHECK(tpu_wait(&ctx) == TPU_OK);
-  CHECK(m.nwrites == 38 && ctx.diag.dma_id == 0 && m.released == 1);
+  CHECK(m.nwrites == 28 && ctx.diag.dma_id == 0 && m.released == 1);
   CHECK(op_is(&m, 2, TPU_INVALIDATE, 0x82111000, 64));
 
   /* The rectangular form. */
@@ -785,9 +772,9 @@ static void check_inline(void) {
   m.completed_id = 0;
   m.fast = true;
   CHECK(tpu_pio_copy_2d(&ctx, 0x1000, 64, 0, 32, 16, 3, 20) == TPU_OK);
-  CHECK(m.writes[17].value == 0x8d && m.writes[17 + 4].value == 0x00010040);
-  CHECK(m.writes[17 + 5].value == 0xc0 && m.writes[17 + 7].value == 0x60);
-  CHECK(m.writes[17 + 9].value == 0x00030010);
+  CHECK(m.writes[7].value == 0x8d && m.writes[7 + 4].value == 0x00010040);
+  CHECK(m.writes[7 + 5].value == 0xc0 && m.writes[7 + 7].value == 0x60);
+  CHECK(m.writes[7 + 9].value == 0x00030010);
   CHECK(op_is(&m, 0, TPU_CLEAN, 0x82110000, 128)); /* 2 x 32 + 16 bytes */
   CHECK(op_is(&m, 1, TPU_CLEAN_INVALIDATE, 0x82111000, 192)); /* 144 */
   CHECK(tpu_wait(&ctx) == TPU_OK);
@@ -1024,6 +1011,29 @@ static void check_resubmit(void) {
   }
 }
 
+typedef struct {
+  unsigned writes, barriers;
+} base_log;
+
+static void base_write(void *user, uintptr_t address, uint32_t value) {
+  base_log *log = user;
+  CHECK(address == DMA + 0x70 + (uintptr_t)4 * log->writes && value == 0);
+  CHECK(log->barriers == log->writes);
+  ++log->writes;
+}
+
+static void base_barrier(void *user) { ++((base_log *)user)->barriers; }
+
+/* A port clears the ten array base registers after a reset; no job writes them
+ * (write32 refuses it). */
+static void check_bases(void) {
+  base_log log = {0, 0};
+  const tpu_platform port = {
+      .user = &log, .write32 = base_write, .barrier = base_barrier};
+  tpu_clear_bases(&port);
+  CHECK(log.writes == 10 && log.barriers == 10);
+}
+
 /* An arming read with only the ignored shape bit set is logged and re-read;
  * any effective pending cause fails launch. */
 static void check_arming(void) {
@@ -1054,5 +1064,6 @@ int main(void) {
   check_arming();
   check_gaps();
   check_resubmit();
+  check_bases();
   return check_result("tpu runtime");
 }

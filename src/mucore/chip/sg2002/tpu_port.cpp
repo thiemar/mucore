@@ -84,8 +84,9 @@ void gates_restore() {
   update_reg(kClockGates, kGateFabric, g.initial_gates & kGateFabric);
 }
 
-// Assert resets 7, 8, 9 sequentially, then deassert in the same order.
-// Returns true if all three reset bits read back deasserted.
+// Assert resets 7, 8, 9 sequentially, then deassert in the same order, and set
+// up what the driver expects of a freshly reset TDMA. Returns true if all three
+// reset bits read back deasserted.
 bool reset_pulse() {
   for (const uint32_t bit : kResetOrder) {
     update_reg(kResets, bit, 0U);
@@ -95,7 +96,11 @@ bool reset_pulse() {
   }
   ++g.counts.resets;
   const bool released = (mmio::read(kResets) & kResetAll) == kResetAll;
-  if (released) g.counts.reset_status = mmio::read(kTdmaStatus);
+  if (released) {
+    g.counts.reset_status = mmio::read(kTdmaStatus);
+    const tpu_platform p = platform();
+    tpu_clear_bases(&p);
+  }
   return released;
 }
 
