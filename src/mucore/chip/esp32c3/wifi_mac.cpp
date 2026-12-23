@@ -165,6 +165,14 @@ constexpr uint32_t kRxDescReadyFlags =
 // ahead of every received MPDU in the DMA buffer.
 constexpr size_t kEsp32c3RxCtrlBytes = 48U;
 
+// FCS (4 bytes) plus the longest cipher trailer (TKIP MIC + ICV, 12 bytes).
+constexpr size_t kMaxRxTrailerBytes = 16U;
+
+// An associated station hears a beacon every 102.4 ms, so 2 s without a frame
+// means a stalled chain or an empty channel. It is well inside WifiSta's 5 s
+// beacon timeout, so a stall need not cost the link.
+constexpr uint64_t kRxStallUs = 2000000ULL;
+
 WifiMac* g_wifi_mac = nullptr;
 
 // Order normal-memory accesses against the DMA engine's (fence rw, rw).
@@ -361,6 +369,25 @@ void WifiMac::init_rx_dma() {
   reload_rx_descriptors();
 }
 
+void WifiMac::restart_rx_dma() {
+  mmio::clear_bits(kRxCtrlReg, kRxEnableBit);
+  init_rx_dma();
+  mmio::set_bits(kRxCtrlReg, kRxEnableBit);
+  last_rx_us_ = platform::time_us();
+}
+
+// Rebuild the RX chain if nothing has come off it for kRxStallUs. A frame that
+// used up every free descriptor before its end would leave no EOF anywhere and
+// stop reception for good. A quiet channel looks the same from here, and there
+// a restart costs nothing. Runs with the MAC interrupt masked.
+void WifiMac::check_rx_stall() {
+  if (platform::time_us() - last_rx_us_ < kRxStallUs) return;
+  bool wake = false;
+  drain_rx_dma(wake);  // in case only the interrupt was lost
+  if (platform::time_us() - last_rx_us_ >= kRxStallUs) restart_rx_dma();
+  if (wake && wakeup_ != nullptr) wakeup_();
+}
+
 // Map a descriptor's bus address back to the object, or nullptr if the address
 // is not one of ours (including the 0 that ends the chain).
 WifiMac::DmaDesc* WifiMac::rx_desc_at(uint32_t addr) {
@@ -424,8 +451,7 @@ bool WifiMac::open(const uint8_t mac_addr[6]) {
   // Tune initial channel and start RX DMA ring.
   channel_ = 1U;
   (void)set_channel(1U, 0U);
-  init_rx_dma();
-  mmio::set_bits(kRxCtrlReg, kRxEnableBit);
+  restart_rx_dma();
 
   irq::attach(ETS_WIFI_MAC_INTR_SOURCE, wifi_mac_isr, irq_priority_);
   open_ = true;
@@ -595,6 +621,7 @@ size_t WifiMac::receive(uint8_t* out, size_t max_len, hal::WifiRxMeta& meta) {
 
 void WifiMac::poll() {
   if (!open_) return;
+  irq::with_ceiling(irq_priority_, [&]() { check_rx_stall(); });
   phy::track_pll();
   if (tx_since_pwctrl_.load(std::memory_order_relaxed) >= 4U) {
     tx_since_pwctrl_.store(0U, std::memory_order_relaxed);
@@ -602,91 +629,122 @@ void WifiMac::poll() {
   }
 }
 
+// Descriptor that completes the oldest frame in the chain, or nullptr if no
+// frame is complete. ESP32-C3 Wi-Fi RX DMA signals completion by setting EOF
+// (bit 30) while leaving OWNER (bit 31) intact.
+//
+// The usual lldesc convention is that a frame larger than one buffer fills
+// several descriptors and only the last has EOF. The MAC has not been seen to
+// do this, but a head without EOF must never be waited on once a later
+// descriptor has it: DMA fills the chain in order, so that head is finished.
+WifiMac::DmaDesc* WifiMac::find_rx_frame_end() {
+  dma_fence();
+  DmaDesc* desc = rx_head_;
+  for (size_t i = 0; i < kRxDmaCount && desc != nullptr; i++) {
+    const uint32_t flags = *static_cast<const volatile uint32_t*>(&desc->flags);
+    if ((flags & kDmaSucEofBit) != 0U) return desc;
+    desc = rx_desc_at(desc->next);
+  }
+  return nullptr;
+}
+
+// Copy a complete single-descriptor frame into the RX queue.
+void WifiMac::queue_rx_frame(const DmaDesc& desc, bool& wake) {
+  const size_t dma_len = (desc.flags & kDmaLenMask) >> kDmaLenShift;
+  if (dma_len <= kEsp32c3RxCtrlBytes || dma_len > kRxDmaBufBytes) return;
+
+  const uint8_t* buf = rx_dma_bufs_[&desc - rx_descs_];
+  uint32_t w[12]{};
+  std::memcpy(w, buf, kEsp32c3RxCtrlBytes);
+
+  const uint32_t sig_len = w[11] & 0xFFFU;
+  const uint8_t rx_state = static_cast<uint8_t>((w[11] >> 24) & 0xFFU);
+  const size_t padded_mpdu = dma_len - kEsp32c3RxCtrlBytes;
+  // Hardware pads DMA length to 4-byte boundary and strips FCS/trailer;
+  // compute exact unpadded MPDU length matching esp-wifi-hal.
+  size_t mpdu_len = padded_mpdu;
+  if (sig_len >= padded_mpdu) {
+    const size_t delta = sig_len - padded_mpdu;
+    const size_t trailer = ((delta & 3U) == 0U) ? delta : ((delta & ~3U) + 4U);
+    if (trailer > kMaxRxTrailerBytes) {
+      // Far more missing than any trailer: the frame was cut off at the end of
+      // the buffer.
+      rx_dropped_.fetch_add(1U, std::memory_order_relaxed);
+      return;
+    }
+    if (sig_len > trailer) {
+      mpdu_len = sig_len - trailer;
+    }
+  } else if (sig_len > 4U) {
+    mpdu_len = sig_len - 4U;
+  }
+  if (rx_state != 0U || mpdu_len < 10U || mpdu_len > max_mpdu_bytes) return;
+
+  RxPacket pkt{};
+  pkt.meta.timestamp_us = platform::time_us();
+  pkt.meta.rssi_dbm = static_cast<int8_t>(w[0] & 0xFFU);
+  pkt.meta.rate = static_cast<uint8_t>((w[0] >> 8) & 0x1FU);
+  pkt.meta.sig_mode = static_cast<uint8_t>((w[0] >> 14) & 0x3U);
+  pkt.meta.mcs = static_cast<uint8_t>(w[1] & 0x7FU);
+  pkt.meta.channel = channel_;
+  pkt.meta.noise_floor_dbm = static_cast<int8_t>(w[5] & 0xFFU);
+  pkt.meta.rx_state = rx_state;
+  pkt.len = static_cast<uint16_t>(mpdu_len);
+  std::memcpy(pkt.data, buf + kEsp32c3RxCtrlBytes, mpdu_len);
+  if (rx_ring_.push(pkt)) {
+    wake = true;
+  } else {
+    rx_dropped_.fetch_add(1U, std::memory_order_relaxed);
+  }
+}
+
+// Move the head descriptor to the tail of the hardware RX DMA chain (matching
+// ESP32-C3 wDev_AppendRxBlocks: reload tail, and only rewrite RX_DESCR_BASE if
+// hardware exhausted RX_DESCR_NEXT).
+void WifiMac::recycle_rx_head() {
+  DmaDesc* desc = rx_head_;
+  DmaDesc* next = rx_desc_at(desc->next);
+  desc->flags = kRxDescReadyFlags;
+  desc->next = 0U;
+  dma_fence();
+
+  if (next == nullptr) {
+    rx_tail_ = desc;
+    mmio::write(kRxDescrBaseReg, bus_addr(desc));
+    reload_rx_descriptors();
+    return;
+  }
+
+  rx_head_ = next;
+  rx_tail_->next = bus_addr(desc);
+  dma_fence();
+  rx_tail_ = desc;
+  reload_rx_descriptors();
+  if (mmio::read(kRxDescrNextReg) == 0U) {
+    const uint32_t last_off = mmio::read(kRxDescrLastReg) & 0x000FFFFFU;
+    const uint32_t high = mmio::read(kMacDmaAddrHighReg) & 0xFFF00000U;
+    const DmaDesc* last = rx_desc_at(last_off | high);
+    if (last != nullptr && last != desc && last->next != 0U) {
+      mmio::write(kRxDescrBaseReg, last->next);
+      reload_rx_descriptors();
+    }
+  }
+}
+
 void WifiMac::drain_rx_dma(bool& wake) {
-  while (rx_head_ != nullptr) {
-    dma_fence();
-    const uint32_t flags =
-        *static_cast<const volatile uint32_t*>(&rx_head_->flags);
-    // ESP32-C3 Wi-Fi RX DMA signals descriptor completion by setting EOF
-    // (bit 30) while leaving OWNER (bit 31) intact.
-    if ((flags & kDmaSucEofBit) == 0U) {
-      break;
-    }
-    DmaDesc* desc = rx_head_;
-    DmaDesc* next = rx_desc_at(desc->next);
-    const size_t dma_len = (flags & kDmaLenMask) >> kDmaLenShift;
-
-    if (dma_len > kEsp32c3RxCtrlBytes && dma_len <= kRxDmaBufBytes) {
-      const uint8_t* buf = rx_dma_bufs_[desc - rx_descs_];
-      uint32_t w[12]{};
-      std::memcpy(w, buf, kEsp32c3RxCtrlBytes);
-
-      const uint32_t sig_len = w[11] & 0xFFFU;
-      const uint8_t rx_state = static_cast<uint8_t>((w[11] >> 24) & 0xFFU);
-      const size_t padded_mpdu = dma_len - kEsp32c3RxCtrlBytes;
-      // Hardware pads DMA length to 4-byte boundary and strips FCS/trailer;
-      // compute exact unpadded MPDU length matching esp-wifi-hal.
-      size_t mpdu_len = padded_mpdu;
-      if (sig_len >= padded_mpdu) {
-        const size_t delta = sig_len - padded_mpdu;
-        const size_t trailer =
-            ((delta & 3U) == 0U) ? delta : ((delta & ~3U) + 4U);
-        if (sig_len > trailer) {
-          mpdu_len = sig_len - trailer;
-        }
-      } else if (sig_len > 4U) {
-        mpdu_len = sig_len - 4U;
-      }
-
-      if (rx_state == 0U && mpdu_len >= 10U && mpdu_len <= max_mpdu_bytes) {
-        RxPacket pkt{};
-        pkt.meta.timestamp_us = platform::time_us();
-        pkt.meta.rssi_dbm = static_cast<int8_t>(w[0] & 0xFFU);
-        pkt.meta.rate = static_cast<uint8_t>((w[0] >> 8) & 0x1FU);
-        pkt.meta.sig_mode = static_cast<uint8_t>((w[0] >> 14) & 0x3U);
-        pkt.meta.mcs = static_cast<uint8_t>(w[1] & 0x7FU);
-        pkt.meta.channel = channel_;
-        pkt.meta.noise_floor_dbm = static_cast<int8_t>(w[5] & 0xFFU);
-        pkt.meta.rx_state = rx_state;
-        pkt.len = static_cast<uint16_t>(mpdu_len);
-        std::memcpy(pkt.data, buf + kEsp32c3RxCtrlBytes, mpdu_len);
-        if (rx_ring_.push(pkt)) {
-          wake = true;
-        } else {
-          rx_dropped_.fetch_add(1U, std::memory_order_relaxed);
-        }
-      }
-    }
-
-    // Recycle descriptor to the tail of the hardware RX DMA chain (matching
-    // ESP32-C3 wDev_AppendRxBlocks: reload tail, and only rewrite RX_DESCR_BASE
-    // if hardware exhausted RX_DESCR_NEXT).
-    desc->flags = kRxDescReadyFlags;
-    desc->next = 0U;
-    dma_fence();
-
-    if (next != nullptr) {
-      rx_head_ = next;
-      rx_tail_->next = bus_addr(desc);
-      dma_fence();
-      rx_tail_ = desc;
-      reload_rx_descriptors();
-      if (mmio::read(kRxDescrNextReg) == 0U) {
-        const uint32_t last_off = mmio::read(kRxDescrLastReg) & 0x000FFFFFU;
-        const uint32_t high = mmio::read(kMacDmaAddrHighReg) & 0xFFF00000U;
-        const DmaDesc* last = rx_desc_at(last_off | high);
-        if (last != nullptr && last != desc && last->next != 0U) {
-          mmio::write(kRxDescrBaseReg, last->next);
-          reload_rx_descriptors();
-        }
-      }
+  while (DmaDesc* const end = find_rx_frame_end()) {
+    if (end == rx_head_) {
+      queue_rx_frame(*end, wake);
+      recycle_rx_head();
     } else {
-      rx_head_ = desc;
-      rx_tail_ = desc;
-      mmio::write(kRxDescrBaseReg, bus_addr(rx_head_));
-      reload_rx_descriptors();
-      break;
+      // Spread over several descriptors, so longer than max_mpdu_bytes.
+      rx_dropped_.fetch_add(1U, std::memory_order_relaxed);
+      for (bool more = true; more;) {
+        more = rx_head_ != end;
+        recycle_rx_head();
+      }
     }
+    last_rx_us_ = platform::time_us();
   }
 }
 

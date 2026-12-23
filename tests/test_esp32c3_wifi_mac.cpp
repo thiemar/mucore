@@ -5,6 +5,7 @@
 // which behaviour it assumes.
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <new>
 
 #include "check.hpp"
@@ -208,6 +209,62 @@ void test_tx_in_order() {
   mac.close();
 }
 
+// A frame larger than one DMA buffer, which anyone on the channel can send. If
+// the DMA spreads it over descriptors, its first one never gets EOF; if the DMA
+// cuts it off instead, what is left is not a frame either.
+void test_oversized_rx_frame_is_dropped() {
+  for (const bool chain : {true, false}) {
+    WifiMac& mac = fresh_mac();
+    const size_t sizes[] = {1600U, 1700U, 3200U, 7000U};
+    uint32_t dropped = 0U;
+    for (const size_t size : sizes) {
+      CHECK(rx_frame(100U, 0x01U));
+      CHECK(rx_frame(size, 0xEEU, chain));
+      CHECK(rx_frame(101U, 0x02U));
+      uint8_t tag = 0U;
+      CHECK(receive(mac, &tag) == 100U && tag == 0x01U);
+      CHECK(receive(mac, &tag) == 101U && tag == 0x02U);
+      CHECK(receive(mac) == 0U);
+      dropped++;
+      CHECK(mac.rx_dropped() == dropped);
+    }
+    mac.close();
+  }
+}
+
+// A frame that uses up the whole chain before it ends leaves no EOF anywhere.
+// poll() notices that nothing arrives any more and rebuilds the chain.
+void test_rx_stall_recovers() {
+  WifiMac& mac = fresh_mac();
+  CHECK(!rx_frame(WifiMac::kRxDmaCount * WifiMac::kRxDmaBufBytes, 0xEEU));
+  raise_irq(kRxIrq);
+  CHECK(!rx_frame(100U, 0x01U));
+  mucore::host::advance_us(1900000ULL);
+  mac.poll();
+  CHECK(!rx_frame(100U, 0x01U));
+  mucore::host::advance_us(200000ULL);
+  mac.poll();
+  for (unsigned i = 0; i < 20U; i++) {
+    CHECK(rx_frame(100U + i, 0x02U));
+    CHECK(receive(mac) == 100U + i);
+  }
+
+  // Frames whose interrupt was lost are delivered, not thrown away.
+  CHECK(rx_frame(200U, 0x03U, true, false));
+  mucore::host::advance_us(2100000ULL);
+  mac.poll();
+  CHECK(receive(mac) == 200U);
+
+  // On a quiet channel the restarts are harmless.
+  for (int i = 0; i < 5; i++) {
+    mucore::host::advance_us(2100000ULL);
+    mac.poll();
+  }
+  CHECK(rx_frame(300U, 0x04U));
+  CHECK(receive(mac) == 300U);
+  mac.close();
+}
+
 }  // namespace
 
 namespace mucore::mmio {
@@ -291,5 +348,7 @@ void disable_low_rate() {}
 int main() {
   test_rx_recycles_descriptors();
   test_tx_in_order();
+  test_oversized_rx_frame_is_dropped();
+  test_rx_stall_recovers();
   return test::result();
 }

@@ -81,8 +81,13 @@ class WifiMac : public hal::WifiMac {
   void set_mac_state(bool active);
   void init_mac_hw();
   void init_rx_dma();
+  void restart_rx_dma();
+  void check_rx_stall();
   void reload_rx_descriptors();
   DmaDesc* rx_desc_at(uint32_t bus_addr);
+  DmaDesc* find_rx_frame_end();
+  void queue_rx_frame(const DmaDesc& desc, bool& wake);
+  void recycle_rx_head();
   void drain_rx_dma(bool& wake);
   void kick_tx();
   void start_tx_slot(const TxPacket& pkt);
@@ -101,6 +106,7 @@ class WifiMac : public hal::WifiMac {
   alignas(4) uint8_t rx_dma_bufs_[kRxDmaCount][kRxDmaBufBytes]{};
   DmaDesc* rx_head_ = nullptr;
   DmaDesc* rx_tail_ = nullptr;
+  uint64_t last_rx_us_ = 0;  // last time a frame came off the chain
 
   // Single active TX DMA descriptor + static buffer for hardware TX slot 4.
   DmaDesc tx_desc_{};
