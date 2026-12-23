@@ -70,6 +70,8 @@ class I2cBus {
   I2C_TypeDef* regs() const;
   bool wait_flag(uint32_t flag);
   void recover();
+  void finish_nack();
+  void clear_bus();
 
   uint8_t instance_;
   Pin scl_, sda_;

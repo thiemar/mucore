@@ -96,6 +96,8 @@ bool Sdmmc::init() {
   if (!present()) return false;
   if (instance_ == 2) {
     RCC->AHB2ENR |= RCC_AHB2ENR_SDMMC2EN;
+    RCC->AHB2RSTR |= RCC_AHB2RSTR_SDMMC2RST;
+    RCC->AHB2RSTR &= ~RCC_AHB2RSTR_SDMMC2RST;
   } else {
     RCC->AHB3ENR |= RCC_AHB3ENR_SDMMC1EN;
     RCC->AHB3RSTR |= RCC_AHB3RSTR_SDMMC1RST;

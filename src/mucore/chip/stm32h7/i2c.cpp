@@ -1,4 +1,5 @@
 #include "mucore/chip/stm32h7/peripherals.hpp"
+#include "mucore/hal/platform.hpp"
 
 namespace mucore::stm32h7 {
 
@@ -32,13 +33,43 @@ bool I2cBus::init() {
     RCC->APB1LENR |= RCC_APB1LENR_I2C1EN << (instance_ - 1);
   }
   __DSB();
-  gpio::alternate(scl_, gpio::Pull::up, gpio::Speed::medium, true);
-  gpio::alternate(sda_, gpio::Pull::up, gpio::Speed::medium, true);
   I2C_TypeDef* i = regs();
   i->CR1 = 0;
+  clear_bus();
   i->TIMINGR = timing_400k(kernel_hz(instance_));
   i->CR1 = I2C_CR1_PE;
   return true;
+}
+
+// A device that was interrupted halfway through a byte (by a reset of this MCU,
+// for example) holds SDA low until it has been clocked to the end of that byte.
+// Give it up to nine clocks and a STOP by hand, then return the pins to the
+// peripheral, which must be disabled.
+void I2cBus::clear_bus() {
+  constexpr uint32_t half_period_us = 5;  // 100 kHz
+  const auto release = [](Pin p) { gpio::input(p, gpio::Pull::up); };
+  const auto drive_low = [](Pin p) { gpio::output(p, false); };
+  release(scl_);
+  release(sda_);
+  platform::delay_us(half_period_us);
+  if (!gpio::read(sda_)) {
+    for (int n = 0; n < 9 && !gpio::read(sda_); n++) {
+      drive_low(scl_);
+      platform::delay_us(half_period_us);
+      release(scl_);
+      platform::delay_us(half_period_us);
+    }
+    drive_low(scl_);
+    platform::delay_us(half_period_us);
+    drive_low(sda_);
+    platform::delay_us(half_period_us);
+    release(scl_);
+    platform::delay_us(half_period_us);
+    release(sda_);  // STOP: SDA rises while SCL is high
+    platform::delay_us(half_period_us);
+  }
+  gpio::alternate(scl_, gpio::Pull::up, gpio::Speed::medium, true);
+  gpio::alternate(sda_, gpio::Pull::up, gpio::Speed::medium, true);
 }
 
 void I2cBus::recover() {
@@ -48,23 +79,43 @@ void I2cBus::recover() {
   (void)i->CR1;
   (void)i->CR1;
   (void)i->CR1;
+  clear_bus();
   i->CR1 = I2C_CR1_PE;
+}
+
+// After a NACK the peripheral sends a STOP by itself. Let it finish, or its
+// flag would end the next transfer early, and drop the byte that was waiting.
+void I2cBus::finish_nack() {
+  errors_++;
+  I2C_TypeDef* i = regs();
+  uint32_t guard = 100000U;
+  while ((i->ISR & I2C_ISR_STOPF) == 0U) {
+    if (--guard == 0U) {
+      errors_--;  // recover() counts it
+      recover();
+      return;
+    }
+  }
+  i->ISR = I2C_ISR_TXE;  // writing 1 flushes TXDR
+  i->ICR = I2C_ICR_NACKCF | I2C_ICR_STOPCF;
 }
 
 bool I2cBus::wait_flag(uint32_t flag) {
   I2C_TypeDef* i = regs();
   for (uint32_t n = 0; n < 400000U; n++) {
     const uint32_t isr = i->ISR;
-    if (isr & flag) return true;
-    if (isr & (I2C_ISR_NACKF | I2C_ISR_BERR | I2C_ISR_ARLO)) {
+    // Errors first: a NACK of the last byte sets STOPF as well.
+    if (isr & (I2C_ISR_BERR | I2C_ISR_ARLO)) {
       i->ICR =
           I2C_ICR_NACKCF | I2C_ICR_BERRCF | I2C_ICR_ARLOCF | I2C_ICR_STOPCF;
-      if ((isr & I2C_ISR_NACKF) == 0)
-        recover();
-      else
-        errors_++;
+      recover();
       return false;
     }
+    if (isr & I2C_ISR_NACKF) {
+      finish_nack();
+      return false;
+    }
+    if (isr & flag) return true;
   }
   recover();
   return false;
