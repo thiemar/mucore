@@ -290,30 +290,32 @@ void WifiSta::enter_auth(const BeaconInfo& target, uint64_t now_us) {
   send_auth();
 }
 
+// Send the data MPDU whose MAC header is at the start of tx_mpdu_buf_ and whose
+// `llc_len` bytes of payload are at tx_llc(encrypt), encrypting it if asked.
+bool WifiSta::send_data_mpdu(size_t llc_len, bool encrypt,
+                             hal::WifiTxRate rate) {
+  uint8_t* const llc = tx_llc(encrypt);
+  size_t mpdu_len = kDataHdrBytes + llc_len;
+  if (encrypt) {
+    mpdu_len =
+        crypto::ccmp_encrypt(tk_, 0U, tx_pn_++, tx_mpdu_buf_, kDataHdrBytes,
+                             llc, llc_len, tx_mpdu_buf_, sizeof(tx_mpdu_buf_));
+    if (mpdu_len == 0U) return false;
+  }
+  return mac_.transmit(tx_mpdu_buf_, mpdu_len, rate, true);
+}
+
 bool WifiSta::send_eapol_frame(const uint8_t* eapol, size_t eapol_len,
                                bool encrypt) {
-  uint8_t hdr[24];
-  if (build_data_header(hdr, sizeof(hdr), true, false, bssid_, sta_mac_, bssid_,
-                        tx_seq_++) != 24U) {
+  encrypt = encrypt && ptk_installed_;
+  if (build_data_header(tx_mpdu_buf_, kDataHdrBytes, true, false, bssid_,
+                        sta_mac_, bssid_, tx_seq_++) != kDataHdrBytes) {
     return false;
   }
-  const size_t llc_len = build_llc_snap(llc_scratch_, sizeof(llc_scratch_),
+  const size_t llc_len = build_llc_snap(tx_llc(encrypt), kMaxTxLlcBytes,
                                         kEtherTypeEapol, eapol, eapol_len);
-  if (llc_len == 0U) return false;
-
-  if (encrypt && ptk_installed_) {
-    const size_t mpdu_len =
-        crypto::ccmp_encrypt(tk_, 0U, tx_pn_++, hdr, 24U, llc_scratch_, llc_len,
-                             tx_mpdu_buf_, sizeof(tx_mpdu_buf_));
-    if (mpdu_len == 0U) return false;
-    return mac_.transmit(tx_mpdu_buf_, mpdu_len, hal::WifiTxRate::g_6m, true);
-  }
-
-  if (24U + llc_len > sizeof(tx_mpdu_buf_)) return false;
-  std::memcpy(tx_mpdu_buf_, hdr, 24U);
-  std::memcpy(tx_mpdu_buf_ + 24U, llc_scratch_, llc_len);
-  return mac_.transmit(tx_mpdu_buf_, 24U + llc_len, hal::WifiTxRate::g_6m,
-                       true);
+  return llc_len != 0U &&
+         send_data_mpdu(llc_len, encrypt, hal::WifiTxRate::g_6m);
 }
 
 void WifiSta::handle_eapol(const uint8_t* eapol, size_t eapol_len,
@@ -624,8 +626,8 @@ void WifiSta::handle_mgmt_frame(const MacHeader& hdr, const uint8_t* mpdu,
   }
 }
 
-void WifiSta::handle_data_frame(const MacHeader& hdr, const uint8_t* mpdu,
-                                size_t len, uint64_t now_us) {
+void WifiSta::handle_data_frame(const MacHeader& hdr, uint8_t* mpdu, size_t len,
+                                uint64_t now_us) {
   if (state_ != StaState::handshake_4way && state_ != StaState::connected) {
     return;
   }
@@ -652,8 +654,8 @@ void WifiSta::handle_data_frame(const MacHeader& hdr, const uint8_t* mpdu,
     last_seq_ctrl_[tid_slot] = hdr.seq_ctrl;
   }
 
-  const uint8_t* llc_body = nullptr;
-  size_t llc_len = 0U;
+  uint8_t* llc_body = mpdu + hdr.header_len;
+  size_t llc_len = len - hdr.header_len;
 
   if (hdr.protected_frame) {
     uint64_t pn = 0ULL;
@@ -685,22 +687,14 @@ void WifiSta::handle_data_frame(const MacHeader& hdr, const uint8_t* mpdu,
       return;
     }
 
-    size_t pt_len = 0U;
-    if (!crypto::ccmp_decrypt(key, mpdu, len, llc_scratch_,
-                              sizeof(llc_scratch_), pt_len, pn, key_id)) {
+    // Decrypt in place, past the 8-byte CCMP header.
+    llc_body += 8U;
+    if (!crypto::ccmp_decrypt(key, mpdu, len, llc_body, len, llc_len, pn,
+                              key_id)) {
       stats_.decrypt_fail++;
       return;
     }
     *last_pn = pn;
-    llc_body = llc_scratch_;
-    llc_len = pt_len;
-  } else {
-    // Unencrypted data frames are only accepted for open networks or as EAPOL.
-    // EAPOL stays acceptable after PTK installation because an AP that never
-    // got our M4 retransmits M3 in the clear; handle_eapol() requires a valid
-    // MIC or encryption from then on.
-    llc_body = mpdu + hdr.header_len;
-    llc_len = len - hdr.header_len;
   }
 
   uint16_t ethertype = 0U;
@@ -715,22 +709,25 @@ void WifiSta::handle_data_frame(const MacHeader& hdr, const uint8_t* mpdu,
     return;
   }
 
-  // Drop cleartext non-EAPOL data when WPA2 is required.
+  // Drop cleartext non-EAPOL data when WPA2 is required. Cleartext EAPOL stays
+  // acceptable after PTK installation because an AP that never got our M4
+  // retransmits M3 in the clear; handle_eapol() requires a valid MIC or
+  // encryption from then on.
   if (use_wpa2_ && !hdr.protected_frame) return;
   if (state_ != StaState::connected) return;
 
-  EthSlot slot{};
+  EthSlot* const slot = eth_rx_.reserve();
+  if (slot == nullptr) return;
   const size_t eth_len =
-      llc_to_eth(hdr, llc_body, llc_len, slot.data, sizeof(slot.data));
-  if (eth_len > 0U) {
-    slot.len = static_cast<uint16_t>(eth_len);
-    slot.epoch = eth_epoch_.load(std::memory_order_relaxed);
-    (void)eth_rx_.push(slot);
-    stats_.data_rx++;
-  }
+      llc_to_eth(hdr, llc_body, llc_len, slot->data, sizeof(slot->data));
+  if (eth_len == 0U) return;
+  slot->len = static_cast<uint16_t>(eth_len);
+  slot->epoch = eth_epoch_.load(std::memory_order_relaxed);
+  eth_rx_.commit();
+  stats_.data_rx++;
 }
 
-void WifiSta::handle_rx_frame(const uint8_t* mpdu, size_t len,
+void WifiSta::handle_rx_frame(uint8_t* mpdu, size_t len,
                               const hal::WifiRxMeta& meta, uint64_t now_us) {
   MacHeader hdr{};
   if (!parse_mac_header(mpdu, len, hdr)) return;
@@ -832,43 +829,33 @@ bool WifiSta::send_eth(const uint8_t* eth_frame, size_t len) {
       eth_frame == nullptr || len < 14U || len > kMaxEthFrameBytes) {
     return false;
   }
-  uint8_t hdr[24];
+  if (use_wpa2_ && !ptk_installed_) return false;
   size_t llc_len = 0U;
-  if (!eth_to_80211_parts(eth_frame, len, bssid_, tx_seq_++, hdr, llc_scratch_,
-                          sizeof(llc_scratch_), llc_len)) {
+  if (!eth_to_80211_parts(eth_frame, len, bssid_, tx_seq_++, tx_mpdu_buf_,
+                          tx_llc(use_wpa2_), kMaxTxLlcBytes, llc_len)) {
     return false;
   }
-
   hal::WifiTxRate rate = data_rate_;
   if (hal::is_ht_rate(rate) && !ap_has_ht_) {
     rate = hal::WifiTxRate::g_24m;
   }
-
-  if (use_wpa2_) {
-    if (!ptk_installed_) return false;
-    const size_t mpdu_len =
-        crypto::ccmp_encrypt(tk_, 0U, tx_pn_++, hdr, 24U, llc_scratch_, llc_len,
-                             tx_mpdu_buf_, sizeof(tx_mpdu_buf_));
-    if (mpdu_len == 0U) return false;
-    if (!mac_.transmit(tx_mpdu_buf_, mpdu_len, rate, true)) return false;
-  } else {
-    if (24U + llc_len > sizeof(tx_mpdu_buf_)) return false;
-    std::memcpy(tx_mpdu_buf_, hdr, 24U);
-    std::memcpy(tx_mpdu_buf_ + 24U, llc_scratch_, llc_len);
-    if (!mac_.transmit(tx_mpdu_buf_, 24U + llc_len, rate, true)) return false;
-  }
+  if (!send_data_mpdu(llc_len, use_wpa2_, rate)) return false;
   stats_.data_tx++;
   return true;
 }
 
 size_t WifiSta::recv_eth(uint8_t* out, size_t max_len) {
   if (out == nullptr || max_len == 0U) return 0U;
-  EthSlot slot{};
-  do {
-    if (!eth_rx_.pop(slot)) return 0U;
-  } while (slot.epoch != eth_epoch_.load(std::memory_order_acquire));
-  const size_t n = slot.len < max_len ? slot.len : max_len;
-  std::memcpy(out, slot.data, n);
+  size_t n = 0U;
+  while (n == 0U) {
+    const EthSlot* const slot = eth_rx_.peek();
+    if (slot == nullptr) break;
+    if (slot->epoch == eth_epoch_.load(std::memory_order_acquire)) {
+      n = slot->len < max_len ? slot->len : max_len;
+      std::memcpy(out, slot->data, n);
+    }
+    eth_rx_.consume();
+  }
   return n;
 }
 

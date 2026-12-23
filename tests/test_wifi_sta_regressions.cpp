@@ -608,6 +608,73 @@ void test_stale_eth_frames_are_skipped() {
   CHECK(l.recv() == 0U);
 }
 
+// Payloads are built, encrypted, decrypted and queued where they lie. Every
+// size of Ethernet frame up to the largest must come through both ways
+// unchanged, and frames that no longer fit the queue must not disturb those
+// that did.
+void test_eth_round_trip() {
+  uint8_t eth[WifiSta::kMaxEthFrameBytes];
+  std::memcpy(eth, kPeer, 6U);
+  std::memcpy(eth + 6U, kSta, 6U);
+  eth[12] = 0x08U;
+  eth[13] = 0x00U;
+  for (size_t i = 14U; i < sizeof(eth); i++) {
+    eth[i] = static_cast<uint8_t>(i * 13U + (i >> 8));
+  }
+  for (const bool wpa2 : {false, true}) {
+    Link l;
+    if (wpa2) {
+      l.connect_wpa2();
+    } else {
+      l.associate(false);
+    }
+    uint16_t seq = 100U;
+    uint64_t pn = 1U;
+    for (size_t len = 14U; len <= sizeof(eth); len += len < 80U ? 1U : 103U) {
+      const size_t payload_len = len - 14U;
+      l.mac.tx_len = 0U;
+      CHECK(l.sta.send_eth(eth, len));
+      CHECK(l.mac.tx_len == 1U);
+      const Frame& sent = l.mac.tx[0];
+      const Frame want =
+          Link::data(kPeer, kSta, kEtherTypeIpv4, eth + 14U, payload_len, 0U);
+      uint8_t clear[1600]{};
+      size_t clear_len = sent.len - 24U;
+      if (wpa2) {
+        uint64_t got_pn = 0U;
+        uint8_t key_id = 0U;
+        CHECK(crypto::ccmp_decrypt(l.ptk + 32U, sent.data, sent.len, clear,
+                                   sizeof(clear), clear_len, got_pn, key_id));
+      } else {
+        std::memcpy(clear, sent.data + 24U, clear_len);
+      }
+      CHECK(clear_len == want.len - 24U);
+      CHECK(std::memcmp(clear, want.data + 24U, clear_len) == 0);
+
+      const Frame rx =
+          Link::data(kSta, kPeer, kEtherTypeIpv4, eth + 14U, payload_len, seq);
+      seq++;
+      l.deliver(wpa2 ? l.encrypt_ptk(rx, pn++) : rx);
+      uint8_t got[1600]{};
+      CHECK(l.sta.recv_eth(got, sizeof(got)) == len);
+      CHECK(std::memcmp(got, kSta, 6U) == 0);
+      CHECK(std::memcmp(got + 6U, kPeer, 6U) == 0);
+      CHECK(std::memcmp(got + 12U, eth + 12U, payload_len + 2U) == 0);
+    }
+
+    size_t queued = 0U;
+    for (size_t len = 1U; len <= 12U; len++) {
+      const Frame rx =
+          Link::data(kSta, kPeer, kEtherTypeIpv4, eth + 14U, len, seq);
+      seq++;
+      l.deliver(wpa2 ? l.encrypt_ptk(rx, pn++) : rx);
+    }
+    while (l.recv() == 14U + queued + 1U) queued++;
+    CHECK(queued == WifiSta::kEthRxQueueDepth - 1U);
+    CHECK(l.recv() == 0U);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -622,5 +689,6 @@ int main() {
   test_preempting_calls_back_off();
   test_vendor_callback_may_reply();
   test_stale_eth_frames_are_skipped();
+  test_eth_round_trip();
   return test::result();
 }
