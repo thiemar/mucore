@@ -79,6 +79,12 @@ else()
     message(STATUS "test_sg2002_sram and test_sg2002_tpu_port left out: no µBL with the SG2002 DDR record (MUCORE_MUBL_DIR), or not Linux")
 endif()
 
+# RV64 fault record and hook. fault.cpp names an ELF section.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    mucore_add_host_test(test_riscv64_fault test_riscv64_fault.cpp
+        "${CMAKE_CURRENT_SOURCE_DIR}/../src/mucore/arch/riscv64/fault.cpp")
+endif()
+
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 get_filename_component(_cmake_bin_dir "${CMAKE_COMMAND}" DIRECTORY)
 
