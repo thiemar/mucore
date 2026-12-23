@@ -367,6 +367,11 @@ int tpu_pool_avg(tpu_context *ctx, tpu_tensor dst, tpu_tensor src,
  * tpu_recover() returns TPU_EIO without pulsing resets; retry later or
  * perform a chip reset. */
 int tpu_submit(tpu_context *ctx, uint32_t timeout_ticks);
+/* Run the last batch again without rebuilding it, on whatever its DDR inputs
+ * hold now. It must have finished, or been recovered after a fault, with
+ * neither tpu_begin() nor an inline copy since (TPU_ESTATE). If the batch does
+ * not start, it can be resubmitted again. */
+int tpu_resubmit(tpu_context *ctx, uint32_t timeout_ticks);
 int tpu_poll(tpu_context *ctx);
 int tpu_wait(tpu_context *ctx);
 int tpu_recover(tpu_context *ctx);

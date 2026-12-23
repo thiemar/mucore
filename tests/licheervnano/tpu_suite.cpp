@@ -3414,8 +3414,9 @@ bool use(bool irq, bool keep_clocked) {
 
 // The reference copy `jobs` times, each checked; min/avg/max of submit to done.
 // Each job is one group with TDMA work: armed, each must bring exactly one
-// interrupt, and polled only, none.
-void repeat(const char* name, unsigned jobs) {
+// interrupt, and polled only, none. With `resubmit`, the batch is built for the
+// first job only.
+void repeat(const char* name, unsigned jobs, bool resubmit = false) {
   if (!init(0)) return;
   guard();
   ramp(kSrc, 128, 1, 0, 0xff);
@@ -3430,15 +3431,18 @@ void repeat(const char* name, unsigned jobs) {
   const tpu_shape s{1, 8, 1, 16};
   for (unsigned j = 0; j < jobs; ++j) {
     std::memset(g_data + kDst, kGuard, 128);
-    tpu_tensor x{};
-    tpu_tensor y{};
+    const bool again = resubmit && j > 0U;
     Build b;
-    b(tpu_begin(&g_ctx));
-    b(tpu_local_at(&g_ctx, TPU_U8, s, 0, &x));
-    b(tpu_local_at(&g_ctx, TPU_U8, s, 0x1000, &y));
-    b(tpu_load(&g_ctx, x, kSrc));
-    b(tpu_vector_copy(&g_ctx, y, x));
-    b(tpu_store(&g_ctx, kDst, y));
+    if (!again) {
+      tpu_tensor x{};
+      tpu_tensor y{};
+      b(tpu_begin(&g_ctx));
+      b(tpu_local_at(&g_ctx, TPU_U8, s, 0, &x));
+      b(tpu_local_at(&g_ctx, TPU_U8, s, 0x1000, &y));
+      b(tpu_load(&g_ctx, x, kSrc));
+      b(tpu_vector_copy(&g_ctx, y, x));
+      b(tpu_store(&g_ctx, kDst, y));
+    }
     uint32_t us = 0;
     if (b.rc != TPU_OK) {
       last = b.rc;
@@ -3450,8 +3454,9 @@ void repeat(const char* name, unsigned jobs) {
       flush();
     }
     const uint64_t t0 = platform::time_us();
-    last =
-        wait_job(tpu_submit(&g_ctx, kTimeout), t0, &us, detail, sizeof(detail));
+    last = wait_job(
+        again ? tpu_resubmit(&g_ctx, kTimeout) : tpu_submit(&g_ctx, kTimeout),
+        t0, &us, detail, sizeof(detail));
     if (last != TPU_OK ||
         !compare_range(kDst - 64, kDst + 192, detail, sizeof(detail))) {
       ++bad;
@@ -3889,6 +3894,7 @@ void run(const Io& io) {
   // Back-to-back jobs: keep_clocked vs. full clock-gate and reset per job.
   if (use(false, true)) {
     repeat("200 jobs, clocks kept", 200);
+    repeat("200 jobs, one batch resubmitted", 200, true);
     out("tpu   gates while kept %02x\r\n",
         static_cast<unsigned>(port::clock_gates()));
   }

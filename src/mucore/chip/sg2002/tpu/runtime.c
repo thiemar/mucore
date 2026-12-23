@@ -276,6 +276,17 @@ int tpu_submit(tpu_context *ctx, uint32_t timeout_ticks) {
   return start_group(ctx, 0);
 }
 
+int tpu_resubmit(tpu_context *ctx, uint32_t timeout_ticks) {
+  if (!ctx) return TPU_EINVAL;
+  if (ctx->state == TPU_RUNNING) return TPU_EBUSY;
+  /* An inline copy leaves no commands: it reuses the first group. */
+  if (ctx->state != TPU_IDLE || (!ctx->nd && !ctx->nt)) return TPU_ESTATE;
+  ctx->state = TPU_BUILDING;
+  const int rc = tpu_submit(ctx, timeout_ticks);
+  if (ctx->state == TPU_BUILDING) ctx->state = TPU_IDLE; /* not started */
+  return rc;
+}
+
 static void acknowledge_dma(tpu_context *ctx) {
   tpu_diagnostics *d = &ctx->diag;
   write_reg(ctx, D_IRQ, D_ACK);

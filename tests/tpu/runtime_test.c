@@ -928,6 +928,102 @@ static void check_gaps(void) {
   }
 }
 
+/* Start the model's record of a job afresh, as before its first one. */
+static void next_job(model *m) {
+  model n = fresh_model();
+  for (unsigned i = 0; i < 3; ++i) n.buffers[i] = m->buffers[i];
+  n.dram = m->dram;
+  n.fast = m->fast;
+  n.completed_id = m->completed_id;
+  *m = n;
+}
+
+/* A batch runs again with the same lists, maintenance and register accesses. */
+static void check_resubmit(void) {
+  static tpu_context ctx;
+  static unsigned char lists[2][0x200];
+  CHECK(tpu_resubmit(NULL, 20) == TPU_EINVAL);
+  for (uint32_t limit = 0; limit < 2; ++limit) { /* one group, then three */
+    model m = fresh_model();
+    tpu_config config = fixture();
+    config.group_limit = limit;
+    setup(&ctx, &m, config, false);
+    CHECK(tpu_resubmit(&ctx, 20) == TPU_ESTATE); /* nothing built yet */
+    CHECK(tpu_begin(&ctx) == TPU_OK);
+    build_copy(&ctx);
+    CHECK(tpu_resubmit(&ctx, 20) == TPU_ESTATE); /* not submitted yet */
+    m.completed_id = limit ? 1u : 2u;
+    m.fast = true;
+    CHECK(tpu_submit(&ctx, 20) == TPU_OK);
+    CHECK(tpu_resubmit(&ctx, 20) == TPU_EBUSY);
+    CHECK(tpu_wait(&ctx) == TPU_OK);
+    copy_bytes(lists[0], config.tdma.cpu, sizeof(lists[0]));
+    copy_bytes(lists[1], config.tiu.cpu, config.tiu.bytes);
+
+    for (unsigned run = 0; run < 3; ++run) {
+      const model first = m;
+      next_job(&m);
+      CHECK(tpu_resubmit(&ctx, 0) == TPU_EINVAL);
+      m.fail_prepare = true;
+      CHECK(tpu_resubmit(&ctx, 20) == TPU_EIO);
+      CHECK(ctx.state == TPU_IDLE && !m.nwrites && !m.nops);
+      m.fail_prepare = false;
+      CHECK(tpu_resubmit(&ctx, 20) == TPU_OK);
+      CHECK(tpu_wait(&ctx) == TPU_OK);
+      CHECK(m.released == 1 && m.nwrites == first.nwrites);
+      CHECK(same_bytes(m.writes, first.writes, sizeof(m.writes)));
+      CHECK(m.nops == first.nops);
+      for (size_t i = 0; i < m.nops; ++i)
+        CHECK(op_is(&m, i, first.ops[i].op, first.ops[i].bus,
+                    first.ops[i].bytes));
+      CHECK(same_bytes(lists[0], config.tdma.cpu, sizeof(lists[0])));
+      CHECK(same_bytes(lists[1], config.tiu.cpu, config.tiu.bytes));
+    }
+
+    /* After a fault: only once recovered. */
+    next_job(&m);
+    CHECK(tpu_resubmit(&ctx, 1) == TPU_OK);
+    m.skip_event = true;
+    m.ticks += 100;
+    CHECK(tpu_wait(&ctx) == TPU_ETIMEOUT);
+    CHECK(tpu_resubmit(&ctx, 20) == TPU_ESTATE);
+    CHECK(tpu_recover(&ctx) == TPU_OK);
+    next_job(&m);
+    CHECK(tpu_resubmit(&ctx, 20) == TPU_OK && tpu_wait(&ctx) == TPU_OK);
+
+    /* A refused inline copy changes nothing; one that ran replaced the batch,
+     * even if the port did not let it start. */
+    next_job(&m);
+    CHECK(tpu_pio_copy(&ctx, 0x1000, 0, 0, 20) == TPU_EINVAL);
+    CHECK(tpu_resubmit(&ctx, 20) == TPU_OK && tpu_wait(&ctx) == TPU_OK);
+    next_job(&m);
+    m.fail_prepare = true;
+    CHECK(tpu_pio_copy(&ctx, 0x1000, 0, 64, 20) == TPU_EIO);
+    m.fail_prepare = false;
+    CHECK(tpu_resubmit(&ctx, 20) == TPU_ESTATE);
+    CHECK(!m.nwrites);
+    CHECK(tpu_begin(&ctx) == TPU_OK);
+    CHECK(tpu_resubmit(&ctx, 20) == TPU_ESTATE);
+  }
+
+  /* New inputs, and a strided output whose gaps the CPU uses, each time. */
+  model m;
+  const write_rows rows = {OUT, 1, 1, 9, 16, 1, 1, 144};
+  setup_rows(&ctx, &m, true);
+  CHECK(tpu_memcpy_2d(&ctx, OUT, 144, 0, 16, 16, 9) == TPU_OK);
+  CHECK(tpu_submit(&ctx, 200) == TPU_OK);
+  finish_rows(&ctx, &m, &rows, 1);
+  unsigned char *cpu = ctx.config.data.cpu;
+  for (int value = 1; value < 4; ++value) {
+    next_job(&m);
+    fill_bytes(cpu, value, 144);
+    fill_bytes(cpu + OUT, 0x11, OUT_END - OUT);
+    CHECK(tpu_resubmit(&ctx, 200) == TPU_OK);
+    for (size_t i = 0; i < 144; ++i) CHECK(m.dram[i] == value);
+    finish_rows(&ctx, &m, &rows, 1);
+  }
+}
+
 /* An arming read with only the ignored shape bit set is logged and re-read;
  * any effective pending cause fails launch. */
 static void check_arming(void) {
@@ -957,5 +1053,6 @@ int main(void) {
   check_without_arm();
   check_arming();
   check_gaps();
+  check_resubmit();
   return check_result("tpu runtime");
 }
