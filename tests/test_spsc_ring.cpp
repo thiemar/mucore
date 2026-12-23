@@ -59,6 +59,63 @@ void test_spsc_basic_and_wraparound() {
   CHECK(!r.pop(v));
 }
 
+void test_spsc_in_place() {
+  using namespace mucore;
+
+  struct Item {
+    uint32_t id;
+    uint8_t data[64];
+  };
+  SpscRing<Item, 4> r;
+  CHECK(r.peek() == nullptr);
+
+  // Fill and drain in place across many wraparounds.
+  uint32_t next_in = 0;
+  uint32_t next_out = 0;
+  for (int cycle = 0; cycle < 50; cycle++) {
+    const int burst = (cycle % 3) + 1;
+    for (int i = 0; i < burst; i++) {
+      Item* const slot = r.reserve();
+      CHECK(slot != nullptr);
+      if (slot == nullptr) return;
+      slot->id = next_in;
+      slot->data[63] = static_cast<uint8_t>(next_in);
+      next_in++;
+      r.commit();
+    }
+    CHECK(r.size() == static_cast<size_t>(burst));
+    for (int i = 0; i < burst; i++) {
+      const Item* const item = r.peek();
+      CHECK(item != nullptr);
+      if (item == nullptr) return;
+      CHECK(item == r.peek());  // looking does not take it
+      CHECK(item->id == next_out);
+      CHECK(item->data[63] == static_cast<uint8_t>(next_out));
+      next_out++;
+      r.consume();
+    }
+    CHECK(r.empty());
+  }
+
+  // A reserved slot is not queued until it is committed.
+  Item* const slot = r.reserve();
+  CHECK(slot != nullptr);
+  CHECK(r.empty() && r.peek() == nullptr);
+  CHECK(r.reserve() == slot);
+
+  // Full: no slot, and one drop counted, as push() does. The two styles mix.
+  const Item item{7U, {}};
+  CHECK(r.push(item) && r.push(item) && r.push(item));
+  CHECK(r.dropped() == 0);
+  CHECK(r.reserve() == nullptr);
+  CHECK(r.dropped() == 1);
+  r.consume();
+  CHECK(r.reserve() != nullptr);
+  Item out{};
+  CHECK(r.pop(out) && out.id == 7U);
+  CHECK(r.size() == 1);
+}
+
 void test_byte_ring_wraparound_and_edges() {
   using namespace mucore;
 
@@ -211,6 +268,7 @@ void test_isr_mailbox() {
 
 int main() {
   test_spsc_basic_and_wraparound();
+  test_spsc_in_place();
   test_byte_ring_wraparound_and_edges();
   test_byte_ring_matches_a_queue();
   test_isr_mailbox();
