@@ -18,74 +18,98 @@
 
 namespace mucore::flash_store {
 
+namespace detail {
+
+// Read the record in page p into `out`; true if it is valid.
 template <typename T>
-bool load(const hal::FlashStorage& flash, T& out) {
+bool read_record(const hal::FlashStorage& flash, size_t p, T& out) {
   static_assert(std::is_trivially_copyable_v<T>,
                 "flash_store record must be trivially copyable");
+  return flash.read(p, 0, reinterpret_cast<uint8_t*>(&out), sizeof(T)) &&
+         out.valid();
+}
 
-  T best{};
+struct Newest {
   bool found = false;
+  size_t page = 0;
+  uint32_t seq = 0;
+};
+
+// Find the newest valid record, using `scratch` to read into.
+template <typename T>
+Newest find_newest(const hal::FlashStorage& flash, T& scratch) {
+  Newest best;
   const size_t pages = flash.page_count();
   for (size_t p = 0; p < pages; p++) {
-    T candidate{};
-    if (!flash.read(p, 0, reinterpret_cast<uint8_t*>(&candidate),
-                    sizeof(candidate)))
-      continue;
-    if (!candidate.valid()) continue;
-    if (!found || static_cast<int32_t>(candidate.seq - best.seq) > 0) {
-      best = candidate;
-      found = true;
+    if (!read_record(flash, p, scratch)) continue;
+    const uint32_t seq = scratch.seq;
+    if (!best.found || static_cast<int32_t>(seq - best.seq) > 0) {
+      best = Newest{true, p, seq};
     }
   }
-  if (!found) {
-    out = T::defaults();
-    return false;
+  return best;
+}
+
+// Compare page p with n bytes in RAM, in small pieces to save stack.
+inline bool holds(const hal::FlashStorage& flash, size_t p, const void* data,
+                  size_t n) {
+  const auto* want = static_cast<const uint8_t*>(data);
+  uint32_t chunk[8];
+  for (size_t at = 0; at < n; at += sizeof(chunk)) {
+    const size_t len = n - at < sizeof(chunk) ? n - at : sizeof(chunk);
+    if (!flash.read(p, at, reinterpret_cast<uint8_t*>(chunk), len) ||
+        std::memcmp(chunk, want + at, len) != 0) {
+      return false;
+    }
   }
-  best.clamp();
-  best.update_crc();
-  out = best;
   return true;
 }
 
+}  // namespace detail
+
+// Load the newest valid record into `out`, or the defaults if there is none.
+// `out` also serves as the read buffer: no copy of the record goes on the
+// stack.
+template <typename T>
+bool load(const hal::FlashStorage& flash, T& out) {
+  const detail::Newest newest = detail::find_newest(flash, out);
+  if (!newest.found || !detail::read_record(flash, newest.page, out)) {
+    out = T::defaults();
+    return false;
+  }
+  out.clamp();
+  out.update_crc();
+  return true;
+}
+
+// Write `record` to the page after the newest one. Does nothing, and leaves
+// record.seq at its stored value, if the newest page already holds exactly
+// these settings: that saves an erase cycle and the time it takes.
 template <typename T>
 bool save(hal::FlashStorage& flash, T& record) {
-  static_assert(std::is_trivially_copyable_v<T>,
-                "flash_store record must be trivially copyable");
-
   const size_t pages = flash.page_count();
   if (pages == 0 || flash.page_size() < sizeof(T)) return false;
 
-  size_t target_page = 0;
-  uint32_t best_seq = 0;
-  bool found = false;
-  for (size_t p = 0; p < pages; p++) {
-    T candidate{};
-    if (!flash.read(p, 0, reinterpret_cast<uint8_t*>(&candidate),
-                    sizeof(candidate)))
-      continue;
-    if (!candidate.valid()) continue;
-    if (!found || static_cast<int32_t>(candidate.seq - best_seq) > 0) {
-      best_seq = candidate.seq;
-      target_page = (p + 1U) % pages;
-      found = true;
-    }
+  detail::Newest newest;
+  {
+    T scratch{};
+    newest = detail::find_newest(flash, scratch);
   }
 
   record.clamp();
-  record.seq = found ? (best_seq + 1U) : 1U;
+  if (newest.found) {
+    record.seq = newest.seq;
+    record.update_crc();
+    if (detail::holds(flash, newest.page, &record, sizeof(record))) return true;
+  }
+  const size_t target = newest.found ? (newest.page + 1U) % pages : 0U;
+  record.seq = newest.found ? newest.seq + 1U : 1U;
   record.update_crc();
 
-  if (!flash.erase_page(target_page)) return false;
-  if (!flash.program(target_page, 0, reinterpret_cast<const uint8_t*>(&record),
-                     sizeof(record))) {
-    return false;
-  }
-
-  T verify{};
-  if (!flash.read(target_page, 0, reinterpret_cast<uint8_t*>(&verify),
-                  sizeof(verify)))
-    return false;
-  return std::memcmp(&verify, &record, sizeof(record)) == 0;
+  return flash.erase_page(target) &&
+         flash.program(target, 0, reinterpret_cast<const uint8_t*>(&record),
+                       sizeof(record)) &&
+         detail::holds(flash, target, &record, sizeof(record));
 }
 
 // Erase every page and reset `record` to its defaults. Pages go oldest first
@@ -94,26 +118,12 @@ bool save(hal::FlashStorage& flash, T& record) {
 // ones. On failure `record` is unchanged, matching the flash.
 template <typename T>
 bool erase(hal::FlashStorage& flash, T& record) {
-  static_assert(std::is_trivially_copyable_v<T>,
-                "flash_store record must be trivially copyable");
-
-  const size_t pages = flash.page_count();
   size_t newest = 0;
-  uint32_t best_seq = 0;
-  bool found = false;
-  for (size_t p = 0; p < pages; p++) {
-    T candidate{};
-    if (!flash.read(p, 0, reinterpret_cast<uint8_t*>(&candidate),
-                    sizeof(candidate)) ||
-        !candidate.valid()) {
-      continue;
-    }
-    if (!found || static_cast<int32_t>(candidate.seq - best_seq) > 0) {
-      best_seq = candidate.seq;
-      newest = p;
-      found = true;
-    }
+  {
+    T scratch{};
+    newest = detail::find_newest(flash, scratch).page;
   }
+  const size_t pages = flash.page_count();
   for (size_t i = 1; i <= pages; i++) {
     if (!flash.erase_page((newest + i) % pages)) return false;
   }
