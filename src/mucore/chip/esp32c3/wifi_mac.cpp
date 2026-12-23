@@ -177,6 +177,9 @@ constexpr uint64_t kRxStallUs = 2000000ULL;
 // frame at 1 Mbit/s takes 13 ms; the rest is for a busy channel.
 constexpr uint64_t kTxStallUs = 100000ULL;
 
+constexpr uint32_t kCloseFlushUs = 20000U;
+constexpr uint32_t kCloseFlushStepUs = 50U;
+
 WifiMac* g_wifi_mac = nullptr;
 
 // Order normal-memory accesses against the DMA engine's (fence rw, rw).
@@ -466,6 +469,15 @@ bool WifiMac::open(const uint8_t mac_addr[6]) {
 
 void WifiMac::close() {
   if (!open_) return;
+  // WifiSta::shutdown() queues a deauth and closes at once. Serve the MAC from
+  // here as well, in case the caller's own priority masks its interrupt.
+  for (uint32_t waited_us = 0U;
+       waited_us < kCloseFlushUs &&
+       (tx_in_flight_.load(std::memory_order_acquire) || !tx_ring_.empty());
+       waited_us += kCloseFlushStepUs) {
+    platform::delay_us(kCloseFlushStepUs);
+    irq::with_ceiling(irq_priority_, [this]() { on_irq(); });
+  }
   irq::disable(ETS_WIFI_MAC_INTR_SOURCE);
   mmio::write(kMacIntEnableReg, 0U);
   mmio::clear_bits(kRxCtrlReg, kRxEnableBit);

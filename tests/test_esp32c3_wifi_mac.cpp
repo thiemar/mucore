@@ -80,6 +80,9 @@ struct Model {
   // TX slot 4.
   bool tx_active = false;
   uint32_t tx_starts = 0U;
+  uint32_t tx_acked = 0U;
+  uint64_t tx_auto_done_us = 0U;  // if set, ACK every frame this long after
+  uint64_t tx_start_us = 0U;      // it starts, as seen by an interrupt poll
   size_t tx_len = 0U;
   uint8_t tx_frame[2048]{};
 };
@@ -135,6 +138,7 @@ void tx_finish(bool acked) {
   CHECK(g_hw.tx_active);
   g_hw.tx_active = false;
   if (acked) {
+    g_hw.tx_acked++;
     reg(kTxDoneStatus) |= 1U;
     reg(kTxPmd) = 0U;
     raise_irq(kTxDoneIrq);
@@ -285,6 +289,29 @@ void test_tx_stall_recovers() {
   mac.close();
 }
 
+// close() lets the frames queued before it reach the air. WifiSta::shutdown()
+// relies on this to tell the AP that we are leaving.
+void test_close_sends_queued_frames() {
+  for (const bool irq_masked : {false, true}) {
+    WifiMac& mac = fresh_mac();
+    g_hw.tx_auto_done_us = 400U;
+    CHECK(send(mac, 1U));
+    CHECK(send(mac, 2U));
+    if (irq_masked) g_hw.irq_enabled = false;
+    mac.close();
+    CHECK(g_hw.tx_acked == 2U);
+    CHECK(g_hw.tx_frame[39] == 2U);
+  }
+
+  // With a dead channel it gives up after 20 ms.
+  WifiMac& mac = fresh_mac();
+  CHECK(send(mac, 1U));
+  const uint64_t start = mucore::platform::time_us();
+  mac.close();
+  CHECK(!mac.is_open());
+  CHECK(mucore::platform::time_us() - start < 21000U);
+}
+
 // A frame larger than one DMA buffer, which anyone on the channel can send. If
 // the DMA spreads it over descriptors, its first one never gets EOF; if the DMA
 // cuts it off instead, what is left is not a frame either.
@@ -347,6 +374,16 @@ namespace mucore::mmio {
 
 uint32_t read(uint32_t addr) {
   switch (addr) {
+    case kIntStatus:
+      if (g_hw.tx_active && g_hw.tx_auto_done_us != 0U &&
+          mucore::platform::time_us() - g_hw.tx_start_us >=
+              g_hw.tx_auto_done_us) {
+        const bool enabled = g_hw.irq_enabled;
+        g_hw.irq_enabled = false;  // already looking
+        tx_finish(true);
+        g_hw.irq_enabled = enabled;
+      }
+      return reg(addr);
     case kRxNext:
       return g_hw.rx_cur;
     case kRxLast:
@@ -388,6 +425,7 @@ void write(uint32_t addr, uint32_t val) {
         std::memcpy(g_hw.tx_frame, from_bus<const uint8_t>(d->buf),
                     g_hw.tx_len);
         g_hw.tx_starts++;
+        g_hw.tx_start_us = mucore::platform::time_us();
       }
       break;
     default:
@@ -426,6 +464,7 @@ int main() {
   test_tx_in_order();
   test_tx_retries_until_acked();
   test_tx_stall_recovers();
+  test_close_sends_queued_frames();
   test_oversized_rx_frame_is_dropped();
   test_rx_stall_recovers();
   return test::result();

@@ -29,6 +29,7 @@ class WifiMac : public hal::WifiMac {
                    uint8_t irq_priority = irq::prio_device);
 
   bool open(const uint8_t mac_addr[6]) override;
+  // Waits up to 20 ms for frames already queued to be sent, then powers down.
   void close() override;
   bool is_open() const override { return open_; }
 
