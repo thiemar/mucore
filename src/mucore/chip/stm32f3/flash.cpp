@@ -37,7 +37,8 @@ InternalFlash::InternalFlash(uint32_t base_addr, size_t page_count)
 
 bool InternalFlash::read(size_t page, size_t offset, uint8_t* out,
                          size_t n) const {
-  if (page >= pages_ || offset + n > page_size()) return false;
+  if (page >= pages_ || offset > page_size() || n > page_size() - offset)
+    return false;
   const auto* src = reinterpret_cast<const uint8_t*>(
       base_addr_ + page * page_size() + offset);
   std::memcpy(out, src, n);
@@ -62,7 +63,8 @@ bool InternalFlash::erase_page(size_t page) {
 
 bool InternalFlash::program(size_t page, size_t offset, const uint8_t* data,
                             size_t n) {
-  if (page >= pages_ || (offset & 1U) != 0U || offset + n > page_size())
+  if (page >= pages_ || (offset & 1U) != 0U || offset > page_size() ||
+      n > page_size() - offset)
     return false;
   if (!wait_ready() || !unlock()) return false;
 
