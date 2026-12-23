@@ -88,9 +88,11 @@ cmake --build build/sns001-r1
 | `stm32f3` | STM32F302x8 | 72 MHz, bxCAN, parameters in the top two flash pages |
 | `stm32f4` | STM32F446xx | 168 MHz, bxCAN, parameters in sectors 1 and 2 with the application from sector 3 |
 | `stm32g4` | STM32G431xx | 170 MHz, parameters in the top two flash pages; µcore has no FDCAN driver for this family, so the application starts without a CAN bus |
-| `stm32h7` | STM32H743xx | 480 MHz, polled FDCAN1; µcore has no internal flash driver for this family, so parameters keep their defaults |
+| `stm32h7` | STM32H743xx | 480 MHz, FDCAN1; µcore has no internal flash driver for this family, so parameters keep their defaults |
 
 `python3 tests/run_chip_drivers.py` compiles each family's drivers for every supported device.
+
+**Smaller images.** The generated presets build with `-Os`. `cmake -B` without a build type, as above, uses `-O2` and debug information; add `-DCMAKE_BUILD_TYPE=MinSizeRel` for the smaller code. On STM32, `-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON` turns on link-time optimisation and saves another 1.2 to 2.2 KB in the scaffold application. It passes the QEMU runtime tests but has not been tried on a board. It does not build for the GD32E230.
 
 ### 3. Build a GD32E230 application
 
