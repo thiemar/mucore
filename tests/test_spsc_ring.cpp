@@ -1,4 +1,5 @@
 #include <cstdint>
+#include <deque>
 
 #include "check.hpp"
 #include "mucore/core/isr_mailbox.hpp"
@@ -129,6 +130,40 @@ void test_byte_ring_wraparound_and_edges() {
   CHECK(blk.empty());
 }
 
+// Random writes and reads against a plain queue, over many wraparounds.
+void test_byte_ring_matches_a_queue() {
+  mucore::ByteRing<32> ring;
+  std::deque<uint8_t> model;
+  uint32_t dropped = 0;
+  uint32_t random = 1;
+  uint8_t next = 0;
+  bool match = true;
+  for (int i = 0; i < 20000; i++) {
+    random = random * 1664525U + 1013904223U;
+    const size_t n = (random >> 16) % 40U;
+    uint8_t bytes[40]{};
+    if ((random >> 31) != 0U) {
+      for (uint8_t& b : bytes) b = next++;
+      const size_t room = ring.capacity() - model.size();
+      const size_t fits = n < room ? n : room;
+      if (fits < n) dropped++;  // a short write counts as one
+      match = match && ring.write(bytes, n) == fits;
+      for (size_t k = 0; k < fits; k++) model.push_back(bytes[k]);
+    } else {
+      const size_t ready = n < model.size() ? n : model.size();
+      match = match && ring.read(bytes, n) == ready;
+      for (size_t k = 0; k < ready; k++) {
+        match = match && bytes[k] == model.front();
+        model.pop_front();
+      }
+    }
+    match =
+        match && ring.size() == model.size() && ring.dropped_bytes() == dropped;
+  }
+  CHECK(match);
+  CHECK(dropped > 100U);
+}
+
 // A value whose copy can be interrupted between its two halves.
 struct Pair {
   uint32_t a = 0;
@@ -177,6 +212,7 @@ void test_isr_mailbox() {
 int main() {
   test_spsc_basic_and_wraparound();
   test_byte_ring_wraparound_and_edges();
+  test_byte_ring_matches_a_queue();
   test_isr_mailbox();
   return test::result();
 }
