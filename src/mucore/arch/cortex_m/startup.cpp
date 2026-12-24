@@ -35,6 +35,20 @@ void zero(uint32_t* dst, const uint32_t* end) {
 }
 
 #if (__CORTEX_M == 7)
+// GCC makes calls to memcpy() and memset() of the loops above, and an
+// application may have put both in ITCM. So ITCM is filled before them, by a
+// loop that stays one: its accesses are volatile.
+void fill_itcm() {
+  const volatile uint32_t* src = &_sitcm;
+  for (volatile uint32_t* dst = &_stext_itcm; dst < &_etext_itcm; dst++) {
+    *dst = *src++;
+  }
+  __DSB();
+  __ISB();
+}
+#endif
+
+#if (__CORTEX_M == 7)
 // Mark the .dma section as Normal, Non-cacheable, Shareable so DMA/IDMA
 // buffers require no explicit cache maintenance.
 void mpu_dma_region() {
@@ -64,11 +78,13 @@ extern "C" [[noreturn]] void Reset_Handler() {
   __DSB();
   __ISB();
 #endif
+#if (__CORTEX_M == 7)
+  fill_itcm();
+#endif
   copy(&_sdata, &_edata, &_sidata);
   zero(&_sbss, &_ebss);
 #if (__CORTEX_M == 7)
   zero(&_sbss_axi, &_ebss_axi);
-  copy(&_stext_itcm, &_etext_itcm, &_sitcm);
 #endif
 
   mucore::fault::check_previous();

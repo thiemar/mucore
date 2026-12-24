@@ -15,6 +15,7 @@ Shared Cortex-M embedded firmware platform, HAL, build system, verification tool
   - Deterministic host stand-in (`mucore::host`) with `MemoryFlash` and simulated clock/scheduler for ASan+UBSan unit tests
 - **Cortex-M architecture & STM32 chip drivers (`mucore::arch`, `mucore::stm32f3`, `mucore::stm32f4`, `mucore::stm32g4`, `mucore::stm32h7`)**:
   - Cortex-M4F and Cortex-M7 startup (incl. M7 MPU non-cacheable DMA region, ITCM/AXI init, I/D-Cache enable), RAM vector table (`mucore::irq`, `with_ceiling`), `.noinit` fault capture (`mucore::fault`), `_sbrk` heap guard
+  - Code in ITCM on the STM32H7: `.itcm_text` as a section attribute, or `ITCM_TEXT` of `mucore_add_firmware` for library code and for inline functions under LTO, which drops the attribute
   - Shared bxCAN core (`mucore/chip/stm32_common/bxcan_core.hpp`) used by both `stm32f3` and `stm32f4` (hardware acceptance filters, standard+extended+remote frames, normal/listen-only/loopback modes, optional transceiver silent pin, TX timestamps, `ABOM`, `TXFP`, status flags)
   - Full bare-metal drivers for STM32F3 (`CAN`, `SPI`, `USART`, `TIM2`+1PPS, `TIM6`, `IWDG`, flash), STM32F4 (`CAN1`, `SPI`, `TIM7`, `IWDG`, flash), STM32G4 (`SPI`, `USART`/`LPUART`, `USB FS` TinyUSB, `EXTI`, `TIM7`, `IWDG`, flash), and STM32H7 (`FDCAN` with bus-off recovery, `SPI`, `I2C`, `SDMMC` IDMA, `USB OTG` TinyUSB, debug `USART`, `TIM7`)
 - **µBL bootloader integration (`mucore::mubl`)**:
