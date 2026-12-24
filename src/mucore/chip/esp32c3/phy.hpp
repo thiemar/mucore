@@ -11,6 +11,9 @@ namespace mucore::esp32c3::phy {
 // Power up the Wi-Fi/modem domain, run or load RF calibration (optionally
 // persisted in `cal_flash` page 0), and enable USB-safe BBPLL operation.
 // `max_tx_power_qdbm` caps TX power in 0.25 dBm steps (default 80 = 20 dBm).
+// The first call after a reset sets the cap. A later one, after deinit(),
+// restores the PHY without using `cal_flash`, and returns false if the cap is a
+// different one.
 bool init(hal::FlashStorage* cal_flash = nullptr,
           int8_t max_tx_power_qdbm = 80);
 

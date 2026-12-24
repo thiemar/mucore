@@ -20,6 +20,7 @@ mucore_add_esp32c3_driver_test(test_esp32c3_usb_serial test_esp32c3_usb_serial.c
     "${_esp32c3_dir}/usb_serial_jtag.cpp")
 mucore_add_esp32c3_driver_test(test_esp32c3_wifi_mac test_esp32c3_wifi_mac.cpp
     "${_esp32c3_dir}/wifi_mac.cpp")
+mucore_add_esp32c3_driver_test(test_esp32c3_phy test_esp32c3_phy.cpp "${_esp32c3_dir}/phy.cpp")
 mucore_add_esp32c3_driver_test(test_esp32c3_aes test_esp32c3_aes.cpp "${_esp32c3_dir}/aes.cpp")
 # The chip's own build of the cryptography, which uses that AES driver.
 target_sources(test_esp32c3_aes PRIVATE "${_esp32c3_dir}/../../wifi/crypto.cpp")
