@@ -96,7 +96,7 @@ class WifiMac : public hal::WifiMac {
   void restart_rx_dma();
   void check_rx_stall();
   void reload_rx_descriptors();
-  uint8_t rx_desc_at(uint32_t bus_addr) const;
+  uint8_t rx_desc_at(uint32_t pointer_reg) const;
   uint8_t find_rx_frame_end() const;
   size_t rx_mpdu_len(uint8_t index);
   uint8_t take_rx_head();

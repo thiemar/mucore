@@ -71,9 +71,16 @@ struct Model {
   mucore::irq::Handler isr = nullptr;
   bool irq_enabled = false;
 
-  // RX DMA: the descriptor that takes the next frame, or 0 once the chain has
-  // run out. It then stays idle until RX_DESCR_BASE is rewritten.
+  // RX DMA, as measured on an ESP32-C3 v0.4: the descriptor that takes the next
+  // frame, or 0 once the chain has run out. Only then does a reload take
+  // RX_DESCR_BASE. If the chain runs out in the middle of a frame, the DMA
+  // waits at the last descriptor, and RX_DESCR_NEXT stays at the frame's first.
+  // A reload that finds the chain longer finishes the frame; those that came in
+  // the meantime are lost.
   uint32_t rx_cur = 0U;
+  uint32_t rx_wait_start = 0U;  // the waiting frame's first descriptor, or 0
+  size_t rx_wait_left = 0U;
+  uint8_t rx_wait_fill = 0U;
   uint32_t rx_last = 0U;
   bool rx_base_written = false;
 
@@ -100,38 +107,70 @@ void raise_irq(uint32_t cause) {
   if (g_hw.irq_enabled && g_hw.isr != nullptr) g_hw.isr();
 }
 
+// Write `left` bytes of a frame from the current descriptor on. Returns false
+// if the chain ran out first.
+bool rx_write(size_t left, uint8_t fill, bool chain) {
+  const uint32_t start =
+      g_hw.rx_wait_start != 0U ? g_hw.rx_wait_start : g_hw.rx_cur;
+  for (;;) {
+    Desc* d = from_bus<Desc>(g_hw.rx_cur);
+    CHECK((d->flags & kDescOwner) != 0U);
+    const size_t cap = d->flags & 0xFFFU;
+    const size_t n = left < cap ? left : cap;
+    left -= n;
+    const bool end = left == 0U || !chain;
+    std::memset(from_bus<uint8_t>(d->buf), fill, n);
+    d->flags = static_cast<uint32_t>(cap | (n << 12)) | kDescOwner |
+               (end ? kDescEof : 0U);
+    if (end) {
+      g_hw.rx_last = g_hw.rx_cur;
+      g_hw.rx_cur = d->next;
+      g_hw.rx_wait_start = 0U;
+      return true;
+    }
+    if (d->next == 0U) {
+      g_hw.rx_wait_start = start;
+      g_hw.rx_wait_left = left;
+      g_hw.rx_wait_fill = fill;
+      return false;
+    }
+    g_hw.rx_cur = d->next;
+  }
+}
+
+// RX_CTRL's reload bit.
+void rx_reload() {
+  if (g_hw.rx_wait_start != 0U) {
+    const uint32_t next = from_bus<const Desc>(g_hw.rx_cur)->next;
+    if (next != 0U) {
+      g_hw.rx_cur = next;
+      if (rx_write(g_hw.rx_wait_left, g_hw.rx_wait_fill, true)) {
+        reg(kIntStatus) |= kRxIrq;
+      }
+    }
+  } else if (g_hw.rx_cur == 0U && g_hw.rx_base_written) {
+    g_hw.rx_cur = reg(kRxBase);
+  }
+  g_hw.rx_base_written = false;
+}
+
 // Receive one MPDU of `len` bytes, each `fill`. `chain` selects how the DMA
 // treats a frame larger than one buffer: spread over several descriptors with
 // EOF on the last, or cut off at the first with EOF there. `rx_state` other
 // than 0 is a reception error.
 bool rx_frame(size_t len, uint8_t fill, bool chain = true, bool irq = true,
               uint8_t rx_state = 0U) {
-  const size_t padded = kRxHeaderBytes + ((len + 3U) & ~size_t{3});
-  size_t left = padded;
-  bool first = true;
-  while (left > 0U) {
-    if (g_hw.rx_cur == 0U || (reg(kRxCtrl) & (1U << 31)) == 0U) return false;
-    Desc* d = from_bus<Desc>(g_hw.rx_cur);
-    CHECK((d->flags & kDescOwner) != 0U);
-    uint8_t* buf = from_bus<uint8_t>(d->buf);
-    const size_t cap = d->flags & 0xFFFU;
-    const size_t n = left < cap ? left : cap;
-    left -= n;
-    const bool end = left == 0U || !chain;
-    std::memset(buf, fill, n);
-    if (first) {
-      const uint32_t sig_len = static_cast<uint32_t>(len + 4U) |
-                               (static_cast<uint32_t>(rx_state) << 24);
-      std::memset(buf, 0, kRxHeaderBytes);
-      std::memcpy(buf + 44U, &sig_len, sizeof(sig_len));
-      first = false;
-    }
-    d->flags = static_cast<uint32_t>(cap | (n << 12)) | kDescOwner |
-               (end ? kDescEof : 0U);
-    g_hw.rx_last = g_hw.rx_cur;
-    g_hw.rx_cur = d->next;
-    if (end) break;
+  if (g_hw.rx_cur == 0U || g_hw.rx_wait_start != 0U ||
+      (reg(kRxCtrl) & (1U << 31)) == 0U) {
+    return false;
   }
+  uint8_t* head = from_bus<uint8_t>(from_bus<const Desc>(g_hw.rx_cur)->buf);
+  const size_t padded = kRxHeaderBytes + ((len + 3U) & ~size_t{3});
+  if (!rx_write(padded, fill, chain)) return false;
+  const uint32_t sig_len =
+      static_cast<uint32_t>(len + 4U) | (static_cast<uint32_t>(rx_state) << 24);
+  std::memset(head, 0, kRxHeaderBytes);
+  std::memcpy(head + 44U, &sig_len, sizeof(sig_len));
   if (irq) raise_irq(kRxIrq);
   return true;
 }
@@ -409,21 +448,28 @@ void test_oversized_rx_frame_is_dropped() {
   }
 }
 
-// A frame that uses up the whole chain before it ends leaves no EOF anywhere.
-// poll() notices that nothing arrives any more and rebuilds the chain.
+// A frame that finds too few free descriptors leaves no EOF anywhere until
+// receive() returns some. Rebuilding the chain in the meantime does no harm.
 void test_rx_stall_recovers() {
   WifiMac& mac = fresh_mac();
-  CHECK(!rx_frame(WifiMac::kRxDmaCount * WifiMac::kRxDmaBufBytes, 0xEEU));
-  raise_irq(kRxIrq);
-  CHECK(!rx_frame(100U, 0x01U));
-  mucore::host::advance_us(1900000ULL);
-  mac.poll();
-  CHECK(!rx_frame(100U, 0x01U));
-  mucore::host::advance_us(200000ULL);
-  mac.poll();
-  for (unsigned i = 0; i < 20U; i++) {
-    CHECK(rx_frame(100U + i, 0x02U));
-    CHECK(receive(mac) == 100U + i);
+  for (const bool restart : {false, true}) {
+    const uint32_t dropped = mac.rx_dropped();
+    const unsigned held = WifiMac::kRxDmaCount - WifiMac::kRxDmaReserve;
+    for (unsigned i = 0; i < held; i++) CHECK(rx_frame(100U + i, 0x01U));
+    CHECK(!rx_frame(4000U, 0xEEU));
+    CHECK(!rx_frame(100U, 0x01U));
+    if (restart) {
+      mucore::host::advance_us(2100000ULL);
+      mac.poll();
+    }
+    for (unsigned i = 0; i < held; i++) CHECK(receive(mac) == 100U + i);
+    raise_irq(0U);  // the end of the long frame
+    CHECK(mac.rx_dropped() == dropped + 1U);
+    for (unsigned i = 0; i < 20U; i++) {
+      CHECK(rx_frame(100U + i, 0x02U));
+      CHECK(receive(mac) == 100U + i);
+    }
+    CHECK(mac.rx_dropped() == dropped + 1U);
   }
 
   // Frames whose interrupt was lost are delivered, not thrown away.
@@ -439,6 +485,61 @@ void test_rx_stall_recovers() {
   }
   CHECK(rx_frame(300U, 0x04U));
   CHECK(receive(mac) == 300U);
+  mac.close();
+}
+
+// Leave the channel quiet until poll() rebuilds the chain, then expect every
+// frame that follows, for more than one round of the chain.
+void check_quiet_then_receive(WifiMac& mac) {
+  const uint32_t dropped = mac.rx_dropped();
+  mucore::host::advance_us(2100000ULL);
+  mac.poll();
+  for (unsigned i = 0; i < 2U * WifiMac::kRxDmaCount; i++) {
+    CHECK(rx_frame(100U + i, 0x05U));
+    CHECK(receive(mac) == 100U + i);
+  }
+  CHECK(mac.rx_dropped() == dropped);
+}
+
+// The DMA does not go back to the start of a chain that is rebuilt while it has
+// descriptors left, wherever in the chain it is.
+void test_rx_restart_on_quiet_channel() {
+  for (unsigned taken = 0; taken <= WifiMac::kRxDmaCount; taken++) {
+    WifiMac& mac = fresh_mac();
+    for (unsigned i = 0; i < taken; i++) {
+      CHECK(rx_frame(60U, 0x01U));
+      CHECK(receive(mac) == 60U);
+    }
+    check_quiet_then_receive(mac);
+    mac.close();
+  }
+
+  // Noise goes back to the chain at once, ahead of the frames that receive()
+  // has yet to take, so the chain is no longer in the order of the array.
+  WifiMac& mac = fresh_mac();
+  for (unsigned round = 0; round < 5U; round++) {
+    CHECK(rx_frame(60U, 0x01U));
+    CHECK(rx_frame(61U, 0x02U, true, true, 0x41U));
+    CHECK(rx_frame(62U, 0x03U));
+    CHECK(receive(mac) == 60U);
+    CHECK(receive(mac) == 62U);
+    check_quiet_then_receive(mac);
+  }
+
+  // The same while receive() still holds some of the buffers.
+  CHECK(rx_frame(63U, 0x04U));
+  CHECK(rx_frame(64U, 0x05U));
+  mucore::host::advance_us(2100000ULL);
+  mac.poll();
+  CHECK(rx_frame(65U, 0x06U));
+  for (const size_t len : {63U, 64U, 65U}) CHECK(receive(mac) == len);
+  check_quiet_then_receive(mac);
+
+  // After a reopen the DMA starts from nothing.
+  const uint8_t addr[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
+  mac.close();
+  CHECK(mac.open(addr));
+  check_quiet_then_receive(mac);
   mac.close();
 }
 
@@ -459,7 +560,8 @@ uint32_t read(uint32_t addr) {
       }
       return reg(addr);
     case kRxNext:
-      return g_hw.rx_cur;
+      return (g_hw.rx_wait_start != 0U ? g_hw.rx_wait_start : g_hw.rx_cur) &
+             0x000FFFFFU;
     case kRxLast:
       return g_hw.rx_last & 0x000FFFFFU;
     case kDmaAddrHigh:
@@ -485,10 +587,7 @@ void write(uint32_t addr, uint32_t val) {
       g_hw.rx_base_written = true;
       break;
     case kRxCtrl:
-      if ((val & 1U) != 0U && g_hw.rx_base_written) {
-        g_hw.rx_cur = reg(kRxBase);
-        g_hw.rx_base_written = false;
-      }
+      if ((val & 1U) != 0U) rx_reload();
       val &= ~1U;  // the reload bit clears itself
       break;
     case kTxPlcp0:
@@ -523,7 +622,11 @@ void disable(int) { g_hw.irq_enabled = false; }
 namespace mucore::esp32c3::phy {
 
 bool init(hal::FlashStorage*, int8_t) { return true; }
-void deinit() {}
+void deinit() {  // the MAC loses its power, and with it its place in the chain
+  g_hw.rx_cur = 0U;
+  g_hw.rx_last = 0U;
+  g_hw.rx_wait_start = 0U;
+}
 bool set_channel(uint8_t, uint8_t) { return true; }
 void track_pll() {}
 void tx_pwctrl_step() {}
@@ -542,5 +645,6 @@ int main() {
   test_close_sends_queued_frames();
   test_oversized_rx_frame_is_dropped();
   test_rx_stall_recovers();
+  test_rx_restart_on_quiet_channel();
   return test::result();
 }
