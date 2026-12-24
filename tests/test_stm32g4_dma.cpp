@@ -24,6 +24,7 @@ const Pin mosi = {GPIOA, 7, 5};
 const Pin cs_a = {GPIOA, 4, 0};
 const Pin cs_b = {GPIOA, 3, 0};
 constexpr uint8_t isr_priority = 3;
+constexpr uint8_t reader_priority = 5;
 constexpr unsigned task_priority = 6;
 
 class Rng {
@@ -336,6 +337,56 @@ void test_uart_rx_overrun() {
   }
 }
 
+// A reader of a higher priority than the one that changes the rate, which runs
+// again and again meanwhile.
+struct Reader {
+  DmaUart* uart = nullptr;
+  bool stop = false;
+  std::vector<uint8_t> got;
+} reader;
+void reader_isr() {
+  if (reader.stop) return;
+  uint8_t buf[600];
+  const size_t n = reader.uart->read(buf, sizeof(buf));
+  reader.got.insert(reader.got.end(), buf, buf + n);
+  NVIC_SetPendingIRQ(TIM7_DAC_IRQn);
+}
+
+void test_uart_set_baud_under_reader() {
+  Rng rng(10);
+  DmaUart& uart = make_uart(10);
+  reader.uart = &uart;
+  mucore::irq::attach(TIM7_DAC_IRQn, reader_isr, reader_priority);
+  uint8_t buf[600]{};
+  uint32_t total = 0;
+  for (int i = 0; i < 400; i++) {
+    vary_timing(rng);
+    // It gets bytes from before the change and from after it, each in order,
+    // and only what came between is missing.
+    const std::vector<uint8_t> old = random_bytes(rng, 1U + rng() % 500U);
+    model::state.uart_in.assign(old.begin(), old.end());
+    model::run(rng() % 4000U);
+    reader.got.clear();
+    reader.stop = false;
+    CHECK(uart.write(buf, rng() % 4U) < 4U);
+    NVIC_SetPendingIRQ(TIM7_DAC_IRQn);
+    CHECK(uart.set_baud(i % 2 == 0 ? 115200U : 921600U));
+    reader.stop = true;
+    model::state.uart_in.clear();
+    model::run(40);
+    CHECK(reader.got.size() <= old.size());
+    const auto gap = std::mismatch(reader.got.begin(), reader.got.end(),
+                                   old.begin(), old.end());
+    CHECK(gap.first == reader.got.end() ||
+          std::search(gap.second, old.end(), gap.first, reader.got.end()) !=
+              old.end());
+    total += static_cast<uint32_t>(reader.got.size());
+    (void)uart.read(buf, sizeof(buf));
+  }
+  CHECK(total > 10000U);
+  CHECK(uart.rx_overruns() == 0);
+}
+
 void test_uart_set_baud() {
   Rng rng(8);
   DmaUart& uart = make_uart(8);
@@ -440,6 +491,7 @@ int main() {
   test_uart_rx();
   test_uart_rx_overrun();
   test_uart_set_baud();
+  test_uart_set_baud_under_reader();
   test_uart_errors();
   test_ring_position();
   test_exti_lines();
