@@ -1,0 +1,57 @@
+// ESP32-C3 hardware AES-128 block encryption accelerator (0x6003A000).
+#include <cstdint>
+#include <cstring>
+
+#include "mucore/arch/riscv32/mmio.hpp"
+#include "mucore/chip/esp32c3/peripherals.hpp"
+#include "soc/hwcrypto_reg.h"
+#include "soc/system_reg.h"
+
+namespace mucore::esp32c3::aes {
+
+namespace {
+
+bool g_aes_clocked = false;
+
+void ensure_init() {
+  if (g_aes_clocked) return;
+  mmio::set_bits(SYSTEM_PERIP_CLK_EN1_REG, SYSTEM_CRYPTO_AES_CLK_EN);
+  mmio::set_bits(SYSTEM_PERIP_RST_EN1_REG, SYSTEM_CRYPTO_AES_RST);
+  mmio::clear_bits(SYSTEM_PERIP_RST_EN1_REG, SYSTEM_CRYPTO_AES_RST);
+  // ESP32-C3 TRM / aes_ll.h: Digital Signature reset must also be cleared,
+  // otherwise the AES block remains held in reset.
+  mmio::clear_bits(SYSTEM_PERIP_RST_EN1_REG, SYSTEM_CRYPTO_DS_RST);
+  mmio::write(AES_DMA_ENABLE_REG, 0U);
+  g_aes_clocked = true;
+}
+
+}  // namespace
+
+void encrypt_block_128(const uint8_t key[16], const uint8_t in[16],
+                       uint8_t out[16]) {
+  ensure_init();
+  mmio::write(AES_DMA_ENABLE_REG, 0U);
+  mmio::write(AES_MODE_REG, 0U);  // 0 = AES-128 encrypt
+
+  for (uint32_t i = 0; i < 4U; i++) {
+    uint32_t w = 0;
+    std::memcpy(&w, key + i * 4U, 4U);
+    mmio::write(AES_KEY_BASE + i * 4U, w);
+  }
+  for (uint32_t i = 0; i < 4U; i++) {
+    uint32_t w = 0;
+    std::memcpy(&w, in + i * 4U, 4U);
+    mmio::write(AES_TEXT_IN_BASE + i * 4U, w);
+  }
+
+  mmio::write(AES_TRIGGER_REG, 1U);
+  while (mmio::read(AES_STATE_REG) != AES_STATE_IDLE) {
+  }
+
+  for (uint32_t i = 0; i < 4U; i++) {
+    const uint32_t w = mmio::read(AES_TEXT_OUT_BASE + i * 4U);
+    std::memcpy(out + i * 4U, &w, 4U);
+  }
+}
+
+}  // namespace mucore::esp32c3::aes

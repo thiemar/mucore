@@ -29,6 +29,17 @@ if(NOT CMAKE_CROSSCOMPILING)
                            $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
     target_compile_options(mucore_core PRIVATE ${MUCORE_HOST_SANITIZERS})
     add_library(mucore::host ALIAS mucore_host)
+
+    # Portable zero-heap 802.11g/n WPA2-PSK Wi-Fi stack for host testing.
+    add_library(mucore_wifi STATIC
+        "${MUCORE_ROOT}/src/mucore/wifi/crypto.cpp"
+        "${MUCORE_ROOT}/src/mucore/wifi/frame.cpp"
+        "${MUCORE_ROOT}/src/mucore/wifi/sta.cpp"
+    )
+    target_link_libraries(mucore_wifi PUBLIC mucore_core)
+    target_compile_options(mucore_wifi PRIVATE ${MUCORE_WARNINGS} ${MUCORE_HOST_SANITIZERS}
+                           $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+    add_library(mucore::wifi ALIAS mucore_wifi)
 endif()
 
 include("${MUCORE_ROOT}/cmake/firmware.cmake")

@@ -1,0 +1,15 @@
+# {{PROJECT_NAME}}
+
+Standalone GD32E230 firmware built with [µcore]({{MUCORE_URL}}). The initial board is `{{BOARD_SLUG}}` (`{{MCU_DEFINE}}`). Its identity and flash and SRAM sizes are defined in `boards/{{BOARD_SLUG}}/mubl/board.h`. The board starts on the internal 8 MHz oscillator and leaves application pins unconfigured.
+
+## Build
+
+```sh
+cmake --preset host
+cmake --build --preset host
+ctest --preset host
+cmake --preset {{BOARD_SLUG}}
+cmake --build --preset {{BOARD_SLUG}}
+```
+
+The target preset produces a standalone ELF, BIN and Intel HEX in `build/{{BOARD_SLUG}}/`. The vector table starts at the application flash origin.

@@ -9,7 +9,7 @@ description: Initialize and verify a new bare-metal Cortex-M firmware repository
 
 Before scaffolding, confirm with the user:
 1. **Project name** (e.g. `barometer`, `powermon`) and repository location.
-2. **Board slug** (e.g. `baro001-r1`), **MCU family & CMSIS define** (`stm32f3` / `STM32F302x8`, `stm32f4` / `STM32F446xx`, `stm32g4` / `STM32G431xx`, or `stm32h7` / `STM32H743xx`), and clock source (HSE crystal vs. active oscillator bypass, frequency).
+2. **Board slug** (e.g. `baro001-r1`), **MCU family & CMSIS define** (`stm32f3` / `STM32F302x8`, `stm32f4` / `STM32F446xx`, `stm32g4` / `STM32G431xx`, `stm32h7` / `STM32H743xx`, or `gd32e230` / `GD32E230F4`), and clock source. The GD32E230 port uses the internal 8 MHz oscillator.
 3. **DroneCAN / µBL identity**: `MUBL_BOARD_NAME` (e.g. `com.thiemar.baro-v1`), numeric `MUBL_BOARD_ID`, and flash map (bootloader size, app size, config pages).
 4. **Peripherals & pinout** directly from the schematic/BOM (never guess pin assignments).
 
@@ -47,5 +47,6 @@ Before scaffolding, confirm with the user:
        -D<PROJECT_UPPER>_BOARD=<board-slug>
    cmake --build build/<board-slug>
    ```
-   Confirm `check_float_only.py`, `check_fault_vectors.py`, `check_firmware.py`, and µBL size limits all pass.
+   GD32E230 projects start with a standalone preset. A firmware project can add its own µBL board definition and select the `mubl` layout in a project preset.
+   For µBL boards, confirm `check_float_only.py`, `check_fault_vectors.py`, `check_firmware.py`, and µBL size limits all pass.
 6. **Add domain logic** using the `add-board-and-driver` and `dronecan-node` skills.

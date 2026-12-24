@@ -52,6 +52,14 @@ mucore_try_recover_guarded_fault(uint32_t* frame, uint32_t type) {
   if (frame == nullptr || g_guard_active == 0U) {
     return 0U;
   }
+  const uintptr_t pc = static_cast<uintptr_t>(frame[6]) & ~uintptr_t{1U};
+  const uintptr_t lo =
+      reinterpret_cast<uintptr_t>(mucore_guarded_load_start) & ~uintptr_t{1U};
+#if (__CORTEX_M == 23)
+  // Baseline has no configurable fault status. Only the exact guarded load
+  // can recover, and only from a synchronous HardFault on that instruction.
+  if (type != 3U || pc != lo) return 0U;
+#else
   const uint32_t cfsr = SCB->CFSR;
   const uint32_t bus_err_mask =
       SCB_CFSR_PRECISERR_Msk | SCB_CFSR_IMPRECISERR_Msk;
@@ -61,9 +69,6 @@ mucore_try_recover_guarded_fault(uint32_t* frame, uint32_t type) {
   if (type == 3U && (SCB->HFSR & SCB_HFSR_FORCED_Msk) == 0U) {
     return 0U;
   }
-  const uintptr_t pc = static_cast<uintptr_t>(frame[6]) & ~uintptr_t{1U};
-  const uintptr_t lo =
-      reinterpret_cast<uintptr_t>(mucore_guarded_load_start) & ~uintptr_t{1U};
   const uintptr_t hi =
       reinterpret_cast<uintptr_t>(mucore_guarded_load_end) & ~uintptr_t{1U};
   if (pc < lo || pc > hi) {
@@ -73,6 +78,7 @@ mucore_try_recover_guarded_fault(uint32_t* frame, uint32_t type) {
   if (type == 3U) {
     SCB->HFSR = SCB_HFSR_FORCED_Msk;
   }
+#endif
   g_guard_faulted = 1U;
   frame[6] = static_cast<uint32_t>(
       reinterpret_cast<uintptr_t>(mucore_guarded_load_recover) &
@@ -110,16 +116,68 @@ extern "C" [[noreturn]] __attribute__((used)) void fault_record(
   const uint32_t pc = frame != nullptr ? frame[6] : 0U;
   const uint32_t lr = frame != nullptr ? frame[5] : 0U;
   const uint32_t psr = frame != nullptr ? frame[7] : 0U;
-  retained = Record{magic_value, type,      pc,
-                    lr,          psr,       reinterpret_cast<uint32_t>(frame),
-                    SCB->CFSR,   SCB->HFSR, SCB->MMFAR,
-                    SCB->BFAR,   count};
+  retained =
+      Record{magic_value, type, pc, lr, psr,  reinterpret_cast<uint32_t>(frame),
+             0U,          0U,   0U, 0U, count};
+#if (__CORTEX_M != 23)
+  retained.cfsr = SCB->CFSR;
+  retained.hfsr = SCB->HFSR;
+  retained.mmfar = SCB->MMFAR;
+  retained.bfar = SCB->BFAR;
+#endif
   __DSB();
 #if (__CORTEX_M == 7)
   SCB_CleanDCache();
 #endif
   NVIC_SystemReset();
 }
+
+#if (__CORTEX_M == 23)
+extern "C" __attribute__((naked)) void hard_fault_entry() {
+  // M23 stacks an eight-word basic frame. Exception handlers always run on
+  // MSP, but the faulting context may have stacked its frame on PSP.
+  __asm volatile(
+      ".syntax unified\n"
+      "mov r1, lr\n"
+      "movs r2, #4\n"
+      "tst r1, r2\n"
+      "bne 1f\n"
+      "mrs r0, msp\n"
+      "b 2f\n"
+      "1: mrs r0, psp\n"
+      "2: ldr r2, =_ebss\n"
+      "cmp r0, r2\n"
+      "blo 3f\n"
+      "ldr r3, =_estack\n"
+      "mov r1, r3\n"
+      "subs r1, #32\n"
+      "cmp r0, r1\n"
+      "bhi 3f\n"
+      "movs r1, #3\n"
+      "tst r0, r1\n"
+      "bne 3f\n"
+      "mrs r1, msp\n"
+      "adds r2, #128\n"  // Reserve room for the C handler and recovery call.
+      "cmp r1, r2\n"
+      "blo 3f\n"
+      "cmp r1, r3\n"
+      "bhi 3f\n"
+      "mrs r1, ipsr\n"
+      "push {r0, lr}\n"
+      "bl mucore_try_recover_guarded_fault\n"
+      "cmp r0, #0\n"
+      "pop {r0, r2}\n"
+      "beq 4f\n"
+      "bx r2\n"  // EXC_RETURN. Leave the interrupted context's PRIMASK intact.
+      "3: ldr r2, =_estack\n"
+      "mov sp, r2\n"
+      "movs r0, #0\n"
+      "4: cpsid i\n"
+      "mrs r1, ipsr\n"
+      "bl fault_record\n"
+      ".ltorg\n");
+}
+#else
 
 #define MUCORE_FAULT_ENTRY(name, type)            \
   extern "C" __attribute__((naked)) void name() { \
@@ -188,6 +246,7 @@ MUCORE_RECOVERABLE_FAULT_ENTRY(hard_fault_entry, 3)
 MUCORE_FAULT_ENTRY(mem_manage_entry, 4)
 MUCORE_RECOVERABLE_FAULT_ENTRY(bus_fault_entry, 5)
 MUCORE_FAULT_ENTRY(usage_fault_entry, 6)
+#endif
 
 void check_previous() {
   if (retained.magic == magic_value && retained.type != 0U) {

@@ -15,6 +15,9 @@ struct HandoffInfo {
 };
 
 bool available();
+// Handoff accesses are skipped (read_handoff returns valid = false) on targets
+// whose handoff RAM is temporarily assigned to a DMA master that cannot be
+// quiesced (e.g., SG2002 TPU failing to drain).
 HandoffInfo read_handoff();
 void confirm();
 void request_bootloader(uint8_t link = 0);

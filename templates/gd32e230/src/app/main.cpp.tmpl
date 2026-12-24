@@ -1,0 +1,21 @@
+#include "board/board.hpp"
+#include "mucore/arch/cpu.hpp"
+#include "mucore/arch/irq.hpp"
+#include "mucore/core/scheduler.hpp"
+#include "mucore/hal/platform.hpp"
+#include "mucore/mubl/mubl.hpp"
+
+int main() {
+  {{PROJECT_IDENT}}::board::init();
+
+  auto& sched = mucore::sched::scheduler();
+  sched.reset();
+  sched.add({"watchdog", 100, mucore::irq::prio_tick,
+             mucore::sched::Deadline::hard, mucore::platform::watchdog_kick});
+  sched.start();
+  mucore::platform::watchdog_start(1000);
+  {{PROJECT_IDENT}}::board::start_tick();
+  mucore::mubl::confirm();
+
+  for (;;) mucore::arch::wait_for_interrupt();
+}
