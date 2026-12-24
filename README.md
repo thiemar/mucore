@@ -176,8 +176,8 @@ Hardware verification on a Sipeed LicheeRV Nano with L1 D-cache enabled on both 
 
 Current SG2002 limitations: peripheral drivers are limited to GPIO, USB CDC-ACM, watchdog, and
 TPU; `mucore.py init` does not yet scaffold SG2002 projects; and a full chip reset (such as a
-watchdog timeout) retrains DDR and clears `.noinit`, so it currently reports as `power-on` rather
-than an abnormal reset.
+watchdog timeout) retrains DDR, whose contents may or may not survive: it reports as `restart`
+if they do and as `power-on` if they do not, never as a watchdog reset.
 
 ### 6. Sync agent rules & skills into a consumer repo
 
