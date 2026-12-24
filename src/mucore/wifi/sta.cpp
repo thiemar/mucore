@@ -808,7 +808,10 @@ void WifiSta::handle_data_frame(const MacHeader& hdr, uint8_t* mpdu, size_t len,
   if (state_ != StaState::connected) return;
 
   EthSlot* const slot = eth_rx_.reserve();
-  if (slot == nullptr) return;
+  if (slot == nullptr) {
+    stats_.queue_drop++;
+    return;
+  }
   const size_t eth_len =
       llc_to_eth(hdr, body, llc_len, slot->data, sizeof(slot->data));
   if (eth_len == 0U) return;
@@ -840,9 +843,14 @@ void WifiSta::poll(uint64_t now_us) {
   if (!guard || !initialized_) return;
   mac_.poll();
 
-  // Drain all currently queued RX frames from the MAC.
+  // Take the received frames from the MAC. Once the queue for recv_eth() is
+  // full, leave the rest in the MAC's buffers until the caller has had a chance
+  // to read. If it read nothing since the last poll(), go on regardless: the
+  // link needs its beacons and key updates.
   hal::WifiRxMeta meta{};
+  const bool reading = eth_rx_.free() > 0U;
   for (int i = 0; i < 16; i++) {
+    if (reading && eth_rx_.free() == 0U) break;
     const size_t n = mac_.receive(rx_mpdu_buf_, sizeof(rx_mpdu_buf_), meta);
     if (n == 0U) break;
     handle_rx_frame(rx_mpdu_buf_, n, meta, now_us);

@@ -48,6 +48,7 @@ struct StaStats {
   uint32_t gtk_rotations = 0;
   uint32_t ptk_rekeys = 0;
   uint32_t reassembled = 0;  // frames put together from fragments
+  uint32_t queue_drop = 0;   // frames that recv_eth() was too late for
 };
 
 // Execution contexts (single core, priority-preemptive rate groups):

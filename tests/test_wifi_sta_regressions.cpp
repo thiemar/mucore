@@ -36,7 +36,7 @@ struct Frame {
   uint8_t data[mucore::hal::WifiMac::max_mpdu_bytes]{};
 };
 
-// Records what the STA transmits and hands it one received frame at a time.
+// Records what the STA transmits and hands it the received frames.
 class ScriptedMac final : public mucore::hal::WifiMac {
  public:
   static constexpr size_t kMaxTx = 32;
@@ -75,7 +75,8 @@ class ScriptedMac final : public mucore::hal::WifiMac {
     const size_t n = rx->len;
     meta = mucore::hal::WifiRxMeta{};
     std::memcpy(out, rx->data, n);
-    rx = nullptr;
+    rx_count--;
+    rx = rx_count > 0U ? rx + 1 : nullptr;
     return n;
   }
 
@@ -84,7 +85,8 @@ class ScriptedMac final : public mucore::hal::WifiMac {
   void (*on_preempt)(WifiSta&) = nullptr;
   WifiSta* preempt_sta = nullptr;
 
-  const Frame* rx = nullptr;
+  const Frame* rx = nullptr;  // the next of rx_count received frames
+  size_t rx_count = 0;
   Frame tx[kMaxTx]{};
   size_t tx_len = 0;
   uint8_t channel_log[kMaxChannelLog]{};
@@ -113,6 +115,7 @@ struct Link {
 
   void deliver(const Frame& f) {
     mac.rx = &f;
+    mac.rx_count = 1U;
     sta.poll(now);
   }
 
@@ -877,6 +880,49 @@ void test_stale_eth_frames_are_skipped() {
   CHECK(l.recv() == 0U);
 }
 
+// The MAC may hold more frames than fit the queue for recv_eth(). A caller that
+// reads after every poll() must get them all; one that never reads must not
+// keep the link from being served.
+void test_full_queue_leaves_frames_in_the_mac() {
+  constexpr size_t kFits = WifiSta::kEthRxQueueDepth - 1U;
+  constexpr size_t kBurst = 2U * kFits + 3U;
+  static Frame burst[kBurst];
+  const uint8_t payload[kBurst] = "BURST";
+  for (size_t i = 0; i < kBurst; i++) {
+    burst[i] = Link::data(kSta, kPeer, kEtherTypeIpv4, payload, 1U + i,
+                          static_cast<uint16_t>(100U + i));
+  }
+
+  Link l;
+  l.associate(false);
+  l.mac.rx = burst;
+  l.mac.rx_count = kBurst;
+  size_t got = 0U;
+  for (const size_t left : {kBurst - kFits, kBurst - 2U * kFits, size_t{0}}) {
+    l.sta.poll(l.now);
+    CHECK(l.mac.rx_count == left);
+    while (l.recv() == 14U + 1U + got) got++;
+  }
+  CHECK(got == kBurst);
+  CHECK(l.sta.stats().queue_drop == 0U);
+
+  // Nobody reads: the queue fills up, and from then on everything is taken.
+  Link idle;
+  idle.associate(false);
+  idle.mac.rx = burst;
+  idle.mac.rx_count = kBurst;
+  idle.sta.poll(idle.now);
+  CHECK(idle.mac.rx_count == kBurst - kFits);
+  idle.sta.poll(idle.now);
+  CHECK(idle.mac.rx_count == 0U);
+  CHECK(idle.sta.stats().queue_drop == kBurst - kFits);
+  const uint32_t beacons = idle.sta.stats().beacons_rx;
+  idle.deliver(Link::beacon(false));
+  CHECK(idle.sta.stats().beacons_rx == beacons + 1U);
+  for (size_t i = 0; i < kFits; i++) CHECK(idle.recv() == 14U + 1U + i);
+  CHECK(idle.recv() == 0U);
+}
+
 // Payloads are built, encrypted, decrypted and queued where they lie. Every
 // size of Ethernet frame up to the largest must come through both ways
 // unchanged, and frames that no longer fit the queue must not disturb those
@@ -960,6 +1006,7 @@ int main() {
   test_preempting_calls_back_off();
   test_vendor_callback_may_reply();
   test_stale_eth_frames_are_skipped();
+  test_full_queue_leaves_frames_in_the_mac();
   test_eth_round_trip();
   return test::result();
 }
