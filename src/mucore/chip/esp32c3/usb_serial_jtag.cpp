@@ -35,7 +35,21 @@ void UsbSerialJtag::init() {
               USB_SERIAL_JTAG_SERIAL_OUT_RECV_PKT_INT_ENA);
 
   irq::attach(ETS_USB_SERIAL_JTAG_INTR_SOURCE, usj_isr, irq_priority_);
+
+  // The host may have sent a packet before the interrupt was set up, and the
+  // endpoint takes no more until that one has been read. Resetting the chip
+  // over USB does not clear it.
+  irq::with_ceiling(irq_priority_, [this]() { drain_rx(); });
   initialized_ = true;
+}
+
+void UsbSerialJtag::drain_rx() {
+  while ((mmio::read(USB_SERIAL_JTAG_EP1_CONF_REG) &
+          USB_SERIAL_JTAG_SERIAL_OUT_EP_DATA_AVAIL) != 0U) {
+    const auto b =
+        static_cast<uint8_t>(mmio::read(USB_SERIAL_JTAG_EP1_REG) & 0xFFU);
+    (void)rx_.push(b);
+  }
 }
 
 // Fill one full-speed USB IN packet of up to 64 bytes. The controller sends a
@@ -88,12 +102,7 @@ void UsbSerialJtag::on_irq() {
   if ((st & USB_SERIAL_JTAG_SERIAL_OUT_RECV_PKT_INT_ST) != 0U) {
     mmio::write(USB_SERIAL_JTAG_INT_CLR_REG,
                 USB_SERIAL_JTAG_SERIAL_OUT_RECV_PKT_INT_CLR);
-    while ((mmio::read(USB_SERIAL_JTAG_EP1_CONF_REG) &
-            USB_SERIAL_JTAG_SERIAL_OUT_EP_DATA_AVAIL) != 0U) {
-      const auto b =
-          static_cast<uint8_t>(mmio::read(USB_SERIAL_JTAG_EP1_REG) & 0xFFU);
-      (void)rx_.push(b);
-    }
+    drain_rx();
   }
   if ((st & USB_SERIAL_JTAG_SERIAL_IN_EMPTY_INT_ST) != 0U) {
     mmio::write(USB_SERIAL_JTAG_INT_CLR_REG,
