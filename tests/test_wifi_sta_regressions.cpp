@@ -463,7 +463,7 @@ void test_interleaved_fragments() {
   // The packet numbers of each frame are consecutive, whatever is sent between.
   const auto send = [&](uint8_t i, uint8_t number) {
     l.deliver(l.encrypt_ptk(Link::fragment(whole[i], 60U, number, i),
-                            pn + 2U * i + number));
+                            pn + uint64_t{2} * i + number));
     l.now += 1000U;
   };
   for (uint8_t i = 0; i < 3U; i++) send(i, 0U);
