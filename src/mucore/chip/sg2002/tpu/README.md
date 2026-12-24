@@ -16,7 +16,7 @@ zero-stride broadcast loads or non-matrix `I32` transfers) has been tested on ha
 encodings and encodings that fail or stall on silicon are rejected (see
 [Rejected Requests](#rejected-requests)).
 
-The on-target suite executes 166 checks and 11 characterization probes:
+The on-target suite executes 167 checks and 11 characterization probes:
 
 | Category | Verified Operations |
 |---|---|

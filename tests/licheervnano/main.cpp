@@ -12,6 +12,8 @@
 //   j  run a job on the big C906 (via µBL park block or µcore DDR queue)
 //   k  big-core trap test on µcore's DDR queue (after 'm' or 't'): a job that
 //      traps, then a trap in the loop itself, each followed by a normal job
+//   l  restore the SRAM while a 300 ms big-core job runs: the restore must
+//      give up, keep the SRAM from everybody, and succeed once the job ends
 //   m  vacate SRAM for the TPU (migrate big core to DDR, back up µBL)
 //   x  overwrite all 256 KiB of SRAM (after 'm') to verify reset restoration
 //   p  PLIC pending-register write semantics test
@@ -45,6 +47,7 @@
 #include "mucore/arch/riscv64/mmio.hpp"
 #include "mucore/chip/sg2002/chip.hpp"
 #include "mucore/chip/sg2002/sram.hpp"
+#include "mucore/chip/sg2002/tpu_port.hpp"
 #include "mucore/core/scheduler.hpp"
 #include "mucore/core/spsc_ring.hpp"
 #include "mucore/hal/platform.hpp"
@@ -315,6 +318,13 @@ sg::big::Poll wait_big(uint64_t* result) {
   return status;
 }
 
+bool next_job_runs() {
+  constexpr uint64_t kN = 1000U;
+  uint64_t sum = 0;
+  return sg::big::ready() && sg::big::run(big_job, kN) &&
+         wait_big(&sum) == sg::big::Poll::done && sum == big_job(kN);
+}
+
 // µcore's DDR loop must survive a trap in a job (reported as a fault) and a
 // trap in the loop itself after a job (recorded, the job's result kept), and
 // take the next job each time.
@@ -327,12 +337,6 @@ void big_traps() {
   const auto check = [&failed](bool ok, const char* what) {
     out("big core traps: %s %s\r\n", ok ? "PASS" : "FAIL", what);
     if (!ok) failed++;
-  };
-  const auto next_job_runs = [] {
-    constexpr uint64_t kN = 1000U;
-    uint64_t sum = 0;
-    return sg::big::ready() && sg::big::run(big_job, kN) &&
-           wait_big(&sum) == sg::big::Poll::done && sum == big_job(kN);
   };
   uint64_t result = 0;
   check(sg::big::ready() && sg::big::run(big_trap_job, 0U) &&
@@ -352,6 +356,63 @@ void big_traps() {
   out("big core traps: %u failed; mepc %lx in the job, %lx in the loop\r\n",
       failed, static_cast<unsigned long>(in_job.mepc),
       static_cast<unsigned long>(in_loop.mepc));
+}
+
+// Keeps the big core busy for `us` and returns it.
+uint64_t big_wait_job(uint64_t us) {
+  const uint64_t ticks = us * (mucore::chip::time_hz / 1000000U);
+  const uint64_t t0 = sg::timebase::now();
+  while (sg::timebase::now() - t0 < ticks) {
+  }
+  return us;
+}
+
+// A big-core job that outlasts restore()'s 100 ms wait: the restore must fail,
+// leave the SRAM to nobody, and be finished by a later call. Before that, a
+// vacate() that runs out of time while µBL's loop is busy must leave no trace.
+void long_jobs() {
+  unsigned failed = 0;
+  const auto check = [&failed](bool ok, const char* what) {
+    out("long jobs: %s %s\r\n", ok ? "PASS" : "FAIL", what);
+    if (!ok) failed++;
+  };
+  uint64_t result = 0;
+  check(sg::tpu::close() && sg::sram::restore() && !sg::sram::vacated(),
+        "µBL is in the SRAM to begin with");
+
+  constexpr uint64_t kShortUs = 20000U;
+  check(sg::big::ready() && sg::big::run(big_wait_job, kShortUs) &&
+            sg::sram::vacate(1000U) == sg::sram::Status::big_busy,
+        "vacate() gives up on a busy big core");
+  check(wait_big(&result) == sg::big::Poll::done && result == kShortUs,
+        "the job ends with its result");
+  check(sg::sram::vacate(100000U) == sg::sram::Status::ok,
+        "vacate() then works");
+  check(sg::big::poll(&result) == sg::big::Poll::done && result == kShortUs,
+        "the job's result outlives vacate()");
+
+  constexpr uint64_t kLongUs = 300000U;
+  check(sg::big::ready() && sg::big::run(big_wait_job, kLongUs),
+        "a 300 ms job starts");
+  const uint64_t t0 = platform::time_us();
+  const bool early = sg::sram::restore();
+  const uint64_t waited_us = platform::time_us() - t0;
+  check(!early && sg::sram::restore_unfinished(), "restore() gives up on it");
+  check(!sg::sram::vacated() &&
+            sg::sram::vacate(0U) == sg::sram::Status::restoring &&
+            sg::tpu::open(sg::tpu::Options{}) == sg::tpu::Status::sram_busy,
+        "the SRAM is refused meanwhile");
+  check(wait_big(&result) == sg::big::Poll::done && result == kLongUs,
+        "the job ends with its result");
+  check(sg::sram::restore() && !sg::sram::restore_unfinished(),
+        "restore() then works");
+  check(sg::big::poll(&result) == sg::big::Poll::done && result == kLongUs,
+        "the job's result outlives restore()");
+  check(next_job_runs(), "µBL's loop runs the next job");
+  check(sg::sram::vacate(100000U) == sg::sram::Status::ok && next_job_runs(),
+        "so does µcore's after another vacate()");
+  out("long jobs: %u failed; the first restore() took %lu us\r\n", failed,
+      static_cast<unsigned long>(waited_us));
 }
 
 // ---- SRAM vacation and overwrite test ---------------------------------------
@@ -747,9 +808,10 @@ void report() {
   } else {
     out("watchdog: off\r\n");
   }
-  out("keys: i report, j big-core job, k big-core traps, m vacate SRAM, x "
-      "overwrite SRAM, p PLIC test, q PLIC probe, u PLIC level test, t TPU "
-      "suite, f fault, r reset, b µBL, w watchdog, h hang\r\n");
+  out("keys: i report, j big-core job, k big-core traps, l long big-core jobs, "
+      "m vacate SRAM, x overwrite SRAM, p PLIC test, q PLIC probe, u PLIC "
+      "level test, t TPU suite, f fault, r reset, b µBL, w watchdog, h "
+      "hang\r\n");
 }
 
 [[noreturn]] void take_fault() {
@@ -768,6 +830,9 @@ void on_key(int c) {
       break;
     case 'k':
       big_traps();
+      break;
+    case 'l':
+      long_jobs();
       break;
     case 'm':
       vacate_sram();
@@ -847,6 +912,13 @@ int main() {
 
   g_led.init(false);
   g_float_ref = bits(float_sequence());
+  // A small-core reset does not stop watchdog 0: go on kicking one started
+  // before it.
+  if ((mmio::read(sg::regs::wdt0 + sg::regs::wdt_cr) & 1U) != 0U) {
+    const uint32_t top = mmio::read(sg::regs::wdt0 + sg::regs::wdt_torr) & 15U;
+    g_watchdog_ms = static_cast<uint32_t>((uint64_t{1} << (16U + top)) /
+                                          (mucore::chip::time_hz / 1000U));
+  }
   g_usb.start();
 
   auto& s = sched::scheduler();
