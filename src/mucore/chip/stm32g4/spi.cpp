@@ -74,19 +74,29 @@ void SpiBus::set_clock_hz(uint32_t hz) {
   reg_->CR1 |= SPI_CR1_SPE;
 }
 
-bool SpiBus::transfer(Pin cs, const uint8_t* tx, uint8_t* rx, size_t n,
-                      uint32_t min_gap_us) {
+void SpiBus::prepare(uint32_t min_gap_us) {
   if (min_gap_us > 0) {
     const uint32_t need = min_gap_us * (SystemCoreClock / 1000000U);
     while (DWT->CYCCNT - last_done_cycles_ < need) {
     }
   }
-
   auto* dr8 = reinterpret_cast<volatile uint8_t*>(&reg_->DR);
   while (reg_->SR & SPI_SR_RXNE) {
     (void)*dr8;
   }
+}
 
+bool SpiBus::release(Pin cs) {
+  const bool ok = wait_flag(reg_, SPI_SR_BSY, 0U);
+  gpio::write(cs, true);
+  last_done_cycles_ = DWT->CYCCNT;
+  return ok;
+}
+
+bool SpiBus::transfer(Pin cs, const uint8_t* tx, uint8_t* rx, size_t n,
+                      uint32_t min_gap_us) {
+  prepare(min_gap_us);
+  auto* dr8 = reinterpret_cast<volatile uint8_t*>(&reg_->DR);
   gpio::write(cs, false);
   bool ok = true;
   for (size_t i = 0; i < n; i++) {
@@ -98,10 +108,7 @@ bool SpiBus::transfer(Pin cs, const uint8_t* tx, uint8_t* rx, size_t n,
     const uint8_t b = *dr8;
     if (rx) rx[i] = b;
   }
-  ok = ok && wait_flag(reg_, SPI_SR_BSY, 0U);
-  gpio::write(cs, true);
-  last_done_cycles_ = DWT->CYCCNT;
-  return ok;
+  return release(cs) && ok;
 }
 
 SpiDevice::SpiDevice(SpiBus& bus, Pin cs, uint32_t hz)

@@ -1,4 +1,5 @@
-// STM32G4 interrupt-driven UART driver supporting USART1, USART2, and LPUART1.
+// STM32G4 interrupt-driven UART driver supporting USART1, USART2, and LPUART1,
+// and what the DMA driver in uart_dma.cpp shares with it.
 #include "mucore/arch/cortex_m/irq.hpp"
 #include "mucore/chip/stm32g4/peripherals.hpp"
 #include "mucore/chip/stm32g4/uart_divider.hpp"
@@ -23,35 +24,27 @@ void lpuart1_isr() {
 
 }  // namespace
 
-Uart::Uart(USART_TypeDef* reg, Pin tx, Pin rx, uint32_t baud,
-           uint8_t irq_priority)
+UartBase::UartBase(USART_TypeDef* reg, Pin tx, Pin rx, uint32_t baud,
+                   uint8_t irq_priority)
     : reg_(reg),
-      tx_pin_(tx),
-      rx_pin_(rx),
       baud_(baud),
-      irq_priority_(irq_priority) {}
+      irq_priority_(irq_priority),
+      tx_pin_(tx),
+      rx_pin_(rx) {}
 
-void Uart::init() {
-  int irqn = USART1_IRQn;
-  irq::Handler isr = usart1_isr;
+int UartBase::open() {
+  int irqn = LPUART1_IRQn;
   if (reg_ == USART1) {
+    irqn = USART1_IRQn;
     RCC->APB2ENR |= RCC_APB2ENR_USART1EN;
     (void)RCC->APB2ENR;
-    g_usart1 = this;
-    irqn = USART1_IRQn;
-    isr = usart1_isr;
   } else if (reg_ == USART2) {
+    irqn = USART2_IRQn;
     RCC->APB1ENR1 |= RCC_APB1ENR1_USART2EN;
     (void)RCC->APB1ENR1;
-    g_usart2 = this;
-    irqn = USART2_IRQn;
-    isr = usart2_isr;
-  } else if (reg_ == LPUART1) {
+  } else {
     RCC->APB1ENR2 |= RCC_APB1ENR2_LPUART1EN;
     (void)RCC->APB1ENR2;
-    g_lpuart1 = this;
-    irqn = LPUART1_IRQn;
-    isr = lpuart1_isr;
   }
 
   gpio::alternate(tx_pin_, gpio::Pull::up, gpio::Speed::high);
@@ -61,31 +54,29 @@ void Uart::init() {
   reg_->CR2 = 0;
   reg_->CR3 = 0;
   (void)apply_baud(baud_);
-  reg_->ICR =
-      USART_ICR_ORECF | USART_ICR_FECF | USART_ICR_NECF | USART_ICR_PECF;
-  reg_->CR1 = USART_CR1_TE | USART_CR1_RE | USART_CR1_RXNEIE | USART_CR1_UE;
-
-  irq::attach(irqn, isr, irq_priority_);
+  return irqn;
 }
 
-// PRESC and BRR can only be written while the port is disabled.
-bool Uart::apply_baud(uint32_t baud) {
+// PRESC and BRR can only be written while the port is disabled. The errors that
+// it flagged at the old rate go with it.
+bool UartBase::apply_baud(uint32_t baud) {
+  reg_->ICR = error_flags;
   const uint32_t pclk =
       (reg_ == USART1) ? clock::pclk2_hz() : clock::pclk1_hz();
-  const UartDivider divider = uart_divider(pclk, baud, is_lpuart());
+  const UartDivider divider = uart_divider(pclk, baud, reg_ == LPUART1);
   if (divider.brr == 0U) return false;
   reg_->PRESC = divider.presc;
   reg_->BRR = divider.brr;
   return true;
 }
 
-bool Uart::tx_idle() const {
+bool UartBase::tx_idle() const {
   return tx_.empty() && (reg_->ISR & USART_ISR_TC) != 0U;
 }
 
 // Wait for the ring and the shift register to empty, for at most the time that
 // the queued bytes need at the present rate plus two characters.
-bool Uart::drain_tx() const {
+bool UartBase::drain_tx() const {
   if (baud_ == 0U) return true;  // the port never ran
   const uint32_t bits = (static_cast<uint32_t>(tx_.size()) + 3U) * 10U;
   const uint32_t budget = bits * (SystemCoreClock / baud_ + 1U);
@@ -96,15 +87,39 @@ bool Uart::drain_tx() const {
   return true;
 }
 
-bool Uart::set_baud(uint32_t baud) {
-  if (baud < 1200U || baud > 4000000U || !drain_tx()) return false;
+bool UartBase::change_baud(uint32_t baud) {
   reg_->CR1 &= ~USART_CR1_UE;
   const bool ok = apply_baud(baud);
   if (ok) baud_ = baud;
-  reg_->ICR =
-      USART_ICR_ORECF | USART_ICR_FECF | USART_ICR_NECF | USART_ICR_PECF;
+  return ok;
+}
+
+bool UartBase::set_baud(uint32_t baud) {
+  if (baud == baud_) return true;
+  if (!baud_in_range(baud) || !drain_tx()) return false;
+  const bool ok = change_baud(baud);
   reg_->CR1 |= USART_CR1_UE;
   return ok;
+}
+
+Uart::Uart(USART_TypeDef* reg, Pin tx, Pin rx, uint32_t baud,
+           uint8_t irq_priority)
+    : UartBase(reg, tx, rx, baud, irq_priority) {}
+
+void Uart::init() {
+  const int irqn = open();
+  irq::Handler isr = usart1_isr;
+  if (reg_ == USART1) {
+    g_usart1 = this;
+  } else if (reg_ == USART2) {
+    g_usart2 = this;
+    isr = usart2_isr;
+  } else {
+    g_lpuart1 = this;
+    isr = lpuart1_isr;
+  }
+  reg_->CR1 = USART_CR1_TE | USART_CR1_RE | USART_CR1_RXNEIE | USART_CR1_UE;
+  irq::attach(irqn, isr, irq_priority_);
 }
 
 size_t Uart::write(const uint8_t* data, size_t n) {
@@ -117,13 +132,7 @@ size_t Uart::read(uint8_t* data, size_t max) { return rx_.read(data, max); }
 
 void Uart::on_irq() {
   const uint32_t isr = reg_->ISR;
-  if (isr & (USART_ISR_ORE | USART_ISR_FE | USART_ISR_NE | USART_ISR_PE)) {
-    if (isr & USART_ISR_ORE) {
-      overruns_.fetch_add(1, std::memory_order_relaxed);
-    }
-    reg_->ICR =
-        USART_ICR_ORECF | USART_ICR_FECF | USART_ICR_NECF | USART_ICR_PECF;
-  }
+  clear_errors(isr);
   if (isr & USART_ISR_RXNE) {
     const auto b = static_cast<uint8_t>(reg_->RDR & 0xFFU);
     if (!rx_.push(b)) {
