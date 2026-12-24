@@ -59,6 +59,8 @@ extern State state;
 // Fresh registers and state.
 void reset(uint32_t seed);
 void run(uint32_t steps);
+// What irq::attach() gave an interrupt line, or nullptr.
+void (*handler(int irqn))();
 // Run f as an interrupt of this priority would run.
 template <typename F>
 void at_priority(unsigned priority, F&& f) {

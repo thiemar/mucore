@@ -398,6 +398,27 @@ void test_uart_errors() {
   CHECK(uart.rx_overruns() == before);
 }
 
+// Every pin's edge interrupt is on the line that serves it.
+int edges;
+void test_exti_lines() {
+  constexpr int lines[16] = {
+      EXTI0_IRQn,     EXTI1_IRQn,     EXTI2_IRQn,     EXTI3_IRQn,
+      EXTI4_IRQn,     EXTI9_5_IRQn,   EXTI9_5_IRQn,   EXTI9_5_IRQn,
+      EXTI9_5_IRQn,   EXTI9_5_IRQn,   EXTI15_10_IRQn, EXTI15_10_IRQn,
+      EXTI15_10_IRQn, EXTI15_10_IRQn, EXTI15_10_IRQn, EXTI15_10_IRQn,
+  };
+  for (uint8_t pin = 0; pin < 16; pin++) {
+    model::reset(pin);
+    edges = 0;
+    gpio::attach_exti({GPIOA, pin, 0}, gpio::Edge::rising, [] { edges++; }, 1);
+    CHECK((EXTI->IMR1.raw & (1U << pin)) != 0U);
+    EXTI->PR1.raw = 1U << pin;
+    CHECK(model::handler(lines[pin]) != nullptr);
+    if (model::handler(lines[pin])) model::handler(lines[pin])();
+    CHECK(edges == 1);
+  }
+}
+
 void test_ring_position() {
   CHECK(ring_position(0, 512, false, 512) == 0);
   CHECK(ring_position(0, 1, false, 512) == 511);
@@ -421,5 +442,6 @@ int main() {
   test_uart_set_baud();
   test_uart_errors();
   test_ring_position();
+  test_exti_lines();
   return test::result();
 }

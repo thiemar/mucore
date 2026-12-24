@@ -409,6 +409,8 @@ void reset(uint32_t seed) {
 }
 // NOLINTEND(performance-no-int-to-ptr)
 
+void (*handler(int irqn))() { return irqs[irqn].handler; }
+
 void run(uint32_t steps) {
   while (steps-- > 0U) step();
 }
