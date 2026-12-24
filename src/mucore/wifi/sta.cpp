@@ -17,6 +17,9 @@ constexpr uint64_t kAuthRetryUs = 250000ULL;   // 250 ms retry
 constexpr uint64_t kAssocRetryUs = 250000ULL;  // 250 ms retry
 constexpr uint64_t kHandshakeTimeoutUs = 4000000ULL;
 constexpr uint64_t kBeaconTimeoutUs = 5000000ULL;  // 5 s beacon loss watchdog
+// aMaxReceiveLifetime (512 TU): how long the rest of a fragmented frame may
+// take.
+constexpr uint64_t kFragmentLifetimeUs = 512ULL * 1024ULL;
 constexpr uint8_t kMaxRetries = 5U;
 
 bool mac_equal(const uint8_t a[6], const uint8_t b[6]) {
@@ -84,7 +87,10 @@ void WifiSta::reset_connection_state() {
   tx_pn_ = 1ULL;
   std::memset(rx_pn_ptk_, 0, sizeof(rx_pn_ptk_));
   std::memset(rx_pn_gtk_, 0, sizeof(rx_pn_gtk_));
-  for (uint16_t& seq_ctrl : last_seq_ctrl_) seq_ctrl = kNoSeqCtrl;
+  for (uint32_t& seq_ctrl : last_seq_ctrl_) seq_ctrl = kNoSeqCtrl;
+  // Fragments of an earlier connection must not end up in a frame of the next
+  // (CVE-2020-24586).
+  for (FragSlot& slot : frag_slots_) drop_fragments(slot);
   last_eapol_replay_ = 0ULL;
   have_eapol_replay_ = false;
   aid_ = 0U;
@@ -437,6 +443,8 @@ void WifiSta::handle_eapol(const uint8_t* eapol, size_t eapol_len,
         ptk_installed_ = true;
         tx_pn_ = 1ULL;
         std::memset(rx_pn_ptk_, 0, sizeof(rx_pn_ptk_));
+        // All fragments of a frame must come under one key (CVE-2020-24587).
+        for (FragSlot& slot : frag_slots_) drop_fragments(slot);
         if (was_rekey) {
           stats_.ptk_rekeys++;
         } else {
@@ -626,6 +634,75 @@ void WifiSta::handle_mgmt_frame(const MacHeader& hdr, const uint8_t* mpdu,
   }
 }
 
+void WifiSta::drop_fragments(FragSlot& slot) {
+  stats_.fragment_drop += slot.next;
+  slot.next = 0U;
+  slot.start_us = 0ULL;
+}
+
+bool WifiSta::add_fragment(const MacHeader& hdr, size_t tid_slot, uint64_t pn,
+                           uint64_t now_us, const uint8_t*& body, size_t& len) {
+  const auto seq = static_cast<uint16_t>(hdr.seq_ctrl >> 4);
+  const auto number = static_cast<uint8_t>(hdr.seq_ctrl & 0x0FU);
+  FragSlot* slot = nullptr;
+
+  if (number == 0U) {
+    // The AP sends the frames of one TID in turn, so a new one means that the
+    // rest of the one before it will not come. Otherwise take a free slot, or
+    // the oldest.
+    slot = &frag_slots_[0];
+    for (FragSlot& s : frag_slots_) {
+      if (s.next != 0U && s.tid_slot == tid_slot) {
+        slot = &s;
+        break;
+      }
+      if (s.start_us < slot->start_us) slot = &s;
+    }
+    drop_fragments(*slot);
+    slot->start_us = now_us;
+    slot->seq = seq;
+    slot->len = 0U;
+    slot->tid_slot = static_cast<uint8_t>(tid_slot);
+    slot->encrypted = hdr.protected_frame;
+    std::memcpy(slot->src_mac, hdr.addr3, 6U);
+  } else {
+    // Take only what the sender of the first fragment can have sent: encrypted
+    // like it (CVE-2020-26147), and under the very next packet number
+    // (CVE-2020-26146).
+    for (FragSlot& s : frag_slots_) {
+      if (s.next == number && s.seq == seq && s.tid_slot == tid_slot &&
+          s.encrypted == hdr.protected_frame &&
+          (!s.encrypted || pn == s.pn + 1U) &&
+          mac_equal(s.src_mac, hdr.addr3) &&
+          now_us - s.start_us <= kFragmentLifetimeUs) {
+        slot = &s;
+        break;
+      }
+    }
+    if (slot == nullptr) {
+      stats_.fragment_drop++;
+      return false;
+    }
+  }
+
+  slot->next++;
+  if (len > sizeof(slot->data) - slot->len) {
+    drop_fragments(*slot);
+    return false;
+  }
+  std::memcpy(slot->data + slot->len, body, len);
+  slot->len = static_cast<uint16_t>(slot->len + len);
+  slot->pn = pn;
+  if (hdr.more_fragments) return false;
+
+  body = slot->data;
+  len = slot->len;
+  slot->next = 0U;
+  slot->start_us = 0ULL;
+  stats_.reassembled++;
+  return true;
+}
+
 void WifiSta::handle_data_frame(const MacHeader& hdr, uint8_t* mpdu, size_t len,
                                 uint64_t now_us) {
   if (state_ != StaState::handshake_4way && state_ != StaState::connected) {
@@ -640,6 +717,12 @@ void WifiSta::handle_data_frame(const MacHeader& hdr, uint8_t* mpdu, size_t len,
   if (!mcast && !mac_equal(hdr.addr1, sta_mac_)) return;
   // The AP repeats our own broadcasts (SA = A3) to the whole BSS, us included.
   if (mcast && mac_equal(hdr.addr3, sta_mac_)) return;
+  const bool fragment = hdr.more_fragments || (hdr.seq_ctrl & 0x000FU) != 0U;
+  // Only unicast frames are ever fragmented (CVE-2020-26145).
+  if (mcast && fragment) {
+    stats_.fragment_drop++;
+    return;
+  }
 
   // TID 0..15 for QoS Data, 16 for non-QoS Data.
   const size_t tid_slot =
@@ -656,9 +739,9 @@ void WifiSta::handle_data_frame(const MacHeader& hdr, uint8_t* mpdu, size_t len,
 
   uint8_t* llc_body = mpdu + hdr.header_len;
   size_t llc_len = len - hdr.header_len;
+  uint64_t pn = 0ULL;
 
   if (hdr.protected_frame) {
-    uint64_t pn = 0ULL;
     uint8_t key_id = 0U;
     if (!crypto::ccmp_peek_header(mpdu, len, pn, key_id)) {
       stats_.decrypt_fail++;
@@ -697,10 +780,18 @@ void WifiSta::handle_data_frame(const MacHeader& hdr, uint8_t* mpdu, size_t len,
     *last_pn = pn;
   }
 
+  // From here on a fragment must not be taken for a whole frame: the first
+  // would arrive truncated, and the body of a later one is sender-chosen bytes
+  // that could pass for an LLC/SNAP header (CVE-2020-26142).
+  const uint8_t* body = llc_body;
+  if (fragment && !add_fragment(hdr, tid_slot, pn, now_us, body, llc_len)) {
+    return;
+  }
+
   uint16_t ethertype = 0U;
   const uint8_t* payload = nullptr;
   size_t payload_len = 0U;
-  if (!parse_llc_snap(llc_body, llc_len, ethertype, payload, payload_len)) {
+  if (!parse_llc_snap(body, llc_len, ethertype, payload, payload_len)) {
     return;
   }
 
@@ -719,7 +810,7 @@ void WifiSta::handle_data_frame(const MacHeader& hdr, uint8_t* mpdu, size_t len,
   EthSlot* const slot = eth_rx_.reserve();
   if (slot == nullptr) return;
   const size_t eth_len =
-      llc_to_eth(hdr, llc_body, llc_len, slot->data, sizeof(slot->data));
+      llc_to_eth(hdr, body, llc_len, slot->data, sizeof(slot->data));
   if (eth_len == 0U) return;
   slot->len = static_cast<uint16_t>(eth_len);
   slot->epoch = eth_epoch_.load(std::memory_order_relaxed);
@@ -731,15 +822,13 @@ void WifiSta::handle_rx_frame(uint8_t* mpdu, size_t len,
                               const hal::WifiRxMeta& meta, uint64_t now_us) {
   MacHeader hdr{};
   if (!parse_mac_header(mpdu, len, hdr)) return;
-  // Fragments are not reassembled, and must not be taken for whole frames: the
-  // first would arrive truncated, and the body of a later one is sender-chosen
-  // bytes that could pass for an LLC/SNAP header (CVE-2020-26142).
-  if (hdr.type != kFrameTypeCtrl &&
-      (hdr.more_fragments || (hdr.seq_ctrl & 0x000FU) != 0U)) {
-    stats_.fragment_drop++;
-    return;
-  }
   if (hdr.type == kFrameTypeMgmt) {
+    // The management frames used here are short; fragments of others are not
+    // reassembled.
+    if (hdr.more_fragments || (hdr.seq_ctrl & 0x000FU) != 0U) {
+      stats_.fragment_drop++;
+      return;
+    }
     handle_mgmt_frame(hdr, mpdu, len, meta, now_us);
   } else if (hdr.type == kFrameTypeData) {
     handle_data_frame(hdr, mpdu, len, now_us);
