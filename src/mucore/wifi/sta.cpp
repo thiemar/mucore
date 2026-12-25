@@ -754,8 +754,9 @@ void WifiSta::handle_rx_frame(const uint8_t* mpdu, size_t len,
 }
 
 void WifiSta::poll(uint64_t now_us) {
+  const Guard polling(polling_);
   const Guard guard(busy_);
-  if (!guard || !initialized_) return;
+  if (!polling || !guard || !initialized_) return;
   mac_.poll();
 
   // Drain all currently queued RX frames from the MAC.

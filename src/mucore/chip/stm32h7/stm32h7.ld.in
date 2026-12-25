@@ -31,13 +31,16 @@ SECTIONS
         . = ALIGN(4);
     } > FLASH
 
-    /* Ahead of .text, which would take the scheduler's functions otherwise. */
-    .itcm_text : ALIGN(4)
+    /* Placed ahead of .text, which would take the scheduler's functions and the
+     * code named by ITCM_TEXT otherwise. Each input section starts on 8 bytes,
+     * the width of a fetch, so that the order of the link cannot move a short
+     * loop from two fetches to three. */
+    .itcm_text : ALIGN(8) SUBALIGN(8)
     {
         _stext_itcm = .;
         *(.itcm_text .itcm_text.*)
         *(.text._ZN6mucore5sched*)   /* mucore::sched: tick, release, group entry */
-        . = ALIGN(4);
+@MUCORE_ITCM_TEXT_EXTRA@        . = ALIGN(4);
         _etext_itcm = .;
     } > ITCM AT > FLASH
     _sitcm = LOADADDR(.itcm_text);

@@ -13,7 +13,7 @@ function(mucore_add_firmware)
     cmake_parse_arguments(FW
         "COMBINED_IMAGE;DRONECAN_IMAGE;HAS_USB;HAS_WIFI;NO_MUBL_BUILD"
         "TARGET;OUTPUT_NAME;BOARD;BOARD_DIR;BOOTLOADER;CHIP;DEVICE;VERSION_MAJOR;VERSION_MINOR;GIT_SHORT;USB_PRODUCT;BOOTLOADER_NAME;BOOTLOADER_MAX_SIZE;COMBINED_APP_OFFSET;BOARD_ID;BOARD_NAME;HW_VERSION_MAJOR;HW_VERSION_MINOR;MUBL_HANDOFF_ADDR;FLASH_ORIGIN;FLASH_SIZE;FLASH_ORIGIN_NO_BL;FLASH_SIZE_NO_BL;FLASH_VECTORS_ORIGIN_NO_BL;FLASH_VECTORS_SIZE_NO_BL;CONFIG_ORIGIN;CONFIG_SIZE;RAM_SIZE;RAM_RESERVED;IRAM_SIZE;AXI_SIZE;DMA_SIZE;MIN_STACK;TINYUSB_DIR;TINYUSB_CONFIG_DIR"
-        "SOURCES;LIBRARIES;INCLUDE_DIRS;DEFINES;EXTRA_FLOAT_CHECK_OBJECTS;EXTRA_DEPENDENCIES;REQUIRE_SYMBOL_REGIONS;AXI_BSS_FILES"
+        "SOURCES;LIBRARIES;INCLUDE_DIRS;DEFINES;EXTRA_FLOAT_CHECK_OBJECTS;EXTRA_DEPENDENCIES;REQUIRE_SYMBOL_REGIONS;AXI_BSS_FILES;ITCM_TEXT"
         ${ARGN}
     )
 
@@ -121,6 +121,7 @@ function(mucore_add_firmware)
     set(MUCORE_AXI_SIZE "${FW_AXI_SIZE}")
     set(MUCORE_DMA_SIZE "${FW_DMA_SIZE}")
     set(MUCORE_AXI_BSS_FILES "${FW_AXI_BSS_FILES}")
+    set(MUCORE_ITCM_TEXT "${FW_ITCM_TEXT}")
     if(FW_TINYUSB_DIR)
         set(FW_HAS_USB TRUE)
     endif()
@@ -284,6 +285,10 @@ function(mucore_add_firmware)
         add_custom_target(${FW_TARGET}_memory_ld DEPENDS "${_memory_ld}")
         set(_need_memory_ld_dep TRUE)
         set(MUCORE_MEMORY_INCLUDE "INCLUDE \"${_memory_ld}\"")
+    endif()
+
+    if(FW_ITCM_TEXT AND NOT FW_CHIP STREQUAL "stm32h7")
+        message(FATAL_ERROR "mucore_add_firmware: ITCM_TEXT needs an STM32H7, the only chip here with ITCM")
     endif()
 
     include("${MUCORE_ROOT}/src/mucore/chip/${FW_CHIP}/chip.cmake")
@@ -648,6 +653,12 @@ function(mucore_add_firmware)
     if(FW_CHIP STREQUAL "gd32e230")
         # The GD32 bootloader always jumps to the address defined by its board.
         set(_combined_offset_args --bootloader-layout "${_mubl_build}/mubl.ld")
+        if(DEFINED FW_COMBINED_APP_OFFSET)
+            list(APPEND _combined_offset_args --app-offset "${FW_COMBINED_APP_OFFSET}")
+        endif()
+    elseif(_need_memory_ld_dep AND NOT "${FW_COMBINED_APP_OFFSET}" STREQUAL "0")
+        # board.h gives the application's address. An offset from the caller has to agree with it.
+        set(_combined_offset_args --app-layout "${_memory_ld}")
         if(DEFINED FW_COMBINED_APP_OFFSET)
             list(APPEND _combined_offset_args --app-offset "${FW_COMBINED_APP_OFFSET}")
         endif()

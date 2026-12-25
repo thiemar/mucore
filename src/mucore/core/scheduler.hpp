@@ -70,14 +70,13 @@ class Scheduler {
   struct Runtime {
     std::atomic<uint32_t> runs{0};
     std::atomic<uint32_t> overruns{0};
+    // Release time of the run that has not started yet, or 0 if there is none.
     std::atomic<uint32_t> release_cycles{0};
     std::atomic<uint32_t> last_us{0};
     std::atomic<uint32_t> max_us{0};
     // Set by the tick that releases the group, cleared when the run that serves
     // that release ends.
     std::atomic<bool> periodic{false};
-    // release_cycles holds the release time of a run that has not started.
-    std::atomic<bool> stamped{false};
   };
 
   // Count one tick for group g; true if it is due for release on this one.
