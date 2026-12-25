@@ -143,6 +143,25 @@ class MucoreCliTest(unittest.TestCase):
                     linked = builds[key].result()
                     self.assertEqual({name: linked.get(name) for name in regions}, regions)
 
+    def test_combined_image_follows_board_header(self) -> None:
+        # board.h alone says where the application starts. Move it from sector 3 to sector 4.
+        with tempfile.TemporaryDirectory(prefix="mucore-moved-app-") as tmp:
+            self._build_stm32(Path(tmp), "stm32f4", "mubl")
+            proj = Path(tmp) / "stm32f4-mubl"
+            header = proj / "boards" / "node-r1" / "mubl" / "board.h"
+            text = header.read_text(encoding="utf-8")
+            self.assertIn("#define MUBL_BL_SIZE (48 * 1024)", text)
+            header.write_text(text.replace("#define MUBL_BL_SIZE (48 * 1024)",
+                                           "#define MUBL_BL_SIZE (64 * 1024)"), encoding="utf-8")
+            out = subprocess.run(["cmake", "--build", "--preset", "node-r1"], cwd=proj,
+                                 capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, msg=out.stdout + out.stderr)
+            app = (proj / "build" / "node-r1" / "node.bin").read_bytes()
+            reset = struct.unpack_from("<I", app, 4)[0] - 0x08000000
+            self.assertTrue(0x10000 <= reset < 0x10000 + len(app))
+            combined = (proj / "build" / "node-r1" / "node-combined.bin").read_bytes()
+            self.assertEqual(combined[0x10000:], app)
+
     def test_init_gd32e230_builds_standalone(self) -> None:
         # The smallest density exercises the RAM vector table and stack reservation.
         with tempfile.TemporaryDirectory(prefix="mucore-init-gd32-") as tmp:

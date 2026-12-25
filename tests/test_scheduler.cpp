@@ -244,6 +244,33 @@ void test_wake_during_run_runs_again() {
   CHECK(runs == 2);
 }
 
+// A wake that comes after a run has been entered, but before it takes its
+// release time, is served by that run and still asks for another. That one has
+// no release time of its own, and must not count from the one already taken.
+void test_run_without_release_time_counts_from_its_start() {
+  using namespace mucore;
+
+  host::set_time_us(1000);
+  host::set_auto_run_groups(false);
+
+  auto& s = sched::scheduler();
+  s.reset();
+  CHECK(s.add({"tick", 1, 2, sched::Deadline::hard, []() {}}));
+  CHECK(s.add({"rx", 100, 6, sched::Deadline::soft,
+               []() { host::advance_us(10); }, 50}));
+  s.start();
+
+  s.wake(1);
+  host::advance_us(100);
+  host::drain_pending_groups();
+  CHECK(s.stats(1).last_us == 110);
+  s.run_group(1);
+  CHECK(s.stats(1).last_us == 10);
+  CHECK(s.stats(1).max_us == 110);
+
+  host::set_auto_run_groups(true);
+}
+
 void test_tick_during_woken_run_is_not_an_overrun() {
   using namespace mucore;
 
@@ -298,6 +325,7 @@ int main() {
   test_phase_and_group0_overrun();
   test_deferred_priority_ordering();
   test_wake_during_run_runs_again();
+  test_run_without_release_time_counts_from_its_start();
   test_tick_during_woken_run_is_not_an_overrun();
   return test::result();
 }
