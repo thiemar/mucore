@@ -96,21 +96,33 @@ uint32_t DmaUart::rx_position() const {
   }
 }
 
+// The position, and the first byte at the rate that it was reached at. The rate
+// may change at any point of this, from a higher priority.
+uint32_t DmaUart::rx_position(uint32_t& from) const {
+  from = rx_from_.load(std::memory_order_acquire);
+  for (;;) {
+    const uint32_t position = rx_position();
+    const uint32_t now = rx_from_.load(std::memory_order_acquire);
+    if (now == from) return position;
+    from = now;
+  }
+}
+
 size_t DmaUart::available() const {
-  const uint32_t from = rx_from_.load(std::memory_order_acquire);
-  const uint32_t unread =
-      rx_position() - (from == rx_read_from_ ? rx_read_ : from);
-  return unread < rx_size ? unread : 0U;
+  uint32_t from = 0;
+  const uint32_t position = rx_position(from);
+  const uint32_t unread = position - (from == rx_read_from_ ? rx_read_ : from);
+  return unread < rx_size ? unread : rx_size - 1U;
 }
 
 size_t DmaUart::read(uint8_t* data, size_t max) {
+  uint32_t from = 0;
+  const uint32_t position = rx_position(from);
   // Leave out what came before a change of rate.
-  const uint32_t from = rx_from_.load(std::memory_order_acquire);
   if (from != rx_read_from_) {
     rx_read_from_ = from;
     rx_read_ = from;
   }
-  const uint32_t position = rx_position();
   const uint32_t unread = position - rx_read_;
   // The channel may be writing the byte after the last one it counted, so the
   // ring is full with one byte fewer than it holds.
@@ -127,7 +139,9 @@ size_t DmaUart::read(uint8_t* data, size_t max) {
   if (first < n) std::memcpy(data + first, &rx_buf_[0], n - first);
   __DMB();
   // Reception went on meanwhile, and may have come round to these bytes.
-  const uint32_t after = rx_position();
+  uint32_t after_from = 0;
+  const uint32_t after = rx_position(after_from);
+  if (after_from != from) return 0;  // the rate changed, which drops them
   if (after - rx_read_ >= rx_size) {
     overruns_.fetch_add(after - rx_read_, std::memory_order_relaxed);
     rx_read_ = after;
@@ -141,16 +155,19 @@ bool DmaUart::set_baud(uint32_t baud) {
   if (baud == baud_) return true;
   if (!baud_in_range(baud) || !drain_tx()) return false;
   bool ok = false;
-  // The channel must be stopped before the port is, and then starts again at
-  // the beginning of its buffer: count from the next whole turn.
+  // The channel must be stopped before the port is, but not while the port may
+  // ask it for a byte (RM0440 section 12.4.5). It starts again at the beginning
+  // of its buffer: count from the next whole turn.
   irq::with_ceiling(irq_priority_, [&] {
-    dma::regs(rx_dma_)->CCR = 0;
+    reg_->CR3 &= ~USART_CR3_DMAR;
+    (void)reg_->CR3;  // which has now taken effect
     const uint32_t next = (rx_position() + rx_size - 1U) / rx_size;
     dma::stop(rx_dma_);
     ok = change_baud(baud);
     rx_turns_.store(next, std::memory_order_relaxed);
     rx_from_.store(next * rx_size, std::memory_order_release);
     start_rx();
+    reg_->CR3 |= USART_CR3_DMAR;
     reg_->CR1 |= USART_CR1_UE;
   });
   return ok;

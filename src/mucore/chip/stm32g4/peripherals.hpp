@@ -78,7 +78,9 @@ class SpiDevice final : public hal::SpiDevice {
 
 // An SPI bus whose devices can also transfer by DMA, on two channels of its
 // own. It is not an SpiBus: every device on it must know to wait for a transfer
-// that is under way, which DmaSpiDevice does.
+// that is under way, which DmaSpiDevice does. Use the devices from priorities
+// below irq_priority, or from `done`: a caller that interrupted the end of one
+// transfer would end it again.
 class DmaSpiBus : private SpiBus {
  public:
   DmaSpiBus(SPI_TypeDef* reg, Pin sck, Pin miso, Pin mosi, uint32_t initial_hz,
@@ -206,8 +208,8 @@ class DmaUart final : public UartBase {
   void init();
   size_t write(const uint8_t* data, size_t n) override;
   // Call read() and available() below irq_priority. A reader that falls more
-  // than 511 bytes behind loses all that it has not read, and rx_overruns()
-  // counts those bytes.
+  // than 511 bytes behind loses all that it has not read: available() stays at
+  // 511 until the next read(), which returns 0 and adds them to rx_overruns().
   size_t read(uint8_t* data, size_t max) override;
   size_t available() const override;
   // Also drops the bytes received and not yet read.
@@ -221,6 +223,7 @@ class DmaUart final : public UartBase {
 
   void start_rx();
   uint32_t rx_position() const;
+  uint32_t rx_position(uint32_t& from) const;
 
   DmaChannel rx_dma_;
   DmaChannel tx_dma_;

@@ -332,7 +332,8 @@ void test_uart_rx_overrun() {
     model::state.uart_in.assign(unread, 0x42);
     while (!model::state.uart_in.empty()) model::run(1);
     model::run(200);
-    CHECK(uart.available() == (unread == 511U ? 511U : 0U));
+    // Which a reader that asks first must also find out.
+    CHECK(uart.available() == 511U);
     CHECK(uart.read(buf, sizeof(buf)) == (unread == 511U ? 511U : 0U));
   }
 }
@@ -382,6 +383,60 @@ void test_uart_set_baud_under_reader() {
               old.end());
     total += static_cast<uint32_t>(reader.got.size());
     (void)uart.read(buf, sizeof(buf));
+  }
+  CHECK(total > 10000U);
+  CHECK(uart.rx_overruns() == 0);
+}
+
+// A change of rate from a higher priority than the reader's, at any point of
+// its read(). Each rate's bytes have a value of their own, one more than the
+// last.
+struct Changer {
+  DmaUart* uart = nullptr;
+  uint32_t baud = 921600;
+  uint32_t left = 0;  // bytes to receive at the new rate
+  uint8_t value = 0;
+} changer;
+void changer_isr() {
+  changer.baud = changer.baud == 921600U ? 115200U : 921600U;
+  CHECK(changer.uart->set_baud(changer.baud));
+  changer.value++;
+  model::state.uart_in.assign(changer.left, changer.value);
+}
+
+void test_uart_read_under_set_baud() {
+  Rng rng(11);
+  DmaUart& uart = make_uart(11);
+  changer = {};
+  changer.uart = &uart;
+  mucore::irq::attach(TIM7_DAC_IRQn, changer_isr, reader_priority);
+  uint8_t buf[600];
+  uint8_t last = 0;
+  uint32_t total = 0;
+  uint32_t received[256]{};
+  for (int i = 0; i < 2500; i++) {
+    vary_timing(rng);
+    model::state.barrier_steps = 1U + rng() % 20U;
+    const uint32_t before = changer.left;
+    model::run(rng() % 6000U);
+    changer.left = 1U + rng() % 500U;
+    const uint8_t value = changer.value;
+    NVIC_SetPendingIRQ(TIM7_DAC_IRQn);
+    CHECK(uart.available() <= before + changer.left);
+    const size_t n = uart.read(buf, 1U + rng() % sizeof(buf));
+    while (changer.value == value) model::run(1);
+    for (size_t k = 0; k < n; k++) {
+      // In order, and from the rate before the change or the one after it. The
+      // last bytes meant for an earlier rate can still arrive at the next.
+      CHECK(static_cast<uint8_t>(buf[k] - value + 1U) <= 2U);
+      CHECK(k == 0U || static_cast<uint8_t>(buf[k] - last) <= 2U);
+      if (buf[k] != last) received[buf[k]] = 0;
+      last = buf[k];
+      received[last]++;
+    }
+    // And no more than there was.
+    if (n != 0U && last == value) CHECK(received[last] <= before);
+    total += static_cast<uint32_t>(n);
   }
   CHECK(total > 10000U);
   CHECK(uart.rx_overruns() == 0);
@@ -492,6 +547,7 @@ int main() {
   test_uart_rx_overrun();
   test_uart_set_baud();
   test_uart_set_baud_under_reader();
+  test_uart_read_under_set_baud();
   test_uart_errors();
   test_ring_position();
   test_exti_lines();

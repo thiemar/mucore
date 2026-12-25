@@ -309,9 +309,32 @@ void enable_channel(Channel& c, uint32_t v) {
   c.position = 0;
 }
 
+// The peripheral may ask this channel for a transfer at any time.
+bool may_be_asked(const Channel& c) {
+  switch (c.mux->CCR.raw) {
+    case 10:
+      return (SPI1->CR2.raw & SPI_CR2_RXDMAEN) != 0U;
+    case 11:
+      return (SPI1->CR2.raw & SPI_CR2_TXDMAEN) != 0U;
+    case 24:
+      return (USART1->CR1.raw & USART_CR1_UE) != 0U &&
+             (USART1->CR3.raw & USART_CR3_DMAR) != 0U;
+    case 25:
+      return (USART1->CR1.raw & USART_CR1_UE) != 0U &&
+             (USART1->CR3.raw & USART_CR3_DMAT) != 0U;
+    default:
+      return false;
+  }
+}
+
 void write_channel(Channel& c, ModelReg& r, uint32_t v) {
   const bool enabled = (c.regs->CCR.raw & dma_enable) != 0U;
   if (&r == &c.regs->CCR) {
+    // RM0440 12.4.5: or it cannot be set up and enabled again.
+    if (enabled && (v & dma_enable) == 0U && c.regs->CNDTR.raw != 0U &&
+        may_be_asked(c)) {
+      fail("a channel stopped while it may be asked for a transfer");
+    }
     if (!enabled && (v & dma_enable) != 0U) enable_channel(c, v);
   } else if (enabled) {
     fail("a channel set up while it is enabled");

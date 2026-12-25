@@ -106,6 +106,9 @@ void DmaSpiBus::on_irq() {
 }
 
 void DmaSpiBus::finish(bool ok) {
+  // One that is cut short may still ask the channels for bytes, and they must
+  // not be stopped while it does (RM0440 section 12.4.5).
+  if (!ok) reg_->CR2 &= ~(SPI_CR2_TXDMAEN | SPI_CR2_RXDMAEN);
   dma::stop(rx_dma_);
   dma::stop(tx_dma_);
   ok = release(cs_) && ok;
