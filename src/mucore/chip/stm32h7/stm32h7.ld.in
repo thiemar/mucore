@@ -5,8 +5,8 @@
  *           hold µBL's handoff block and stay untouched
  *   AXI     DMA buffers (first @MUCORE_DMA_SIZE@ bytes, non-cacheable via MPU) and
  *           large buffers (.axi_bss), plus .noinit fault records
- *   ITCM    code copied at startup (.itcm_text): the tick interrupt and the scheduler, so that
- *           a cache miss does not delay them
+ *   ITCM    code copied at startup (.itcm_text): the tick interrupt and, unless NO_ITCM_SCHED
+ *           is given, the scheduler, so that a cache miss does not delay them
  */
 ENTRY(Reset_Handler)
 
@@ -39,7 +39,6 @@ SECTIONS
     {
         _stext_itcm = .;
         *(.itcm_text .itcm_text.*)
-        *(.text._ZN6mucore5sched*)   /* mucore::sched: tick, release, group entry */
 @MUCORE_ITCM_TEXT_EXTRA@        . = ALIGN(4);
         _etext_itcm = .;
     } > ITCM AT > FLASH
