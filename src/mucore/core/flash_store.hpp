@@ -20,17 +20,19 @@ namespace mucore::flash_store {
 
 namespace detail {
 
-// Read the record in page p into `out`; true if it is valid.
+// Read page p into `out`, which may not be a valid record.
 template <typename T>
-bool read_record(const hal::FlashStorage& flash, size_t p, T& out) {
+bool read_page(const hal::FlashStorage& flash, size_t p, T& out) {
   static_assert(std::is_trivially_copyable_v<T>,
                 "flash_store record must be trivially copyable");
-  return flash.read(p, 0, reinterpret_cast<uint8_t*>(&out), sizeof(T)) &&
-         out.valid();
+  return flash.read(p, 0, reinterpret_cast<uint8_t*>(&out), sizeof(T));
 }
 
 struct Newest {
   bool found = false;
+  // Every page could be read. If not, there may be a newer record, which
+  // save() and erase() must not erase first.
+  bool complete = true;
   size_t page = 0;
   uint32_t seq = 0;
 };
@@ -41,10 +43,16 @@ Newest find_newest(const hal::FlashStorage& flash, T& scratch) {
   Newest best;
   const size_t pages = flash.page_count();
   for (size_t p = 0; p < pages; p++) {
-    if (!read_record(flash, p, scratch)) continue;
+    if (!read_page(flash, p, scratch)) {
+      best.complete = false;
+      continue;
+    }
+    if (!scratch.valid()) continue;
     const uint32_t seq = scratch.seq;
     if (!best.found || static_cast<int32_t>(seq - best.seq) > 0) {
-      best = Newest{true, p, seq};
+      best.found = true;
+      best.page = p;
+      best.seq = seq;
     }
   }
   return best;
@@ -73,7 +81,8 @@ inline bool holds(const hal::FlashStorage& flash, size_t p, const void* data,
 template <typename T>
 bool load(const hal::FlashStorage& flash, T& out) {
   const detail::Newest newest = detail::find_newest(flash, out);
-  if (!newest.found || !detail::read_record(flash, newest.page, out)) {
+  if (!newest.found || !detail::read_page(flash, newest.page, out) ||
+      !out.valid()) {
     out = T::defaults();
     return false;
   }
@@ -95,6 +104,7 @@ bool save(hal::FlashStorage& flash, T& record) {
     T scratch{};
     newest = detail::find_newest(flash, scratch);
   }
+  if (!newest.complete) return false;
 
   record.clamp();
   if (newest.found) {
@@ -118,14 +128,15 @@ bool save(hal::FlashStorage& flash, T& record) {
 // ones. On failure `record` is unchanged, matching the flash.
 template <typename T>
 bool erase(hal::FlashStorage& flash, T& record) {
-  size_t newest = 0;
+  detail::Newest newest;
   {
     T scratch{};
-    newest = detail::find_newest(flash, scratch).page;
+    newest = detail::find_newest(flash, scratch);
   }
+  if (!newest.complete) return false;
   const size_t pages = flash.page_count();
   for (size_t i = 1; i <= pages; i++) {
-    if (!flash.erase_page((newest + i) % pages)) return false;
+    if (!flash.erase_page((newest.page + i) % pages)) return false;
   }
   record = T::defaults();
   return true;
