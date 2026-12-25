@@ -187,6 +187,23 @@ class CombineImagesTest(unittest.TestCase):
             subprocess.run([*command, "--app-offset", "48"], cwd=root, check=True)
             self.assertEqual(output.read_bytes(), b"BL".ljust(48, b"\xff") + b"APP")
 
+    def test_offset_from_application_layout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bl.bin").write_bytes(b"BL")
+            (root / "app.bin").write_bytes(b"APP")
+            (root / "memory.ld").write_text(
+                "MEMORY\n{\n    FLASH (rx) : ORIGIN = (0x08000000 + (3 * 16)), LENGTH = 64\n}\n")
+            output = root / "image.bin"
+            command = [sys.executable, str(TOOLS_DIR / "combine_images.py"), "--bootloader", "bl.bin",
+                       "--app", "app.bin", "--app-layout", "memory.ld", "--output", str(output)]
+            result = subprocess.run([*command, "--app-offset", "32"], cwd=root, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("conflicts with the application linked at 0x30", result.stderr)
+            self.assertFalse(output.exists())
+            subprocess.run(command, cwd=root, check=True)
+            self.assertEqual(output.read_bytes(), b"BL".ljust(48, b"\xff") + b"APP")
+
     def test_combine_padding_and_overflow_rejection(self) -> None:
         script = TOOLS_DIR / "combine_images.py"
         with tempfile.TemporaryDirectory() as tmp:
