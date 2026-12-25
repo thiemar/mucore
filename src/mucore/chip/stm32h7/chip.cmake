@@ -63,5 +63,14 @@ else()
 }")
 endif()
 
+# ITCM_TEXT: linker input section descriptions, e.g. "*(.text._ZN3app4stepEv*)" or
+# "*libgcc.a:_aeabi_uldivmod.o(.text .text.*)", for code that cannot carry a section
+# attribute: library code, and inline functions under LTO, which drops the attribute.
+# LTO gives functions sections of their own only with -ffunction-sections on the link.
+set(MUCORE_ITCM_TEXT_EXTRA "")
+foreach(_itcm_pat IN LISTS MUCORE_ITCM_TEXT)
+    string(APPEND MUCORE_ITCM_TEXT_EXTRA "        ${_itcm_pat}\n")
+endforeach()
+
 configure_file("${MUCORE_ROOT}/src/mucore/chip/stm32h7/stm32h7.ld.in" "${CMAKE_BINARY_DIR}/mucore.ld" @ONLY)
 set(MUCORE_LINKER_SCRIPT "${CMAKE_BINARY_DIR}/mucore.ld")
