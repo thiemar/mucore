@@ -68,6 +68,11 @@ endif()
 # attribute: library code, and inline functions under LTO, which drops the attribute.
 # LTO gives functions sections of their own only with -ffunction-sections on the link.
 set(MUCORE_ITCM_TEXT_EXTRA "")
+# The scheduler (mucore::sched: tick, release, group entry) takes about 1 KB. NO_ITCM_SCHED leaves
+# it in flash, where a cache miss can delay it.
+if(NOT MUCORE_NO_ITCM_SCHED)
+    string(APPEND MUCORE_ITCM_TEXT_EXTRA "        *(.text._ZN6mucore5sched*)\n")
+endif()
 foreach(_itcm_pat IN LISTS MUCORE_ITCM_TEXT)
     string(APPEND MUCORE_ITCM_TEXT_EXTRA "        ${_itcm_pat}\n")
 endforeach()
