@@ -22,7 +22,6 @@ void Scheduler::reset() {
     rt_[i].last_us.store(0, std::memory_order_relaxed);
     rt_[i].max_us.store(0, std::memory_order_relaxed);
     rt_[i].periodic.store(false, std::memory_order_relaxed);
-    rt_[i].stamped.store(false, std::memory_order_relaxed);
   }
 }
 
@@ -67,9 +66,8 @@ bool Scheduler::due(unsigned g) {
 void Scheduler::release(unsigned g, uint32_t now) {
   Runtime& r = rt_[g];
   // Latency counts from the first of the releases that one run serves.
-  if (!r.stamped.load(std::memory_order_relaxed)) {
-    r.release_cycles.store(now, std::memory_order_relaxed);
-    r.stamped.store(true, std::memory_order_relaxed);
+  if (r.release_cycles.load(std::memory_order_relaxed) == 0U) {
+    r.release_cycles.store(now != 0U ? now : 1U, std::memory_order_relaxed);
   }
   backend::pend(g);
 }
@@ -117,8 +115,12 @@ void Scheduler::hold(unsigned g, bool held) {
 void Scheduler::run_group(unsigned g) {
   if (g >= count_ || cfg_[g].fn == nullptr) return;
   // From here a wake or a tick asks for another run and stamps its own release.
-  rt_[g].stamped.store(false, std::memory_order_relaxed);
-  const uint32_t start = rt_[g].release_cycles.load(std::memory_order_relaxed);
+  // Taking the stamp is one step, so that neither run can get the other's.
+  uint32_t start =
+      rt_[g].release_cycles.exchange(0U, std::memory_order_relaxed);
+  // A wake just before that step was served by the run that took the stamp, but
+  // has asked for this one too.
+  if (start == 0U) start = backend::cycles();
   const bool periodic = rt_[g].periodic.load(std::memory_order_relaxed);
   cfg_[g].fn();
   if (periodic) rt_[g].periodic.store(false, std::memory_order_release);

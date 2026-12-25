@@ -591,6 +591,40 @@ void test_vendor_callback_may_reply() {
   CHECK(l.mac.tx_len == 1U);
 }
 
+Link* g_callback_link = nullptr;
+int g_callback_intact = 0;
+void vendor_action_preempted_by_poll(const uint8_t* /*src*/,
+                                     const uint8_t* /*oui*/,
+                                     const uint8_t* body, size_t len, int8_t) {
+  uint8_t before[64]{};
+  CHECK(len <= sizeof(before));
+  std::memcpy(before, body, len);
+  uint8_t payload[200];
+  std::memset(payload, 0xEE, sizeof(payload));
+  static Frame next;
+  next = Link::data(kSta, kPeer, kEtherTypeIpv4, payload, sizeof(payload), 71U);
+  g_callback_link->deliver(next);
+  if (std::memcmp(body, before, len) == 0) g_callback_intact++;
+}
+
+// A poll() from a higher priority while the callback runs must not put the next
+// frame where the callback is still reading its own.
+void test_poll_leaves_the_callback_its_frame() {
+  Link l;
+  l.associate(false);
+  g_callback_link = &l;
+  g_callback_intact = 0;
+  l.sta.set_vendor_action_callback(vendor_action_preempted_by_poll);
+  const uint8_t oui[3] = {0x18, 0xFE, 0x34};
+  const uint8_t body[40] = "payload of the vendor action";
+  Frame f{};
+  f.len = build_vendor_action(f.data, sizeof(f.data), kSta, kPeer, kBroadcast,
+                              70U, oui, body, sizeof(body));
+  l.deliver(f);
+  CHECK(g_callback_intact == 1);
+  CHECK(l.recv() == 14U + 200U);  // the poll() that was interrupted takes it
+}
+
 // recv_eth() skips frames left over from a connection that has ended, without
 // losing the ones that follow them in the queue.
 void test_stale_eth_frames_are_skipped() {
@@ -688,6 +722,7 @@ int main() {
   test_scan_dwells_on_first_channel();
   test_preempting_calls_back_off();
   test_vendor_callback_may_reply();
+  test_poll_leaves_the_callback_its_frame();
   test_stale_eth_frames_are_skipped();
   test_eth_round_trip();
   return test::result();

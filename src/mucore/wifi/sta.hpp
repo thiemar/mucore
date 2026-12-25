@@ -171,6 +171,9 @@ class WifiSta {
 
   hal::WifiMac& mac_;
   std::atomic<bool> busy_{false};
+  // Held by poll() throughout, also while the vendor action callback runs and
+  // busy_ is free: the callback reads from rx_mpdu_buf_.
+  std::atomic<bool> polling_{false};
   bool initialized_ = false;
   StaState state_ = StaState::idle;
 
