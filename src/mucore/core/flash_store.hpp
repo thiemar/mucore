@@ -60,9 +60,10 @@ bool save(hal::FlashStorage& flash, T& record) {
   bool found = false;
   for (size_t p = 0; p < pages; p++) {
     T candidate{};
+    // This could be the newest record, which must not be erased first.
     if (!flash.read(p, 0, reinterpret_cast<uint8_t*>(&candidate),
                     sizeof(candidate)))
-      continue;
+      return false;
     if (!candidate.valid()) continue;
     if (!found || static_cast<int32_t>(candidate.seq - best_seq) > 0) {
       best_seq = candidate.seq;
@@ -103,11 +104,11 @@ bool erase(hal::FlashStorage& flash, T& record) {
   bool found = false;
   for (size_t p = 0; p < pages; p++) {
     T candidate{};
+    // As in save().
     if (!flash.read(p, 0, reinterpret_cast<uint8_t*>(&candidate),
-                    sizeof(candidate)) ||
-        !candidate.valid()) {
-      continue;
-    }
+                    sizeof(candidate)))
+      return false;
+    if (!candidate.valid()) continue;
     if (!found || static_cast<int32_t>(candidate.seq - best_seq) > 0) {
       best_seq = candidate.seq;
       newest = p;
