@@ -45,6 +45,41 @@ struct {
   unsigned silenced = 0;
 } line;
 
+// The TDMA's array base registers are cleared after every reset, and only then:
+// other jobs rely on them.
+void test_bases() {
+  const auto fill = [](uint32_t v) {
+    for (uintptr_t r = 0x70U; r <= 0x94U; r += 4U) mmio::write(kTdma + r, v);
+  };
+  const auto all = [](uint32_t v) {
+    for (uintptr_t r = 0x70U; r <= 0x94U; r += 4U) {
+      if (mmio::read(kTdma + r) != v) return false;
+    }
+    return true;
+  };
+  constexpr uint32_t kOther = 0x12345678U;  // what a reset might leave
+  tpu::Options options;
+  options.keep_clocked = true;
+  options.recovery = tpu::Recovery::reset_and_settle;
+  CHECK(tpu::open(options) == tpu::Status::ok);
+  const tpu_platform p = tpu::platform();
+  fill(kOther);
+  CHECK(p.prepare(nullptr) && all(0U));
+  p.release(nullptr);
+  fill(kOther);  // no reset: left alone
+  CHECK(p.prepare(nullptr) && all(kOther));
+  CHECK(p.recover(nullptr) && all(0U));
+  p.release(nullptr);
+  options.keep_clocked = false;
+  CHECK(tpu::set_options(options));
+  for (int i = 0; i < 2; i++) {
+    fill(kOther);
+    CHECK(p.prepare(nullptr) && all(0U));
+    p.release(nullptr);
+  }
+  CHECK(tpu::close());
+}
+
 void test_job(const tpu::Options& options) {
   mmio::write(kClockGates, 0x100U);
   CHECK(tpu::open(options) == tpu::Status::ok && tpu::is_open());
@@ -54,14 +89,15 @@ void test_job(const tpu::Options& options) {
     CHECK(p.prepare(nullptr) && !p.prepare(nullptr));
     CHECK(!tpu::close());  // a job is in flight
     CHECK(mmio::read(kClockGates) == (0x100U | kGates));
+    line.silenced = 0;
     p.arm(nullptr);
     CHECK((line.priority != 0U) == options.irq);
-    if (options.irq) {
-      line.handler();
-      CHECK(line.priority == 0U);
-    }
+    // The interrupt comes before the driver sees the end of the first job, and
+    // not at all in the second one.
+    if (options.irq && i == 0U) line.handler();
     p.disarm(nullptr);
     p.release(nullptr);
+    CHECK(line.priority == 0U && line.silenced == (options.irq ? 1U : 0U));
     CHECK((mmio::read(kClockGates) == 0x100U) == !options.keep_clocked);
   }
   CHECK(tpu::close() && !tpu::is_open() && !ram.vacated);
@@ -163,6 +199,7 @@ int main() {
     options.irq = (i & 2U) != 0U;
     test_job(options);
   }
+  test_bases();
   test_unfinished_restore();
   return test::result();
 }

@@ -6,8 +6,8 @@
 // for the TPU, sram::restore() stops the TPU, restores µBL to SRAM, and
 // returns the big core to µBL's poll loop; if restore fails, reset escalates
 // to a full-chip reset via watchdog 0. Watchdog 0 resets the entire SoC: the
-// boot ROM reloads fip.bin from SD or USB, and µBL retrains DDR (clearing its
-// contents).
+// boot ROM reloads fip.bin from SD or USB, and µBL retrains DDR, whose contents
+// may or may not survive.
 #include "mucore/hal/platform.hpp"
 
 #include <atomic>
@@ -87,13 +87,16 @@ struct NoteStartCause {
     if (next_start == kSoftwareReset) {
       start_cause = Cause::software;
     } else if (next_start == kStarted) {
-      // Small core re-entered µBL without platform::reset() (e.g., µBL restart
-      // or fault) while DDR remained intact. Full-chip resets clear DDR.
+      // DDR remained intact, but platform::reset() did not run: the small core
+      // re-entered µBL (e.g., µBL restart or fault), or the chip was reset
+      // (e.g., by watchdog 0).
       start_cause = Cause::restart;
     } else {
       start_cause = Cause::power_on;
     }
     next_start = kStarted;
+    // A chip reset drops the D-cache but can leave the DDR as it was.
+    cache::dcache_clean(&next_start, sizeof(next_start));
   }
 };
 NoteStartCause note_start_cause;

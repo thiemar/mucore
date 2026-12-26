@@ -16,6 +16,10 @@
 // drop concurrent hardware interrupts. Pending registers are therefore never
 // written by software; software-pended work runs through the CLINT software
 // interrupt (soft_pend), gated against the current PLIC threshold.
+//
+// The threshold and the source priorities are kept in RAM as well, so that an
+// interrupt does not read them over the bus. Change them only through these
+// functions, or put them back before unmasking interrupts.
 #pragma once
 
 #include <cstdint>

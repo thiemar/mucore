@@ -55,6 +55,7 @@ class UsbSerialJtag final : public hal::UartPort {
   void on_irq();
 
  private:
+  void drain_rx();
   void pump_tx();
 
   uint8_t irq_priority_;

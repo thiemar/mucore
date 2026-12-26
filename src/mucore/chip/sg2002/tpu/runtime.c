@@ -183,10 +183,12 @@ static int reclaim(tpu_context *ctx) {
   return TPU_OK;
 }
 
-/* Zero the eight array base registers and two high-word registers once per job
- * so descriptors use direct physical addresses. */
-static void set_bases(tpu_context *ctx) {
-  for (unsigned i = 0; i < 10; ++i) write_reg(ctx, D_ARRAY + 4u * i, 0);
+/* Eight array base registers and two of high words. */
+void tpu_clear_bases(const tpu_platform *port) {
+  for (unsigned i = 0; i < 10; ++i) {
+    port->write32(port->user, D_ARRAY + 4u * i, 0);
+    port->barrier(port->user);
+  }
 }
 
 /* Reset both engines' sync IDs and clear pending events before each group or
@@ -261,7 +263,6 @@ static int launch(tpu_context *ctx, uint32_t timeout_ticks, bool pio) {
   ctx->timeout_ticks = timeout_ticks;
   ctx->start_tick = p->ticks(p->user);
   hand_over(ctx);
-  set_bases(ctx);
   return TPU_OK;
 }
 
@@ -274,6 +275,17 @@ int tpu_submit(tpu_context *ctx, uint32_t timeout_ticks) {
   rc = launch(ctx, timeout_ticks, false);
   if (rc != TPU_OK) return rc;
   return start_group(ctx, 0);
+}
+
+int tpu_resubmit(tpu_context *ctx, uint32_t timeout_ticks) {
+  if (!ctx) return TPU_EINVAL;
+  if (ctx->state == TPU_RUNNING) return TPU_EBUSY;
+  /* An inline copy leaves no commands: it reuses the first group. */
+  if (ctx->state != TPU_IDLE || (!ctx->nd && !ctx->nt)) return TPU_ESTATE;
+  ctx->state = TPU_BUILDING;
+  const int rc = tpu_submit(ctx, timeout_ticks);
+  if (ctx->state == TPU_BUILDING) ctx->state = TPU_IDLE; /* not started */
+  return rc;
 }
 
 static void acknowledge_dma(tpu_context *ctx) {

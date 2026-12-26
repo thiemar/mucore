@@ -42,11 +42,13 @@ struct StaStats {
   uint32_t data_tx = 0;
   uint32_t decrypt_fail = 0;
   uint32_t replay_drop = 0;
-  uint32_t fragment_drop = 0;
+  uint32_t fragment_drop = 0;  // fragments that never made a whole frame
   uint32_t duplicate_drop = 0;
   uint32_t disconnects = 0;
   uint32_t gtk_rotations = 0;
   uint32_t ptk_rekeys = 0;
+  uint32_t reassembled = 0;  // frames put together from fragments
+  uint32_t queue_drop = 0;   // frames that recv_eth() was too late for
 };
 
 // Execution contexts (single core, priority-preemptive rate groups):
@@ -144,6 +146,20 @@ class WifiSta {
     uint8_t data[kMaxEthFrameBytes]{};
   };
 
+  // An 802.11 data frame body (LLC/SNAP header and payload) arriving in
+  // fragments.
+  struct FragSlot {
+    uint64_t start_us = 0;  // 0 if the slot is free
+    uint64_t pn = 0;        // CCMP packet number of the last fragment
+    uint16_t seq = 0;
+    uint16_t len = 0;
+    uint8_t next = 0;  // fragment number expected next; 0 if the slot is free
+    uint8_t tid_slot = 0;
+    bool encrypted = false;
+    uint8_t src_mac[6]{};
+    uint8_t data[8U + kMaxEthFrameBytes - 14U]{};
+  };
+
   void reset_connection_state();
   void drop_link(uint64_t now_us);
   void record_scan_result(const BeaconInfo& info);
@@ -157,6 +173,12 @@ class WifiSta {
                          const hal::WifiRxMeta& meta, uint64_t now_us);
   void handle_data_frame(const MacHeader& hdr, uint8_t* mpdu, size_t len,
                          uint64_t now_us);
+  // Add a fragment's decrypted body to its frame. Once that is complete,
+  // returns true with `body` and `len` set to the whole of it, which stays
+  // valid until the next fragment arrives.
+  bool add_fragment(const MacHeader& hdr, size_t tid_slot, uint64_t pn,
+                    uint64_t now_us, const uint8_t*& body, size_t& len);
+  void drop_fragments(FragSlot& slot);
   void handle_eapol(const uint8_t* eapol, size_t eapol_len, bool was_encrypted,
                     uint64_t now_us);
   bool install_gtk_if_changed(const GtkInfo& gtk, const uint8_t key_rsc[8]);
@@ -220,9 +242,12 @@ class WifiSta {
   uint64_t rx_pn_gtk_[4][kNumReplaySlots]{};
   // Sequence Control of the last unicast data frame per TID (same slots), for
   // discarding MAC-level retries that were already received. kNoSeqCtrl cannot
-  // match: it has a non-zero fragment number, and fragments are dropped first.
-  static constexpr uint16_t kNoSeqCtrl = 0xFFFFU;
-  uint16_t last_seq_ctrl_[kNumReplaySlots]{};
+  // match a 16-bit field.
+  static constexpr uint32_t kNoSeqCtrl = 0x10000U;
+  uint32_t last_seq_ctrl_[kNumReplaySlots]{};
+  // IEEE 802.11-2020 §10.5 asks for three frames at a time.
+  static constexpr size_t kNumFragSlots = 3U;
+  FragSlot frag_slots_[kNumFragSlots]{};
   uint64_t last_eapol_replay_ = 0ULL;
   bool have_eapol_replay_ = false;
   uint32_t nonce_counter_ = 1U;

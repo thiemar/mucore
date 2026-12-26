@@ -8,7 +8,7 @@ namespace mucore::fault {
 namespace {
 
 constexpr uint32_t kMagicValue = 0xFA017EC0U;
-// Retained across small-core resets (DDR contents persist until chip reset).
+// Retained across small-core resets, and often across chip resets too.
 __attribute__((section(".noinit"))) Record retained;
 Record previous;
 bool have_previous = false;
@@ -49,6 +49,9 @@ void check_previous() {
   } else if (retained.magic != kMagicValue) {
     retained = Record{kMagicValue, 0, 0, 0, 0, 0, 0, 0, 0};
   }
+  // A chip reset drops the D-cache but can leave the DDR as it was: without
+  // this, the next start would report the same fault again.
+  cache::dcache_clean(&retained, sizeof(retained));
 }
 
 const Record* last() { return have_previous ? &previous : nullptr; }

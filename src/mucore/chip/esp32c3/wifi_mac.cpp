@@ -364,11 +364,19 @@ void WifiMac::reload_rx_descriptors() {
 
 // Chain every descriptor that receive() is not holding and give the chain to
 // the hardware.
+//
+// The hardware only takes a new base when it has run out of descriptors. Until
+// then it goes on from RX_DESCR_NEXT, so the chain has to start there. With
+// another head, the next frame would look like the end of an oversized one, or
+// its descriptor would never be looked at.
 void WifiMac::init_rx_dma() {
   rx_head_ = kNoDesc;
   rx_tail_ = kNoDesc;
   rx_chained_ = 0U;
-  for (uint8_t i = 0U; i < kRxDmaCount; i++) {
+  const uint8_t hw_next = rx_desc_at(kRxDescrNextReg);
+  const uint8_t first = hw_next == kNoDesc ? uint8_t{0U} : hw_next;
+  for (uint8_t n = 0U; n < kRxDmaCount; n++) {
+    const uint8_t i = static_cast<uint8_t>((first + n) % kRxDmaCount);
     if (!rx_slots_[i].in_chain) continue;
     rx_descs_[i].flags = kRxDescReadyFlags;
     rx_descs_[i].buf = bus_addr(rx_dma_bufs_[i]);
@@ -395,10 +403,12 @@ void WifiMac::restart_rx_dma() {
   last_rx_us_ = platform::time_us();
 }
 
-// Rebuild the RX chain if nothing has come off it for kRxStallUs. A frame that
-// used up every free descriptor before its end would leave no EOF anywhere and
-// stop reception for good. A quiet channel looks the same from here, and there
-// a restart costs nothing. Runs with the MAC interrupt masked.
+// Rebuild the RX chain if nothing has come off it for kRxStallUs, in case the
+// driver has lost its place. A quiet channel looks the same from here, so this
+// must not cost the next frame, unless that one is coming in at this moment. It
+// is not what ends a frame that found too few free descriptors: the hardware
+// waits in the middle of that one until receive() returns a buffer. Runs with
+// the MAC interrupt masked.
 void WifiMac::check_rx_stall() {
   if (platform::time_us() - last_rx_us_ < kRxStallUs) return;
   bool wake = false;
@@ -407,9 +417,11 @@ void WifiMac::check_rx_stall() {
   if (wake && wakeup_ != nullptr) wakeup_();
 }
 
-// Map a descriptor's bus address back to its index, or kNoDesc if the address
-// is not one of ours.
-uint8_t WifiMac::rx_desc_at(uint32_t addr) const {
+// Index of the descriptor that an RX pointer register holds the address of, or
+// kNoDesc if that is not one of ours. The register has the low 20 bits.
+uint8_t WifiMac::rx_desc_at(uint32_t pointer_reg) const {
+  const uint32_t high = mmio::read(kMacDmaAddrHighReg) & 0xFFF00000U;
+  const uint32_t addr = high | (mmio::read(pointer_reg) & 0x000FFFFFU);
   const uint32_t off = addr - bus_addr(&rx_descs_[0]);
   if (off >= sizeof(rx_descs_) || (off % sizeof(DmaDesc)) != 0U) return kNoDesc;
   return static_cast<uint8_t>(off / sizeof(DmaDesc));
@@ -683,10 +695,9 @@ void WifiMac::poll() {
 // frame is complete. ESP32-C3 Wi-Fi RX DMA signals completion by setting EOF
 // (bit 30) while leaving OWNER (bit 31) intact.
 //
-// The usual lldesc convention is that a frame larger than one buffer fills
-// several descriptors and only the last has EOF. The MAC has not been seen to
-// do this, but a head without EOF must never be waited on once a later
-// descriptor has it: DMA fills the chain in order, so that head is finished.
+// A frame larger than one buffer fills several descriptors and only the last
+// has EOF, so a head without EOF must not be waited on once a later descriptor
+// has it: DMA fills the chain in order, so that head is finished.
 uint8_t WifiMac::find_rx_frame_end() const {
   dma_fence();
   for (uint8_t i = rx_head_; i != kNoDesc; i = rx_slots_[i].next) {
@@ -758,9 +769,7 @@ void WifiMac::append_rx_desc(uint8_t index) {
   rx_tail_ = index;
   reload_rx_descriptors();
   if (mmio::read(kRxDescrNextReg) == 0U) {
-    const uint32_t last_off = mmio::read(kRxDescrLastReg) & 0x000FFFFFU;
-    const uint32_t high = mmio::read(kMacDmaAddrHighReg) & 0xFFF00000U;
-    const uint8_t last = rx_desc_at(last_off | high);
+    const uint8_t last = rx_desc_at(kRxDescrLastReg);
     if (last != kNoDesc && last != index && rx_descs_[last].next != 0U) {
       mmio::write(kRxDescrBaseReg, rx_descs_[last].next);
       reload_rx_descriptors();

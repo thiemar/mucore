@@ -150,10 +150,11 @@ python3 uploader.py --port /dev/cu.usbmodem101 build/licheervnano/licheervnano_b
 ```
 
 The bring-up application enumerates as `"LicheeRV Nano mucore"` and accepts single-character
-console commands: `i` status report (scheduler, DDR record, big core), `j` big-core job, `m`
-vacate TPU SRAM, `x` overwrite TPU SRAM to test restore on reset, `p`/`q`/`u` PLIC diagnostics,
-`t` hardware TPU verification suite (`tpu_suite.cpp`), `f` synchronous fault capture, `r`
-small-core reset, `b` reboot to µBL, `w` start watchdog 0, and `h` hang for watchdog chip reset.
+console commands: `i` status report (scheduler, DDR record, big core), `j` big-core job, `k`
+big-core traps, `l` SRAM hand-over around long big-core jobs, `m` vacate TPU SRAM, `x` overwrite
+TPU SRAM to test restore on reset, `p`/`q`/`u` PLIC diagnostics, `t` hardware TPU verification
+suite (`tpu_suite.cpp`), `f` synchronous fault capture, `r` small-core reset, `b` reboot to µBL,
+`w` start watchdog 0, and `h` hang for watchdog chip reset (after `w`).
 
 Hardware verification on a Sipeed LicheeRV Nano with L1 D-cache enabled on both C906 cores
 (`tests/licheervnano/main.cpp`, `src/mucore/chip/sg2002/tpu/README.md`):
@@ -171,14 +172,14 @@ Hardware verification on a Sipeed LicheeRV Nano with L1 D-cache enabled on both 
   diagnostics across the small-core reset; watchdog 0 resets the chip into the boot ROM, and the
   combined `licheervnano_bringup-fip.bin` stages and boots cleanly over USB download mode.
 - µBL DDR3-1866 training reports 256 MiB ready at `0x80000000` in ~6.3 ms, and the on-board TPU
-  verification suite passes all 164 checks and 11 probes with D-cache enabled (14–15 µs avg for
+  verification suite passes all 167 checks and 11 probes with D-cache enabled (14–15 µs avg for
   polled small list jobs with clocks kept, 18 µs avg with PLIC 52 armed + `wfi`, and 110–112 µs
   overlapped for 6 × 16 KiB tiles; see `src/mucore/chip/sg2002/tpu/README.md`).
 
 Current SG2002 limitations: peripheral drivers are limited to GPIO, USB CDC-ACM, watchdog, and
 TPU; `mucore.py init` does not yet scaffold SG2002 projects; and a full chip reset (such as a
-watchdog timeout) retrains DDR and clears `.noinit`, so it currently reports as `power-on` rather
-than an abnormal reset.
+watchdog timeout) retrains DDR, whose contents may or may not survive: it reports as `restart`
+if they do and as `power-on` if they do not, never as a watchdog reset.
 
 ### 6. Sync agent rules & skills into a consumer repo
 

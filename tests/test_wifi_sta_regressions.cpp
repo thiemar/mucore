@@ -36,7 +36,7 @@ struct Frame {
   uint8_t data[mucore::hal::WifiMac::max_mpdu_bytes]{};
 };
 
-// Records what the STA transmits and hands it one received frame at a time.
+// Records what the STA transmits and hands it the received frames.
 class ScriptedMac final : public mucore::hal::WifiMac {
  public:
   static constexpr size_t kMaxTx = 32;
@@ -75,7 +75,8 @@ class ScriptedMac final : public mucore::hal::WifiMac {
     const size_t n = rx->len;
     meta = mucore::hal::WifiRxMeta{};
     std::memcpy(out, rx->data, n);
-    rx = nullptr;
+    rx_count--;
+    rx = rx_count > 0U ? rx + 1 : nullptr;
     return n;
   }
 
@@ -84,7 +85,8 @@ class ScriptedMac final : public mucore::hal::WifiMac {
   void (*on_preempt)(WifiSta&) = nullptr;
   WifiSta* preempt_sta = nullptr;
 
-  const Frame* rx = nullptr;
+  const Frame* rx = nullptr;  // the next of rx_count received frames
+  size_t rx_count = 0;
   Frame tx[kMaxTx]{};
   size_t tx_len = 0;
   uint8_t channel_log[kMaxChannelLog]{};
@@ -113,6 +115,7 @@ struct Link {
 
   void deliver(const Frame& f) {
     mac.rx = &f;
+    mac.rx_count = 1U;
     sta.poll(now);
   }
 
@@ -138,12 +141,37 @@ struct Link {
   static Frame encrypt(const Frame& clear, const uint8_t key[16],
                        uint8_t key_id, uint64_t pn) {
     Frame f{};
+    const size_t hdr = (clear.data[0] & 0x80U) != 0U ? 26U : 24U;
     f.len =
-        crypto::ccmp_encrypt(key, key_id, pn, clear.data, 24U, clear.data + 24U,
-                             clear.len - 24U, f.data, sizeof(f.data));
+        crypto::ccmp_encrypt(key, key_id, pn, clear.data, hdr, clear.data + hdr,
+                             clear.len - hdr, f.data, sizeof(f.data));
     CHECK(f.len > 0U);
     return f;
   }
+  // Fragment `number` of a cleartext frame, whose body is cut every `chunk`
+  // bytes. With a TID it is sent as QoS Data.
+  static Frame fragment(const Frame& whole, size_t chunk, uint8_t number,
+                        int tid = -1) {
+    const size_t body = whole.len - 24U;
+    const size_t at = chunk * number;
+    CHECK(at < body);
+    const size_t n = body - at < chunk ? body - at : chunk;
+    Frame f{};
+    std::memcpy(f.data, whole.data, 24U);
+    f.data[22] = static_cast<uint8_t>(f.data[22] | number);
+    if (at + n < body)
+      f.data[1] = static_cast<uint8_t>(f.data[1] | kFcMoreFrag);
+    size_t hdr = 24U;
+    if (tid >= 0) {
+      f.data[0] = static_cast<uint8_t>(f.data[0] | 0x80U);
+      f.data[24] = static_cast<uint8_t>(tid);
+      hdr = 26U;
+    }
+    std::memcpy(f.data + hdr, whole.data + 24U + at, n);
+    f.len = hdr + n;
+    return f;
+  }
+
   Frame encrypt_ptk(const Frame& clear, uint64_t pn) const {
     return encrypt(clear, ptk + 32U, 0U, pn);
   }
@@ -267,6 +295,23 @@ struct Link {
     CHECK(sta.is_connected());
     mac.tx_len = 0U;
   }
+
+  // Send M1 of a pairwise rekey and get the PTK it leads to from our M2, which
+  // is encrypted under the old one.
+  void start_rekey(uint16_t seq, const uint8_t new_anonce[32], uint64_t m1_pn,
+                   uint8_t new_ptk[48]) {
+    deliver(encrypt_ptk(m1(3U, seq, new_anonce), m1_pn));
+    CHECK(mac.tx_len == 1U);
+    Frame m2{};
+    std::memcpy(m2.data, mac.tx[0].data, 24U);
+    uint64_t pn = 0ULL;
+    uint8_t key_id = 0U;
+    CHECK(crypto::ccmp_decrypt(ptk + 32U, mac.tx[0].data, mac.tx[0].len,
+                               m2.data + 24U, sizeof(m2.data) - 24U, m2.len, pn,
+                               key_id));
+    m2.len += 24U;
+    derive_from_m2(m2, new_anonce, new_ptk);
+  }
 };
 
 // The AP retransmits M1 when M2 is slow to arrive, and may act on either M2.
@@ -304,20 +349,8 @@ void test_forged_cleartext_m1_during_rekey() {
     Link l;
     l.connect_wpa2();
     const uint8_t new_anonce[32] = {0x77};
-    l.deliver(l.encrypt_ptk(l.m1(3U, 20U, new_anonce), 50U));
-    CHECK(l.mac.tx_len == 1U);
-
-    // Our M2 is encrypted under the old PTK; recover its SNonce.
-    Frame m2{};
-    std::memcpy(m2.data, l.mac.tx[0].data, 24U);
-    uint64_t pn = 0ULL;
-    uint8_t key_id = 0U;
-    CHECK(crypto::ccmp_decrypt(l.ptk + 32U, l.mac.tx[0].data, l.mac.tx[0].len,
-                               m2.data + 24U, sizeof(m2.data) - 24U, m2.len, pn,
-                               key_id));
-    m2.len += 24U;
     uint8_t new_ptk[48]{};
-    l.derive_from_m2(m2, new_anonce, new_ptk);
+    l.start_rekey(20U, new_anonce, 50U, new_ptk);
 
     if (forge == 1) {
       const uint8_t evil[32] = {0x66};
@@ -331,26 +364,265 @@ void test_forged_cleartext_m1_during_rekey() {
   }
 }
 
-// Fragments are not reassembled, so neither end of a fragmented MSDU may reach
-// recv_eth() as if it were a whole frame.
-void test_fragments_are_dropped() {
+// A frame that recv_eth() must return as `want` was sent: same length, same
+// bytes after the addresses.
+bool received(Link& l, const Frame& want) {
+  uint8_t got[1600]{};
+  const size_t n = l.sta.recv_eth(got, sizeof(got));
+  const size_t len = want.len - 24U - 8U;  // without MAC and LLC/SNAP headers
+  return n == 14U + len && std::memcmp(got, kSta, 6U) == 0 &&
+         std::memcmp(got + 6U, kPeer, 6U) == 0 &&
+         std::memcmp(got + 12U, want.data + 24U + 6U, len + 2U) == 0;
+}
+
+Frame test_frame(size_t payload_len, uint16_t seq) {
+  uint8_t payload[WifiSta::kMaxEthFrameBytes - 14U];
+  CHECK(payload_len <= sizeof(payload));
+  for (size_t i = 0; i < payload_len; i++) {
+    payload[i] = static_cast<uint8_t>(i * 13U + (i >> 8) + seq);
+  }
+  return Link::data(kSta, kPeer, kEtherTypeIpv4, payload, payload_len, seq);
+}
+
+// Every station must put fragments back together (IEEE 802.11-2020 §10.5).
+void test_fragments_are_reassembled() {
+  constexpr size_t kLongest = WifiSta::kMaxEthFrameBytes - 14U;
+  for (const bool wpa2 : {false, true}) {
+    for (const int tid : {-1, 0, 6}) {
+      Link l;
+      if (wpa2) {
+        l.connect_wpa2();
+      } else {
+        l.associate(false);
+      }
+      uint64_t pn = 50U;
+      uint16_t seq = 4090U;  // wraps on the way
+      uint32_t frames = 0U;
+      const auto send = [&](const Frame& f) {
+        l.deliver(wpa2 ? l.encrypt_ptk(f, pn++) : f);
+      };
+      // Two halves, as a home router sent a 200-byte ping reply; an odd split;
+      // the longest frame in two, and in all 16 fragments there can be.
+      const size_t cases[][2] = {
+          {228U, 118U}, {40U, 7U}, {kLongest, 1000U}, {kLongest, 95U}};
+      for (const auto& c : cases) {
+        const Frame whole = test_frame(c[0], seq & 0x0FFFU);
+        seq += 5U;
+        const size_t count = (whole.len - 24U + c[1] - 1U) / c[1];
+        CHECK(count <= 16U);
+        for (size_t i = 0; i < count; i++) {
+          CHECK(l.recv() == 0U);  // nothing before the last one is in
+          send(Link::fragment(whole, c[1], static_cast<uint8_t>(i), tid));
+        }
+        CHECK(received(l, whole));
+        CHECK(l.sta.stats().reassembled == ++frames);
+      }
+      CHECK(l.recv() == 0U);
+      CHECK(l.sta.stats().fragment_drop == 0U);
+      CHECK(l.sta.stats().decrypt_fail == 0U);
+    }
+  }
+
+  // The AP repeats a fragment whose ACK was lost, under the same packet number.
   Link l;
   l.connect_wpa2();
-  const uint8_t payload[40] = "attacker-chosen fragment body";
-  const Frame first = Link::data(kSta, kPeer, kEtherTypeIpv4, payload,
-                                 sizeof(payload), 30U, kFcMoreFrag, 0U);
-  const Frame last = Link::data(kSta, kPeer, kEtherTypeIpv4, payload,
-                                sizeof(payload), 30U, 0U, 1U);
+  const Frame whole = test_frame(200U, 30U);
+  Frame first = Link::fragment(whole, 104U, 0U);
+  Frame last = Link::fragment(whole, 104U, 1U);
   l.deliver(l.encrypt_ptk(first, 50U));
-  CHECK(l.recv() == 0U);
+  first.data[1] = static_cast<uint8_t>(first.data[1] | kFcRetry);
+  l.deliver(l.encrypt_ptk(first, 50U));
   l.deliver(l.encrypt_ptk(last, 51U));
+  last.data[1] = static_cast<uint8_t>(last.data[1] | kFcRetry);
+  l.deliver(l.encrypt_ptk(last, 51U));
+  CHECK(received(l, whole));
   CHECK(l.recv() == 0U);
-  CHECK(l.sta.stats().fragment_drop == 2U);
+  CHECK(l.sta.stats().duplicate_drop == 2U);
 
-  const Frame whole =
-      Link::data(kSta, kPeer, kEtherTypeIpv4, payload, sizeof(payload), 31U);
-  l.deliver(l.encrypt_ptk(whole, 52U));
-  CHECK(l.recv() == 14U + sizeof(payload));
+  // An AP may fragment the handshake as well, which is not encrypted yet.
+  Link h;
+  h.associate(true);
+  h.deliver(h.m1(1U, 10U));
+  h.derive_from_m2(h.mac.tx[0], h.anonce, h.ptk);
+  const Frame m3 = h.m3(2U, 11U);
+  h.deliver(Link::fragment(m3, 100U, 0U));
+  CHECK(!h.sta.is_connected());
+  h.deliver(Link::fragment(m3, 100U, 1U));
+  CHECK(h.sta.is_connected());
+}
+
+// Frames of different priorities may arrive interleaved, three at a time.
+void test_interleaved_fragments() {
+  Link l;
+  l.connect_wpa2();
+  uint64_t pn = 50U;
+  Frame whole[4];
+  for (uint8_t i = 0; i < 4U; i++) {
+    whole[i] = test_frame(100U + i, static_cast<uint16_t>(30U + i));
+  }
+  // The packet numbers of each frame are consecutive, whatever is sent between.
+  const auto send = [&](uint8_t i, uint8_t number) {
+    l.deliver(l.encrypt_ptk(Link::fragment(whole[i], 60U, number, i),
+                            pn + uint64_t{2} * i + number));
+    l.now += 1000U;
+  };
+  for (uint8_t i = 0; i < 3U; i++) send(i, 0U);
+  const Frame other = test_frame(20U, 40U);
+  l.deliver(l.encrypt_ptk(other, 90U));
+  CHECK(received(l, other));
+  for (const uint8_t i : {uint8_t{1}, uint8_t{2}, uint8_t{0}}) {
+    send(i, 1U);
+    CHECK(received(l, whole[i]));
+  }
+  CHECK(l.sta.stats().fragment_drop == 0U);
+
+  // A fourth takes the place of the oldest.
+  pn = 100U;
+  for (uint8_t i = 0; i < 4U; i++) send(i, 0U);
+  for (uint8_t i = 0; i < 4U; i++) {
+    send(i, 1U);
+    CHECK(i == 0U ? l.recv() == 0U : received(l, whole[i]));
+  }
+  CHECK(l.sta.stats().fragment_drop == 2U);
+}
+
+// Fragments that do not make up one frame, by accident or because somebody
+// mixed their own with ours, must not reach recv_eth() in any form, nor keep
+// the next frame from arriving.
+void test_stray_fragments_are_dropped() {
+  const Frame whole = test_frame(300U, 30U);
+  const auto part = [&](uint8_t number) {
+    return Link::fragment(whole, 110U, number);
+  };
+  const auto finish = [](Link& l, uint32_t dropped, uint64_t pn) {
+    CHECK(l.recv() == 0U);
+    CHECK(l.sta.stats().reassembled == 0U);
+    CHECK(l.sta.stats().fragment_drop == dropped);
+    const Frame next = test_frame(300U, 31U);
+    for (uint8_t i = 0; i < 3U; i++) {
+      l.deliver(l.encrypt_ptk(Link::fragment(next, 110U, i), pn + i));
+    }
+    CHECK(received(l, next));
+  };
+
+  {  // Bodies that each look like a whole frame (CVE-2020-26142).
+    Link l;
+    l.connect_wpa2();
+    const uint8_t payload[40] = "attacker-chosen fragment body";
+    l.deliver(l.encrypt_ptk(Link::data(kSta, kPeer, kEtherTypeIpv4, payload,
+                                       sizeof(payload), 29U, kFcMoreFrag, 0U),
+                            50U));
+    l.deliver(l.encrypt_ptk(Link::data(kSta, kPeer, kEtherTypeIpv4, payload,
+                                       sizeof(payload), 28U, 0U, 1U),
+                            51U));
+    finish(l, 1U, 60U);
+    CHECK(l.sta.stats().fragment_drop == 2U);  // the next frame displaced one
+  }
+  {  // The middle one is missing.
+    Link l;
+    l.connect_wpa2();
+    l.deliver(l.encrypt_ptk(part(0U), 50U));
+    l.deliver(l.encrypt_ptk(part(2U), 51U));
+    finish(l, 1U, 60U);
+  }
+  {  // Another TID.
+    Link l;
+    l.connect_wpa2();
+    l.deliver(l.encrypt_ptk(part(0U), 50U));
+    l.deliver(l.encrypt_ptk(Link::fragment(whole, 110U, 1U, 5), 51U));
+    l.deliver(l.encrypt_ptk(part(2U), 52U));
+    finish(l, 2U, 60U);
+  }
+  {  // Packet numbers with a gap (CVE-2020-26146).
+    Link l;
+    l.connect_wpa2();
+    l.deliver(l.encrypt_ptk(part(0U), 50U));
+    l.deliver(l.encrypt_ptk(part(1U), 52U));
+    l.deliver(l.encrypt_ptk(part(2U), 53U));
+    finish(l, 2U, 60U);
+  }
+  {  // A cleartext one among encrypted ones (CVE-2020-26147).
+    Link l;
+    l.connect_wpa2();
+    l.deliver(l.encrypt_ptk(part(0U), 50U));
+    l.deliver(part(1U));
+    l.deliver(l.encrypt_ptk(part(2U), 52U));
+    finish(l, 2U, 60U);
+  }
+  {  // The first in cleartext, the rest encrypted.
+    Link l;
+    l.connect_wpa2();
+    l.deliver(part(0U));
+    l.deliver(l.encrypt_ptk(part(1U), 1U));
+    l.deliver(l.encrypt_ptk(part(2U), 2U));
+    finish(l, 2U, 60U);
+  }
+  {  // Another source address.
+    Link l;
+    l.connect_wpa2();
+    l.deliver(l.encrypt_ptk(part(0U), 50U));
+    Frame f = part(1U);
+    std::memcpy(f.data + 16U, kAp, 6U);
+    l.deliver(l.encrypt_ptk(f, 51U));
+    l.deliver(l.encrypt_ptk(part(2U), 52U));
+    finish(l, 2U, 60U);
+  }
+  {  // Broadcasts are never fragmented (CVE-2020-26145).
+    Link l;
+    l.connect_wpa2();
+    for (uint8_t i = 0; i < 3U; i++) {
+      Frame f = part(i);
+      std::memcpy(f.data + 4U, kBroadcast, 6U);
+      l.deliver(l.encrypt_gtk(f, 50U + i));
+    }
+    finish(l, 3U, 60U);
+  }
+  {  // The rest comes too late.
+    Link l;
+    l.connect_wpa2();
+    l.deliver(l.encrypt_ptk(part(0U), 50U));
+    l.now += 600000U;
+    l.deliver(l.encrypt_ptk(part(1U), 51U));
+    l.deliver(l.encrypt_ptk(part(2U), 52U));
+    finish(l, 2U, 60U);
+  }
+  {  // More than any frame may hold.
+    Link l;
+    l.connect_wpa2();
+    const Frame big = test_frame(1400U, 30U);
+    for (uint8_t i = 0; i < 15U; i++) {
+      Frame f = Link::fragment(big, 700U, i == 0U ? 0U : 1U);
+      f.data[1] = static_cast<uint8_t>(f.data[1] | kFcMoreFrag);
+      f.data[22] = static_cast<uint8_t>((f.data[22] & 0xF0U) | i);
+      l.deliver(l.encrypt_ptk(f, 50U + i));
+    }
+    finish(l, 15U, 70U);
+  }
+  {  // One fragment from before a reconnection (CVE-2020-24586).
+    Link l;
+    l.connect_wpa2();
+    l.deliver(l.encrypt_ptk(part(0U), 50U));
+    l.connect_wpa2();
+    l.deliver(l.encrypt_ptk(part(1U), 51U));
+    l.deliver(l.encrypt_ptk(part(2U), 52U));
+    finish(l, 2U, 60U);  // init() has reset the count of the first
+  }
+  {  // Fragments under two keys (CVE-2020-24587).
+    Link l;
+    l.connect_wpa2();
+    const uint8_t new_anonce[32] = {0x77};
+    uint8_t new_ptk[48]{};
+    l.start_rekey(20U, new_anonce, 50U, new_ptk);
+    const Frame m3 = l.key_message(kM3Info, 4U, new_anonce, new_ptk, 22U, 0U);
+    // On another TID than M3, so that M3 does not push the fragment out.
+    l.deliver(l.encrypt_ptk(Link::fragment(whole, 110U, 0U, 5), 60U));
+    l.deliver(l.encrypt_ptk(m3, 61U));
+    CHECK(l.sta.stats().ptk_rekeys == 1U);
+    std::memcpy(l.ptk, new_ptk, sizeof(new_ptk));
+    l.deliver(l.encrypt_ptk(Link::fragment(whole, 110U, 1U, 5), 61U));
+    l.deliver(l.encrypt_ptk(Link::fragment(whole, 110U, 2U, 5), 62U));
+    finish(l, 3U, 70U);
+  }
 }
 
 // When our ACK is lost the AP's MAC sends the same frame again with Retry set.
@@ -642,6 +914,49 @@ void test_stale_eth_frames_are_skipped() {
   CHECK(l.recv() == 0U);
 }
 
+// The MAC may hold more frames than fit the queue for recv_eth(). A caller that
+// reads after every poll() must get them all; one that never reads must not
+// keep the link from being served.
+void test_full_queue_leaves_frames_in_the_mac() {
+  constexpr size_t kFits = WifiSta::kEthRxQueueDepth - 1U;
+  constexpr size_t kBurst = 2U * kFits + 3U;
+  static Frame burst[kBurst];
+  const uint8_t payload[kBurst] = "BURST";
+  for (size_t i = 0; i < kBurst; i++) {
+    burst[i] = Link::data(kSta, kPeer, kEtherTypeIpv4, payload, 1U + i,
+                          static_cast<uint16_t>(100U + i));
+  }
+
+  Link l;
+  l.associate(false);
+  l.mac.rx = burst;
+  l.mac.rx_count = kBurst;
+  size_t got = 0U;
+  for (const size_t left : {kBurst - kFits, kBurst - 2U * kFits, size_t{0}}) {
+    l.sta.poll(l.now);
+    CHECK(l.mac.rx_count == left);
+    while (l.recv() == 14U + 1U + got) got++;
+  }
+  CHECK(got == kBurst);
+  CHECK(l.sta.stats().queue_drop == 0U);
+
+  // Nobody reads: the queue fills up, and from then on everything is taken.
+  Link idle;
+  idle.associate(false);
+  idle.mac.rx = burst;
+  idle.mac.rx_count = kBurst;
+  idle.sta.poll(idle.now);
+  CHECK(idle.mac.rx_count == kBurst - kFits);
+  idle.sta.poll(idle.now);
+  CHECK(idle.mac.rx_count == 0U);
+  CHECK(idle.sta.stats().queue_drop == kBurst - kFits);
+  const uint32_t beacons = idle.sta.stats().beacons_rx;
+  idle.deliver(Link::beacon(false));
+  CHECK(idle.sta.stats().beacons_rx == beacons + 1U);
+  for (size_t i = 0; i < kFits; i++) CHECK(idle.recv() == 14U + 1U + i);
+  CHECK(idle.recv() == 0U);
+}
+
 // Payloads are built, encrypted, decrypted and queued where they lie. Every
 // size of Ethernet frame up to the largest must come through both ways
 // unchanged, and frames that no longer fit the queue must not disturb those
@@ -714,7 +1029,9 @@ void test_eth_round_trip() {
 int main() {
   test_repeated_m1_keeps_snonce();
   test_forged_cleartext_m1_during_rekey();
-  test_fragments_are_dropped();
+  test_fragments_are_reassembled();
+  test_interleaved_fragments();
+  test_stray_fragments_are_dropped();
   test_mac_retries_are_deduplicated();
   test_group_replay_window_starts_at_rsc();
   test_broadcast_deauth_disconnects();
@@ -724,6 +1041,7 @@ int main() {
   test_vendor_callback_may_reply();
   test_poll_leaves_the_callback_its_frame();
   test_stale_eth_frames_are_skipped();
+  test_full_queue_leaves_frames_in_the_mac();
   test_eth_round_trip();
   return test::result();
 }

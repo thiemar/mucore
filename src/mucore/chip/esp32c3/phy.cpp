@@ -3,6 +3,7 @@
 // periodic PLL tracking — zero FreeRTOS, zero dynamic allocation.
 #include "mucore/chip/esp32c3/phy.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -23,6 +24,7 @@ int register_chipv7_phy(const esp_phy_init_data_t* init_data,
                         esp_phy_calibration_data_t* cal_data,
                         esp_phy_calibration_mode_t cal_mode);
 uint32_t phy_get_rf_cal_version(void);
+void phy_wakeup_init(void);
 void phy_close_rf(void);
 void phy_xpd_tsens(void);
 void phy_init_flag(void);
@@ -65,12 +67,10 @@ static_assert(sizeof(StoredCalRecord) <= 4096U,
 // Static DRAM storage (zero heap). libphy.a works directly on `data`.
 StoredCalRecord g_cal_record{};
 bool g_phy_initialized = false;
+bool g_phy_registered = false;  // register_phy() has run since the reset
+int8_t g_max_tx_power_qdbm = 0;
 uint8_t g_current_channel = 1U;
 uint64_t g_last_track_us = 0ULL;
-
-// Nested IRQ-masking state for phy_i2c_enter_critical / phy_i2c_exit_critical.
-uint32_t g_i2c_crit_depth = 0U;
-uint32_t g_i2c_saved_mstatus = 0U;
 
 // Read the stored record into g_cal_record. If this returns false, the contents
 // of g_cal_record are not to be used.
@@ -116,6 +116,33 @@ void store_cal_to_flash(mucore::hal::FlashStorage* flash,
   }
 }
 
+// Calibrate the PHY and give libphy.a its init data. Once per reset.
+void register_phy(mucore::hal::FlashStorage* cal_flash,
+                  int8_t max_tx_power_qdbm) {
+  esp_phy_init_data_t init_data = MUCORE_ESP32C3_PHY_INIT_DATA_DEFAULT;
+  for (size_t i = 2U; i <= 15U; i++) {
+    if (init_data.params[i] > static_cast<uint8_t>(max_tx_power_qdbm)) {
+      init_data.params[i] = static_cast<uint8_t>(max_tx_power_qdbm);
+    }
+  }
+
+  uint8_t sta_mac[6]{};
+  (void)mucore::platform::unique_id(sta_mac, sizeof(sta_mac));
+  const uint32_t cal_ver = phy_get_rf_cal_version() & ~(1U << 16);
+
+  esp_phy_calibration_mode_t mode = PHY_RF_CAL_PARTIAL;
+  if (!load_cal_from_flash(cal_flash, sta_mac, cal_ver)) {
+    mode = PHY_RF_CAL_FULL;
+    std::memset(&g_cal_record, 0, sizeof(g_cal_record));
+  }
+  std::memcpy(g_cal_record.data.mac, sta_mac, sizeof(sta_mac));
+
+  const int cal_ret = register_chipv7_phy(&init_data, &g_cal_record.data, mode);
+  if (cal_flash != nullptr && (mode == PHY_RF_CAL_FULL || cal_ret == 1)) {
+    store_cal_to_flash(cal_flash, sta_mac, cal_ver);
+  }
+}
+
 void modem_power_on() {
   // Power up Wi-Fi digital domain (ESP-IDF
   // phy_init.c:esp_wifi_bt_power_domain_on).
@@ -127,7 +154,7 @@ void modem_power_on() {
 
   // Pulse modem reset while powering up.
   mucore::mmio::set_bits(SYSCON_WIFI_RST_EN_REG, MODEM_RESET_FIELD_WHEN_PU);
-  __asm volatile("fence rw, rw" ::: "memory");
+  std::atomic_thread_fence(std::memory_order_seq_cst);
   mucore::mmio::clear_bits(SYSCON_WIFI_RST_EN_REG, MODEM_RESET_FIELD_WHEN_PU);
 
   // Release digital isolation on the Wi-Fi domain.
@@ -145,6 +172,12 @@ void modem_power_off() {
 
 // Bare-metal C hooks required by libphy.a (zero FreeRTOS, zero heap).
 extern "C" {
+
+#if defined(__riscv)  // the host test of this file has no mstatus
+
+// Nested IRQ-masking state for phy_i2c_enter_critical / phy_i2c_exit_critical.
+static uint32_t g_i2c_crit_depth = 0U;
+static uint32_t g_i2c_saved_mstatus = 0U;
 
 __attribute__((section(".iram.text"))) uint32_t phy_enter_critical(void) {
   uint32_t mstatus = 0U;
@@ -176,6 +209,8 @@ __attribute__((section(".iram.text"))) void phy_i2c_exit_critical(void) {
   }
 }
 
+#endif  // defined(__riscv)
+
 void phy_set_pwdet_power(bool en) {
   if (en) {
     mucore::mmio::set_bits(kPwdetConfReg,
@@ -194,39 +229,30 @@ void coex_pti_print(void) {}
 namespace mucore::esp32c3::phy {
 
 bool init(hal::FlashStorage* cal_flash, int8_t max_tx_power_qdbm) {
+  if (max_tx_power_qdbm < 8) max_tx_power_qdbm = 8;
+  if (max_tx_power_qdbm > 80) max_tx_power_qdbm = 80;
+  if (g_phy_registered && max_tx_power_qdbm != g_max_tx_power_qdbm) {
+    return false;
+  }
   if (g_phy_initialized) return true;
 
   modem_power_on();
 
   // Bind mask-ROM PHY helper table, enable Wi-Fi-only mode, and preserve the
   // 48 MHz BBPLL USB Serial/JTAG clock during calibration.
-  phy_get_romfunc_addr();
+  if (!g_phy_registered) phy_get_romfunc_addr();
   phy_set_wifi_mode_only(true);
   phy_bbpll_en_usb(true);
 
-  esp_phy_init_data_t init_data = MUCORE_ESP32C3_PHY_INIT_DATA_DEFAULT;
-  if (max_tx_power_qdbm < 8) max_tx_power_qdbm = 8;
-  if (max_tx_power_qdbm > 80) max_tx_power_qdbm = 80;
-  for (size_t i = 2U; i <= 15U; i++) {
-    if (init_data.params[i] > static_cast<uint8_t>(max_tx_power_qdbm)) {
-      init_data.params[i] = static_cast<uint8_t>(max_tx_power_qdbm);
-    }
-  }
-
-  uint8_t sta_mac[6]{};
-  (void)platform::unique_id(sta_mac, sizeof(sta_mac));
-  const uint32_t cal_ver = phy_get_rf_cal_version() & ~(1U << 16);
-
-  esp_phy_calibration_mode_t mode = PHY_RF_CAL_PARTIAL;
-  if (!load_cal_from_flash(cal_flash, sta_mac, cal_ver)) {
-    mode = PHY_RF_CAL_FULL;
-    std::memset(&g_cal_record, 0, sizeof(g_cal_record));
-  }
-  std::memcpy(g_cal_record.data.mac, sta_mac, sizeof(sta_mac));
-
-  const int cal_ret = register_chipv7_phy(&init_data, &g_cal_record.data, mode);
-  if (cal_flash != nullptr && (mode == PHY_RF_CAL_FULL || cal_ret == 1)) {
-    store_cal_to_flash(cal_flash, sta_mac, cal_ver);
+  if (g_phy_registered) {
+    // libphy.a still has its calibration and init data, and phy_init_flag() in
+    // deinit() makes this restore everything that lost its power. Registering
+    // the PHY a second time instead leaves the receiver deaf.
+    phy_wakeup_init();
+  } else {
+    register_phy(cal_flash, max_tx_power_qdbm);
+    g_max_tx_power_qdbm = max_tx_power_qdbm;
+    g_phy_registered = true;
   }
 
   phy_param_track_tot(true, false);
