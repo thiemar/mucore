@@ -49,6 +49,20 @@ foreach(_axi_pat IN LISTS MUCORE_AXI_BSS_FILES)
     string(APPEND MUCORE_AXI_BSS_EXTRA "        ${_axi_pat}(.bss .bss.* COMMON)\n")
 endforeach()
 
+# µBL builds take the memory map from mubl/board.h (memory.ld.S); otherwise the caller's sizes apply.
+if(MUCORE_MEMORY_INCLUDE)
+    set(MUCORE_MEMORY_BLOCK "${MUCORE_MEMORY_INCLUDE}")
+else()
+    set(MUCORE_MEMORY_BLOCK
+"MEMORY
+{
+    FLASH (rx)  : ORIGIN = ${MUCORE_FLASH_ORIGIN}, LENGTH = ${MUCORE_FLASH_SIZE}
+    DTCM (rwx)  : ORIGIN = 0x20000000 + ${MUCORE_RAM_RESERVED}, LENGTH = 128K - ${MUCORE_RAM_RESERVED}
+    AXI (rwx)   : ORIGIN = 0x24000000, LENGTH = ${MUCORE_AXI_SIZE}
+    ITCM (rwx)  : ORIGIN = 0x00000000, LENGTH = 64K
+}")
+endif()
+
 # ITCM_TEXT: linker input section descriptions, e.g. "*(.text._ZN3app4stepEv*)" or
 # "*libgcc.a:_aeabi_uldivmod.o(.text .text.*)", for code that cannot carry a section
 # attribute: library code, and inline functions under LTO, which drops the attribute.

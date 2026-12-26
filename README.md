@@ -82,6 +82,17 @@ cmake -B build/sns001-r1 \
 cmake --build build/sns001-r1
 ```
 
+`--chip` accepts `stm32f3`, `stm32f4`, `stm32g4` and `stm32h7`, each with its own clock tree, memory map and driver set in `boards/<board>/`. The generated board files are starting points: check the oscillator, pins and flash size against the schematic and the fitted part.
+
+| `--chip` | Default part | Starting point |
+|---|---|---|
+| `stm32f3` | STM32F302x8 | 72 MHz, bxCAN, parameters in the top two flash pages |
+| `stm32f4` | STM32F446xx | 168 MHz, bxCAN, parameters in sectors 1 and 2 with the application from sector 3 |
+| `stm32g4` | STM32G431xx | 170 MHz, parameters in the top two flash pages; µcore has no FDCAN driver for this family, so the application starts without a CAN bus |
+| `stm32h7` | STM32H743xx | 480 MHz, polled FDCAN1; µcore has no internal flash driver for this family, so parameters keep their defaults |
+
+`python3 tests/run_chip_drivers.py` compiles each family's drivers for every supported device.
+
 ### 3. Build a GD32E230 application
 
 ```bash

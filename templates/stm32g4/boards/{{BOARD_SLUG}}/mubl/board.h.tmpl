@@ -1,0 +1,35 @@
+/*
+ * µBL bootloader board configuration for {{BOARD_SLUG}}
+ * ({{BOARD_NAME}}). Single source of truth for board identity,
+ * flash partitions, clocks, and CAN pins.
+ *
+ * TODO: Verify every pin, oscillator, and flash partition against the board
+ * schematic. The map assumes 128 KiB of single-bank flash and 32 KiB of RAM
+ * (STM32G431xB). A dual-bank part also needs MUBL_G4_BANK_SIZE.
+ */
+#define MUBL_FAMILY MUBL_FAMILY_G4
+#define MUBL_BOARD_NAME "{{BOARD_NAME}}"
+#define MUBL_BOARD_ID {{BOARD_ID}}
+#define MUBL_HW_VERSION_MAJOR 1
+#define MUBL_HW_VERSION_MINOR 0
+
+#define MUBL_BL_SIZE (16 * 1024)
+#define MUBL_APP_SIZE (128 * 1024 - MUBL_BL_SIZE - 4 * 1024)
+/* The top two 2 KiB pages hold parameters. */
+#define MUCORE_CONFIG_FLASH_ORIGIN 0x0801F000
+#define MUCORE_CONFIG_FLASH_FIRST_PAGE 62
+#define MUCORE_CONFIG_FLASH_PAGES 2
+
+#define MUBL_RAM_BASE 0x20000000
+#define MUBL_RAM_SIZE (32 * 1024)
+#define MUBL_HSE_HZ 24000000
+#define MUBL_HSE_BYPASS 0
+
+#define MUBL_DRONECAN 1
+#define MUBL_LINK_PRIORITY MUBL_LINK_DRONECAN
+#define MUBL_DC_WAIT_ALLOC 1
+#define MUBL_MAX_BOOT_ATTEMPTS 3
+
+#define MUBL_CAN_INSTANCE 1
+#define MUBL_CAN_RX_PIN MUBL_PIN('B', 8, 9)
+#define MUBL_CAN_TX_PIN MUBL_PIN('B', 9, 9)

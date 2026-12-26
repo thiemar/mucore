@@ -59,7 +59,10 @@ jobs:
         run: cmake --build build/host -j4
 
       - name: Test
-        run: ctest --test-dir build/host --output-on-failure
+        run: ctest --test-dir build/host --output-on-failure -j4
+
+      - name: Compile every Cortex-M chip driver for each supported device
+        run: python3 tests/run_chip_drivers.py --require-toolchain
 
   qemu-cortex-m4:
     name: Bare-metal Cortex-M verification under QEMU

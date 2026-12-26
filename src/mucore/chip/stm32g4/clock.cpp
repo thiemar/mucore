@@ -32,8 +32,10 @@ void init(const ClockConfig& c) {
   (void)RCC->APB1ENR1;
 
   // Disable UCPD dead-battery pull-down resistors (affects PB6/PA9 on
-  // STM32G431).
+  // STM32G431), on the parts that have UCPD.
+#if defined(PWR_CR3_UCPD_DBDIS)
   PWR->CR3 |= PWR_CR3_UCPD_DBDIS;
+#endif
 
   // Voltage scaling Range 1 (and Range 1 Boost when SYSCLK > 150 MHz).
   PWR->CR1 = (PWR->CR1 & ~PWR_CR1_VOS) | PWR_CR1_VOS_0;

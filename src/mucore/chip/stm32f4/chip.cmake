@@ -37,5 +37,19 @@ set(MUCORE_CHIP_SOURCES
     "${MUCORE_ROOT}/src/mucore/chip/stm32f4/spi.cpp"
 )
 
+# µBL builds take the memory map from mubl/board.h (memory.ld.S); otherwise the caller's sizes apply.
+if(MUCORE_MEMORY_INCLUDE)
+    set(MUCORE_MEMORY_BLOCK "${MUCORE_MEMORY_INCLUDE}")
+else()
+    set(MUCORE_MEMORY_BLOCK
+"MEMORY
+{
+    ${MUCORE_FLASH_VECTORS_LINE}
+    FLASH (rx)   : ORIGIN = ${MUCORE_FLASH_ORIGIN}, LENGTH = ${MUCORE_FLASH_SIZE}
+    RAM (rwx)    : ORIGIN = 0x20000000 + ${MUCORE_RAM_RESERVED}, LENGTH = ${MUCORE_RAM_SIZE} - ${MUCORE_RAM_RESERVED} - 128
+    NOINIT (rw)  : ORIGIN = 0x20000000 + ${MUCORE_RAM_SIZE} - 128, LENGTH = 128
+}")
+endif()
+
 configure_file("${MUCORE_ROOT}/src/mucore/chip/stm32f4/stm32f4.ld.in" "${CMAKE_BINARY_DIR}/mucore.ld" @ONLY)
 set(MUCORE_LINKER_SCRIPT "${CMAKE_BINARY_DIR}/mucore.ld")

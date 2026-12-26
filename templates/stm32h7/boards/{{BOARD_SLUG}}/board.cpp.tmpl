@@ -1,0 +1,57 @@
+// Board support package for {{BOARD_SLUG}} ({{BOARD_NAME}}).
+// TODO: Verify every pin, oscillator, and peripheral against the board
+// schematic before bring-up.
+#include "board/board.hpp"
+
+#include "mubl/board.h"
+#include "mucore/chip/stm32h7/peripherals.hpp"
+
+namespace {{PROJECT_IDENT}}::board {
+
+namespace {
+
+using namespace mucore::stm32h7;
+
+// Default: 8 MHz active oscillator (HSE bypass) / 1 * 120 / 2 = 480 MHz CPU,
+// 240 MHz AHB, 120 MHz APB. This needs the LDO supply and a revision V part.
+constexpr ClockConfig clock_cfg = {
+    MUBL_HSE_HZ,           // hse_hz
+    MUBL_HSE_BYPASS != 0,  // hse_bypass
+    Supply::ldo,           // supply (matches MUBL_H7_PWR_CR3)
+    1,                     // pll_m
+    120,                   // pll_n
+    2,                     // pll_p
+    8,                     // pll_q (120 MHz SPI1-3 and SDMMC kernel clock)
+    8,                     // pll_r
+    4,                     // flash_latency
+    2,                     // flash_wrhighfreq
+};
+
+constexpr Pin pin_can_rx = pin('D', 0, 9);  // FDCAN1_RX (AF9)
+constexpr Pin pin_can_tx = pin('D', 1, 9);  // FDCAN1_TX (AF9)
+
+Fdcan can_bus(1, pin_can_rx, pin_can_tx);
+
+// µcore has no internal flash driver for the STM32H7. Parameters keep their
+// defaults until a hal::FlashStorage (e.g. an SPI flash) is supplied here.
+const Description board_desc = {
+    "{{BOARD_SLUG}}",
+    &can_bus,
+    nullptr,
+};
+
+}  // namespace
+
+void init() { clock::init(clock_cfg); }
+
+void start_tick() { tick::start(); }
+
+const Description& describe() { return board_desc; }
+
+// The FDCAN driver is polled from the CAN rate group.
+void set_can_rx_wakeup(void (*fn)()) { (void)fn; }
+
+// clock::init() returns only once the PLL runs from HSE.
+bool hse_active() { return true; }
+
+}  // namespace {{PROJECT_IDENT}}::board

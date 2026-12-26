@@ -287,9 +287,10 @@ def init_firmware_repo(
             if rel_raw in ("src/app/app.hpp.tmpl", "src/app/can_task.cpp.tmpl",
                            "src/app/status_task.cpp.tmpl", "tools/gen_dronecan.sh.tmpl"):
                 continue
-            override = root / "templates" / "gd32e230" / rel_raw
-            if override.is_file():
-                src = override
+        # templates/<chip>/ replaces the files that differ from the default (STM32F3) scaffold.
+        override = root / "templates" / chip / rel_raw
+        if override.is_file():
+            src = override
         rel_str = rel_raw
         for k, v in replacements.items():
             rel_str = rel_str.replace(k, v)

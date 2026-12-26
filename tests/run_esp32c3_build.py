@@ -13,6 +13,7 @@ from pathlib import Path
 MUCORE_ROOT = Path(__file__).resolve().parent.parent
 TOOLS_DIR = MUCORE_ROOT / "tools"
 XIAO_DIR = MUCORE_ROOT / "tests" / "esp32c3_xiao"
+SKIP_EXIT_CODE = 77  # SKIP_RETURN_CODE in tests/CMakeLists.txt
 
 
 def locate_riscv_prefix() -> Path | None:
@@ -36,7 +37,7 @@ def main() -> int:
             print("ERROR: riscv32-esp-elf toolchain not installed", file=sys.stderr)
             return 1
         print("SKIP: riscv32-esp-elf toolchain not installed")
-        return 0
+        return SKIP_EXIT_CODE
 
     cmake = shutil.which("cmake")
     if cmake is None:

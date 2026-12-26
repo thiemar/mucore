@@ -84,6 +84,13 @@ elseif({{PROJECT_UPPER}}_CHIP STREQUAL "esp32c3")
             src/app/status_task.cpp
     )
 else()
+    # Optional layout settings from board.cmake.
+    set(_layout_args "")
+    foreach(_arg FLASH_ORIGIN_NO_BL FLASH_VECTORS_ORIGIN_NO_BL FLASH_VECTORS_SIZE_NO_BL)
+        if({{PROJECT_UPPER}}_${_arg})
+            list(APPEND _layout_args ${_arg} "${{{PROJECT_UPPER}}_${_arg}}")
+        endif()
+    endforeach()
     mucore_add_firmware(
         TARGET {{PROJECT_IDENT}}
         OUTPUT_NAME "{{PROJECT_IDENT}}"
@@ -101,6 +108,7 @@ else()
         CONFIG_ORIGIN "${{{PROJECT_UPPER}}_CONFIG_ORIGIN}"
         CONFIG_SIZE "${{{PROJECT_UPPER}}_CONFIG_SIZE}"
         RAM_SIZE "${{{PROJECT_UPPER}}_RAM_SIZE}"
+        ${_layout_args}
         INCLUDE_DIRS "${{{PROJECT_UPPER}}_ROOT}/src"
         LIBRARIES {{PROJECT_IDENT}}_core
         SOURCES

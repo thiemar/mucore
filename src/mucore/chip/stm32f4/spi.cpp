@@ -4,8 +4,13 @@ namespace mucore::stm32f4 {
 
 namespace {
 
-constexpr uintptr_t spi_base[] = {0, SPI1_BASE, SPI2_BASE, SPI3_BASE,
-                                  SPI4_BASE};
+constexpr uintptr_t spi_base[] = {
+    0,         SPI1_BASE, SPI2_BASE, SPI3_BASE,
+#if defined(SPI4_BASE)
+    SPI4_BASE,
+#endif
+};
+constexpr uint8_t spi_count = sizeof(spi_base) / sizeof(spi_base[0]) - 1U;
 
 void enable_clock(uint8_t instance) {
   switch (instance) {
@@ -18,9 +23,11 @@ void enable_clock(uint8_t instance) {
     case 3:
       RCC->APB1ENR |= RCC_APB1ENR_SPI3EN;
       break;
+#if defined(SPI4_BASE)
     case 4:
       RCC->APB2ENR |= RCC_APB2ENR_SPI4EN;
       break;
+#endif
     default:
       break;
   }
@@ -39,7 +46,7 @@ uint32_t SpiBus::kernel_hz() const {
 }
 
 bool SpiBus::init() {
-  if (instance_ < 1 || instance_ > 4) return false;
+  if (instance_ < 1 || instance_ > spi_count) return false;
   enable_clock(instance_);
   unpark();
   mode_ = 0xFF;
@@ -48,7 +55,7 @@ bool SpiBus::init() {
 }
 
 void SpiBus::park() {
-  if (instance_ >= 1 && instance_ <= 4) {
+  if (instance_ >= 1 && instance_ <= spi_count) {
     regs()->CR1 = 0;
   }
   gpio::output(pins_.sck, false, gpio::Speed::low);
