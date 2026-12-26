@@ -2,6 +2,7 @@
 // esp-pacs/esp32c3 WIFI peripheral @ 0x60033000 & esp32-open-mac).
 #include "mucore/chip/esp32c3/wifi_mac.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 
@@ -164,7 +165,30 @@ constexpr uint32_t kRxDescReadyFlags =
 // ahead of every received MPDU in the DMA buffer.
 constexpr size_t kEsp32c3RxCtrlBytes = 48U;
 
+// FCS (4 bytes) plus the longest cipher trailer (TKIP MIC + ICV, 12 bytes).
+constexpr size_t kMaxRxTrailerBytes = 16U;
+
+// An associated station hears a beacon every 102.4 ms, so 2 s without a frame
+// means a stalled chain or an empty channel. It is well inside WifiSta's 5 s
+// beacon timeout, so a stall need not cost the link.
+constexpr uint64_t kRxStallUs = 2000000ULL;
+
+// Longest wait for the hardware to report on one transmission. The longest
+// frame at 1 Mbit/s takes 13 ms; the rest is for a busy channel.
+constexpr uint64_t kTxStallUs = 100000ULL;
+
+constexpr uint32_t kCloseFlushUs = 20000U;
+constexpr uint32_t kCloseFlushStepUs = 50U;
+
 WifiMac* g_wifi_mac = nullptr;
+
+// Order normal-memory accesses against the DMA engine's (fence rw, rw).
+inline void dma_fence() { std::atomic_thread_fence(std::memory_order_seq_cst); }
+
+// Address of a DRAM object as the DMA engine sees it.
+inline uint32_t bus_addr(const void* p) {
+  return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p));
+}
 
 void wifi_mac_isr() {
   if (g_wifi_mac != nullptr) g_wifi_mac->on_irq();
@@ -197,7 +221,7 @@ WifiMac::WifiMac(hal::FlashStorage* phy_cal_flash, int8_t max_tx_power_qdbm,
 
 void WifiMac::reset_mac() {
   mmio::set_bits(SYSCON_WIFI_RST_EN_REG, SYSTEM_WIFIMAC_RST);
-  __asm volatile("fence rw, rw" ::: "memory");
+  dma_fence();
   mmio::clear_bits(SYSCON_WIFI_RST_EN_REG, SYSTEM_WIFIMAC_RST);
   mmio::clear_bits(kRxCtrlReg, kRxEnableBit);
 }
@@ -341,18 +365,42 @@ void WifiMac::reload_rx_descriptors() {
 void WifiMac::init_rx_dma() {
   for (size_t i = 0; i < kRxDmaCount; i++) {
     rx_descs_[i].flags = kRxDescReadyFlags;
-    rx_descs_[i].buf = reinterpret_cast<uintptr_t>(rx_dma_bufs_[i]);
-    rx_descs_[i].next = (i + 1U < kRxDmaCount)
-                            ? static_cast<uint32_t>(reinterpret_cast<uintptr_t>(
-                                  &rx_descs_[i + 1U]))
-                            : 0U;
+    rx_descs_[i].buf = bus_addr(rx_dma_bufs_[i]);
+    rx_descs_[i].next =
+        (i + 1U < kRxDmaCount) ? bus_addr(&rx_descs_[i + 1U]) : 0U;
   }
   rx_head_ = &rx_descs_[0];
   rx_tail_ = &rx_descs_[kRxDmaCount - 1U];
-  __asm volatile("fence rw, rw" ::: "memory");
-  mmio::write(kRxDescrBaseReg,
-              static_cast<uint32_t>(reinterpret_cast<uintptr_t>(rx_head_)));
+  dma_fence();
+  mmio::write(kRxDescrBaseReg, bus_addr(rx_head_));
   reload_rx_descriptors();
+}
+
+void WifiMac::restart_rx_dma() {
+  mmio::clear_bits(kRxCtrlReg, kRxEnableBit);
+  init_rx_dma();
+  mmio::set_bits(kRxCtrlReg, kRxEnableBit);
+  last_rx_us_ = platform::time_us();
+}
+
+// Rebuild the RX chain if nothing has come off it for kRxStallUs. A frame that
+// used up every free descriptor before its end would leave no EOF anywhere and
+// stop reception for good. A quiet channel looks the same from here, and there
+// a restart costs nothing. Runs with the MAC interrupt masked.
+void WifiMac::check_rx_stall() {
+  if (platform::time_us() - last_rx_us_ < kRxStallUs) return;
+  bool wake = false;
+  drain_rx_dma(wake);  // in case only the interrupt was lost
+  if (platform::time_us() - last_rx_us_ >= kRxStallUs) restart_rx_dma();
+  if (wake && wakeup_ != nullptr) wakeup_();
+}
+
+// Map a descriptor's bus address back to the object, or nullptr if the address
+// is not one of ours (including the 0 that ends the chain).
+WifiMac::DmaDesc* WifiMac::rx_desc_at(uint32_t addr) {
+  const uint32_t off = addr - bus_addr(&rx_descs_[0]);
+  if (off >= sizeof(rx_descs_) || (off % sizeof(DmaDesc)) != 0U) return nullptr;
+  return &rx_descs_[off / sizeof(DmaDesc)];
 }
 
 bool WifiMac::open(const uint8_t mac_addr[6]) {
@@ -373,6 +421,8 @@ bool WifiMac::open(const uint8_t mac_addr[6]) {
   tx_ring_.clear();
   tx_in_flight_.store(false, std::memory_order_relaxed);
   tx_since_pwctrl_.store(0U, std::memory_order_relaxed);
+  std::memcpy(&tx_rng_, mac_addr_ + 2U, sizeof(tx_rng_));
+  tx_rng_ |= 1U;
   rx_dropped_.store(0U, std::memory_order_relaxed);
   tx_done_.store(0U, std::memory_order_relaxed);
   tx_fail_.store(0U, std::memory_order_relaxed);
@@ -410,8 +460,7 @@ bool WifiMac::open(const uint8_t mac_addr[6]) {
   // Tune initial channel and start RX DMA ring.
   channel_ = 1U;
   (void)set_channel(1U, 0U);
-  init_rx_dma();
-  mmio::set_bits(kRxCtrlReg, kRxEnableBit);
+  restart_rx_dma();
 
   irq::attach(ETS_WIFI_MAC_INTR_SOURCE, wifi_mac_isr, irq_priority_);
   open_ = true;
@@ -420,6 +469,15 @@ bool WifiMac::open(const uint8_t mac_addr[6]) {
 
 void WifiMac::close() {
   if (!open_) return;
+  // WifiSta::shutdown() queues a deauth and closes at once. Serve the MAC from
+  // here as well, in case the caller's own priority masks its interrupt.
+  for (uint32_t waited_us = 0U;
+       waited_us < kCloseFlushUs &&
+       (tx_in_flight_.load(std::memory_order_acquire) || !tx_ring_.empty());
+       waited_us += kCloseFlushStepUs) {
+    platform::delay_us(kCloseFlushStepUs);
+    irq::with_ceiling(irq_priority_, [this]() { on_irq(); });
+  }
   irq::disable(ETS_WIFI_MAC_INTR_SOURCE);
   mmio::write(kMacIntEnableReg, 0U);
   mmio::clear_bits(kRxCtrlReg, kRxEnableBit);
@@ -471,38 +529,53 @@ void WifiMac::set_scan_filter(bool beacons, bool mgmt_and_data) {
   });
 }
 
-void WifiMac::start_tx_slot(const TxPacket& pkt) {
+void WifiMac::start_tx(const TxPacket& pkt) {
   // Copy MPDU into dedicated active TX DRAM buffer; hardware appends 4-byte
   // FCS.
   std::memcpy(tx_active_buf_, pkt.data, pkt.len);
-  const uint32_t frame_len = static_cast<uint32_t>(pkt.len) + 4U;
+  tx_len_ = pkt.len;
+  tx_rate_ = pkt.rate;
+  const bool is_unicast = (pkt.data[4] & 0x01U) == 0U;
+  tx_wait_ack_ = pkt.wait_for_ack && is_unicast;
+  tx_attempts_ = 0U;
+  arm_tx_slot();
+}
 
+// Hand the frame in tx_active_buf_ to the hardware for one more transmission.
+void WifiMac::arm_tx_slot() {
+  const uint32_t frame_len = static_cast<uint32_t>(tx_len_) + 4U;
   tx_desc_.flags = (frame_len & kDmaSizeMask) |
                    ((frame_len << kDmaLenShift) & kDmaLenMask) | kDmaSucEofBit |
                    kDmaOwnerBit;
-  tx_desc_.buf =
-      static_cast<uint32_t>(reinterpret_cast<uintptr_t>(tx_active_buf_));
+  tx_desc_.buf = bus_addr(tx_active_buf_);
   tx_desc_.next = 0U;
-  __asm volatile("fence rw, rw" ::: "memory");
+  dma_fence();
 
-  const uint16_t dur = static_cast<uint16_t>(pkt.data[2]) |
-                       (static_cast<uint16_t>(pkt.data[3]) << 8);
-  const bool is_unicast = (pkt.data[4] & 0x01U) == 0U;
-  const bool ack = pkt.wait_for_ack && is_unicast;
-
-  // Channel access: timeout=10, backoff=7 slots, AIFSN=2 (Voice/mgmt).
+  // Channel access: timeout=10, AIFSN=2 (Voice/mgmt), backoff=7 slots for the
+  // first transmission. Each retry draws from a contention window that starts
+  // at 15 slots and doubles, so two stations that collided part ways.
+  uint32_t backoff = 7U;
+  if (tx_attempts_ > 0U) {
+    tx_rng_ ^= tx_rng_ << 13;
+    tx_rng_ ^= tx_rng_ >> 17;
+    tx_rng_ ^= tx_rng_ << 5;
+    static_assert((16U << (kTxMaxAttempts - 2U)) <= 1024U,
+                  "the backoff field is 10 bits wide");
+    backoff = tx_rng_ & ((16U << (tx_attempts_ - 1U)) - 1U);
+  }
+  tx_attempts_++;
   mmio::write(tx_slot_cfg_reg(kTxSlot),
-              (10U & 0xFFFU) | ((7U & 0x3FFU) << 12) | ((2U & 0xFU) << 24));
+              (10U & 0xFFFU) | (backoff << 12) | ((2U & 0xFU) << 24));
 
-  const uint32_t desc_addr =
-      static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&tx_desc_)) &
-      kPlcp0DmaAddrMask;
+  const uint32_t dur = static_cast<uint32_t>(tx_active_buf_[2]) |
+                       (static_cast<uint32_t>(tx_active_buf_[3]) << 8);
+  const uint32_t desc_addr = bus_addr(&tx_desc_) & kPlcp0DmaAddrMask;
   const uint32_t plcp0 =
-      desc_addr | kPlcp0BaseBit | (ack ? kPlcp0WaitAckBit : 0U);
+      desc_addr | kPlcp0BaseBit | (tx_wait_ack_ ? kPlcp0WaitAckBit : 0U);
   mmio::write(tx_slot_plcp0_reg(kTxSlot), plcp0);
 
-  const uint8_t hw_rate = static_cast<uint8_t>(pkt.rate);
-  const bool ht = hal::is_ht_rate(pkt.rate);
+  const uint8_t hw_rate = static_cast<uint8_t>(tx_rate_);
+  const bool ht = hal::is_ht_rate(tx_rate_);
   uint32_t ack_rate = 11U;  // Default 6 Mbps OFDM ACK rate
   if (hw_rate <= 7U) {
     ack_rate = hw_rate;
@@ -523,8 +596,7 @@ void WifiMac::start_tx_slot(const TxPacket& pkt) {
   plcp2 |= kPlcp2EnableBit | (ack_rate << 6) | (1U << 22);
   mmio::write(tx_slot_plcp2_reg(kTxSlot), plcp2);
 
-  mmio::write(tx_slot_duration_reg(kTxSlot),
-              static_cast<uint32_t>(dur) | (static_cast<uint32_t>(dur) << 16));
+  mmio::write(tx_slot_duration_reg(kTxSlot), dur | (dur << 16));
 
   // HT/length metadata register (programmed for both legacy and HT frames).
   mmio::write(tx_slot_ht_unk_reg(kTxSlot),
@@ -536,8 +608,9 @@ void WifiMac::start_tx_slot(const TxPacket& pkt) {
                 mcs | ((frame_len & 0xFFFFU) << 8) | (0x7U << 24));
   }
 
+  tx_armed_us_ = platform::time_us();
   tx_in_flight_.store(true, std::memory_order_release);
-  __asm volatile("fence rw, rw" ::: "memory");
+  dma_fence();
   mmio::write(tx_slot_plcp0_reg(kTxSlot),
               plcp0 | kPlcp0SlotValidBit | kPlcp0SlotEnabledBit);
 }
@@ -546,7 +619,7 @@ void WifiMac::kick_tx() {
   if (tx_in_flight_.load(std::memory_order_acquire)) return;
   TxPacket pkt{};
   if (tx_ring_.pop(pkt)) {
-    start_tx_slot(pkt);
+    start_tx(pkt);
   }
 }
 
@@ -564,7 +637,7 @@ bool WifiMac::transmit(const uint8_t* mpdu, size_t len, hal::WifiTxRate rate,
   bool ok = false;
   irq::with_ceiling(irq_priority_, [&]() {
     if (!tx_in_flight_.load(std::memory_order_acquire) && tx_ring_.empty()) {
-      start_tx_slot(pkt);
+      start_tx(pkt);
       ok = true;
     } else {
       ok = tx_ring_.push(pkt);
@@ -585,6 +658,10 @@ size_t WifiMac::receive(uint8_t* out, size_t max_len, hal::WifiRxMeta& meta) {
 
 void WifiMac::poll() {
   if (!open_) return;
+  irq::with_ceiling(irq_priority_, [&]() {
+    check_rx_stall();
+    check_tx_stall();
+  });
   phy::track_pll();
   if (tx_since_pwctrl_.load(std::memory_order_relaxed) >= 4U) {
     tx_since_pwctrl_.store(0U, std::memory_order_relaxed);
@@ -592,99 +669,122 @@ void WifiMac::poll() {
   }
 }
 
+// Descriptor that completes the oldest frame in the chain, or nullptr if no
+// frame is complete. ESP32-C3 Wi-Fi RX DMA signals completion by setting EOF
+// (bit 30) while leaving OWNER (bit 31) intact.
+//
+// The usual lldesc convention is that a frame larger than one buffer fills
+// several descriptors and only the last has EOF. The MAC has not been seen to
+// do this, but a head without EOF must never be waited on once a later
+// descriptor has it: DMA fills the chain in order, so that head is finished.
+WifiMac::DmaDesc* WifiMac::find_rx_frame_end() {
+  dma_fence();
+  DmaDesc* desc = rx_head_;
+  for (size_t i = 0; i < kRxDmaCount && desc != nullptr; i++) {
+    const uint32_t flags = *static_cast<const volatile uint32_t*>(&desc->flags);
+    if ((flags & kDmaSucEofBit) != 0U) return desc;
+    desc = rx_desc_at(desc->next);
+  }
+  return nullptr;
+}
+
+// Copy a complete single-descriptor frame into the RX queue.
+void WifiMac::queue_rx_frame(const DmaDesc& desc, bool& wake) {
+  const size_t dma_len = (desc.flags & kDmaLenMask) >> kDmaLenShift;
+  if (dma_len <= kEsp32c3RxCtrlBytes || dma_len > kRxDmaBufBytes) return;
+
+  const uint8_t* buf = rx_dma_bufs_[&desc - rx_descs_];
+  uint32_t w[12]{};
+  std::memcpy(w, buf, kEsp32c3RxCtrlBytes);
+
+  const uint32_t sig_len = w[11] & 0xFFFU;
+  const uint8_t rx_state = static_cast<uint8_t>((w[11] >> 24) & 0xFFU);
+  const size_t padded_mpdu = dma_len - kEsp32c3RxCtrlBytes;
+  // Hardware pads DMA length to 4-byte boundary and strips FCS/trailer;
+  // compute exact unpadded MPDU length matching esp-wifi-hal.
+  size_t mpdu_len = padded_mpdu;
+  if (sig_len >= padded_mpdu) {
+    const size_t delta = sig_len - padded_mpdu;
+    const size_t trailer = ((delta & 3U) == 0U) ? delta : ((delta & ~3U) + 4U);
+    if (trailer > kMaxRxTrailerBytes) {
+      // Far more missing than any trailer: the frame was cut off at the end of
+      // the buffer.
+      rx_dropped_.fetch_add(1U, std::memory_order_relaxed);
+      return;
+    }
+    if (sig_len > trailer) {
+      mpdu_len = sig_len - trailer;
+    }
+  } else if (sig_len > 4U) {
+    mpdu_len = sig_len - 4U;
+  }
+  if (rx_state != 0U || mpdu_len < 10U || mpdu_len > max_mpdu_bytes) return;
+
+  RxPacket pkt{};
+  pkt.meta.timestamp_us = platform::time_us();
+  pkt.meta.rssi_dbm = static_cast<int8_t>(w[0] & 0xFFU);
+  pkt.meta.rate = static_cast<uint8_t>((w[0] >> 8) & 0x1FU);
+  pkt.meta.sig_mode = static_cast<uint8_t>((w[0] >> 14) & 0x3U);
+  pkt.meta.mcs = static_cast<uint8_t>(w[1] & 0x7FU);
+  pkt.meta.channel = channel_;
+  pkt.meta.noise_floor_dbm = static_cast<int8_t>(w[5] & 0xFFU);
+  pkt.meta.rx_state = rx_state;
+  pkt.len = static_cast<uint16_t>(mpdu_len);
+  std::memcpy(pkt.data, buf + kEsp32c3RxCtrlBytes, mpdu_len);
+  if (rx_ring_.push(pkt)) {
+    wake = true;
+  } else {
+    rx_dropped_.fetch_add(1U, std::memory_order_relaxed);
+  }
+}
+
+// Move the head descriptor to the tail of the hardware RX DMA chain (matching
+// ESP32-C3 wDev_AppendRxBlocks: reload tail, and only rewrite RX_DESCR_BASE if
+// hardware exhausted RX_DESCR_NEXT).
+void WifiMac::recycle_rx_head() {
+  DmaDesc* desc = rx_head_;
+  DmaDesc* next = rx_desc_at(desc->next);
+  desc->flags = kRxDescReadyFlags;
+  desc->next = 0U;
+  dma_fence();
+
+  if (next == nullptr) {
+    rx_tail_ = desc;
+    mmio::write(kRxDescrBaseReg, bus_addr(desc));
+    reload_rx_descriptors();
+    return;
+  }
+
+  rx_head_ = next;
+  rx_tail_->next = bus_addr(desc);
+  dma_fence();
+  rx_tail_ = desc;
+  reload_rx_descriptors();
+  if (mmio::read(kRxDescrNextReg) == 0U) {
+    const uint32_t last_off = mmio::read(kRxDescrLastReg) & 0x000FFFFFU;
+    const uint32_t high = mmio::read(kMacDmaAddrHighReg) & 0xFFF00000U;
+    const DmaDesc* last = rx_desc_at(last_off | high);
+    if (last != nullptr && last != desc && last->next != 0U) {
+      mmio::write(kRxDescrBaseReg, last->next);
+      reload_rx_descriptors();
+    }
+  }
+}
+
 void WifiMac::drain_rx_dma(bool& wake) {
-  while (rx_head_ != nullptr) {
-    __asm volatile("fence rw, rw" ::: "memory");
-    const uint32_t flags =
-        *static_cast<const volatile uint32_t*>(&rx_head_->flags);
-    // ESP32-C3 Wi-Fi RX DMA signals descriptor completion by setting EOF
-    // (bit 30) while leaving OWNER (bit 31) intact.
-    if ((flags & kDmaSucEofBit) == 0U) {
-      break;
-    }
-    DmaDesc* desc = rx_head_;
-    DmaDesc* next = reinterpret_cast<DmaDesc*>(desc->next);
-    const size_t dma_len = (flags & kDmaLenMask) >> kDmaLenShift;
-
-    if (dma_len > kEsp32c3RxCtrlBytes && dma_len <= kRxDmaBufBytes) {
-      const auto* buf = reinterpret_cast<const uint8_t*>(desc->buf);
-      uint32_t w[12]{};
-      std::memcpy(w, buf, kEsp32c3RxCtrlBytes);
-
-      const uint32_t sig_len = w[11] & 0xFFFU;
-      const uint8_t rx_state = static_cast<uint8_t>((w[11] >> 24) & 0xFFU);
-      const size_t padded_mpdu = dma_len - kEsp32c3RxCtrlBytes;
-      // Hardware pads DMA length to 4-byte boundary and strips FCS/trailer;
-      // compute exact unpadded MPDU length matching esp-wifi-hal.
-      size_t mpdu_len = padded_mpdu;
-      if (sig_len >= padded_mpdu) {
-        const size_t delta = sig_len - padded_mpdu;
-        const size_t trailer =
-            ((delta & 3U) == 0U) ? delta : ((delta & ~3U) + 4U);
-        if (sig_len > trailer) {
-          mpdu_len = sig_len - trailer;
-        }
-      } else if (sig_len > 4U) {
-        mpdu_len = sig_len - 4U;
-      }
-
-      if (rx_state == 0U && mpdu_len >= 10U && mpdu_len <= max_mpdu_bytes) {
-        RxPacket pkt{};
-        pkt.meta.timestamp_us = platform::time_us();
-        pkt.meta.rssi_dbm = static_cast<int8_t>(w[0] & 0xFFU);
-        pkt.meta.rate = static_cast<uint8_t>((w[0] >> 8) & 0x1FU);
-        pkt.meta.sig_mode = static_cast<uint8_t>((w[0] >> 14) & 0x3U);
-        pkt.meta.mcs = static_cast<uint8_t>(w[1] & 0x7FU);
-        pkt.meta.channel = channel_;
-        pkt.meta.noise_floor_dbm = static_cast<int8_t>(w[5] & 0xFFU);
-        pkt.meta.rx_state = rx_state;
-        pkt.len = static_cast<uint16_t>(mpdu_len);
-        std::memcpy(pkt.data, buf + kEsp32c3RxCtrlBytes, mpdu_len);
-        if (rx_ring_.push(pkt)) {
-          wake = true;
-        } else {
-          rx_dropped_.fetch_add(1U, std::memory_order_relaxed);
-        }
-      }
-    }
-
-    // Recycle descriptor to the tail of the hardware RX DMA chain (matching
-    // ESP32-C3 wDev_AppendRxBlocks: reload tail, and only rewrite RX_DESCR_BASE
-    // if hardware exhausted RX_DESCR_NEXT).
-    desc->flags = kRxDescReadyFlags;
-    desc->next = 0U;
-    __asm volatile("fence rw, rw" ::: "memory");
-
-    if (next != nullptr) {
-      rx_head_ = next;
-      rx_tail_->next = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(desc));
-      __asm volatile("fence rw, rw" ::: "memory");
-      rx_tail_ = desc;
-      reload_rx_descriptors();
-      if (mmio::read(kRxDescrNextReg) == 0U) {
-        const uint32_t last_off = mmio::read(kRxDescrLastReg) & 0x000FFFFFU;
-        const uint32_t high = mmio::read(kMacDmaAddrHighReg) & 0xFFF00000U;
-        const uintptr_t last_addr = static_cast<uintptr_t>(last_off | high);
-        const uintptr_t base_addr = reinterpret_cast<uintptr_t>(&rx_descs_[0]);
-        const uintptr_t end_addr =
-            reinterpret_cast<uintptr_t>(&rx_descs_[kRxDmaCount]);
-        if (last_addr >= base_addr && last_addr < end_addr &&
-            ((last_addr - base_addr) % sizeof(DmaDesc)) == 0U) {
-          auto* last = reinterpret_cast<DmaDesc*>(last_addr);
-          if (last != desc && last->next != 0U) {
-            mmio::write(kRxDescrBaseReg, last->next);
-            reload_rx_descriptors();
-          }
-        }
-      }
+  while (DmaDesc* const end = find_rx_frame_end()) {
+    if (end == rx_head_) {
+      queue_rx_frame(*end, wake);
+      recycle_rx_head();
     } else {
-      rx_head_ = desc;
-      rx_tail_ = desc;
-      mmio::write(kRxDescrBaseReg,
-                  static_cast<uint32_t>(reinterpret_cast<uintptr_t>(rx_head_)));
-      reload_rx_descriptors();
-      break;
+      // Spread over several descriptors, so longer than max_mpdu_bytes.
+      rx_dropped_.fetch_add(1U, std::memory_order_relaxed);
+      for (bool more = true; more;) {
+        more = rx_head_ != end;
+        recycle_rx_head();
+      }
     }
+    last_rx_us_ = platform::time_us();
   }
 }
 
@@ -712,18 +812,45 @@ void WifiMac::handle_tx_irq(uint32_t cause, bool& wake) {
     }
   }
 
-  if (finished) {
-    mmio::write(tx_slot_plcp0_reg(kTxSlot), 0U);
-    tx_in_flight_.store(false, std::memory_order_release);
-    if (ok) {
-      tx_done_.fetch_add(1U, std::memory_order_relaxed);
-      tx_since_pwctrl_.fetch_add(1U, std::memory_order_relaxed);
-    } else {
-      tx_fail_.fetch_add(1U, std::memory_order_relaxed);
-    }
-    kick_tx();
-    wake = true;
+  if (!finished) return;
+  mmio::write(tx_slot_plcp0_reg(kTxSlot), 0U);
+  if (!ok && tx_wait_ack_ && tx_attempts_ < kTxMaxAttempts) {
+    // Retry (FC bit 11) tells the receiver that it may have this frame already.
+    // CCMP leaves the bit out of the AAD, so the MIC still holds.
+    tx_active_buf_[1] |= 0x08U;
+    arm_tx_slot();
+    return;
   }
+  finish_tx(ok);
+  wake = true;
+}
+
+// Take the slot back from a transmission that the hardware never reported on.
+// Only that report lets the next frame start, so a missed one would otherwise
+// block transmission until the MAC is reopened. Runs with the MAC interrupt
+// masked.
+void WifiMac::check_tx_stall() {
+  if (!tx_in_flight_.load(std::memory_order_acquire) ||
+      platform::time_us() - tx_armed_us_ < kTxStallUs) {
+    return;
+  }
+  mmio::write(tx_slot_plcp0_reg(kTxSlot), 0U);
+  // A late report on the old frame must not be taken for the next one's.
+  mmio::write(kTxCompleteClearReg, kTxSlotBit);
+  mmio::write(kTxErrorClearReg, kTxSlotBit | (kTxSlotBit << 16));
+  finish_tx(false);
+}
+
+// Done with the current frame, one way or the other: start the next.
+void WifiMac::finish_tx(bool ok) {
+  tx_in_flight_.store(false, std::memory_order_release);
+  if (ok) {
+    tx_done_.fetch_add(1U, std::memory_order_relaxed);
+    tx_since_pwctrl_.fetch_add(1U, std::memory_order_relaxed);
+  } else {
+    tx_fail_.fetch_add(1U, std::memory_order_relaxed);
+  }
+  kick_tx();
 }
 
 void WifiMac::on_irq() {

@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "mucore/arch/riscv32/irq.hpp"
 #include "mucore/arch/riscv32/mmio.hpp"
 #include "mucore/chip/esp32c3/peripherals.hpp"
 #include "soc/hwcrypto_reg.h"
@@ -25,33 +26,36 @@ void ensure_init() {
   g_aes_clocked = true;
 }
 
-}  // namespace
+void write_words(uint32_t addr, const uint8_t bytes[16]) {
+  uint32_t w[4];
+  std::memcpy(w, bytes, sizeof(w));
+  for (uint32_t i = 0; i < 4U; i++) mmio::write(addr + i * 4U, w[i]);
+}
 
-void encrypt_block_128(const uint8_t key[16], const uint8_t in[16],
-                       uint8_t out[16]) {
+void run_block(const uint8_t key[16], const uint8_t in[16], uint8_t out[16]) {
   ensure_init();
   mmio::write(AES_DMA_ENABLE_REG, 0U);
   mmio::write(AES_MODE_REG, 0U);  // 0 = AES-128 encrypt
-
-  for (uint32_t i = 0; i < 4U; i++) {
-    uint32_t w = 0;
-    std::memcpy(&w, key + i * 4U, 4U);
-    mmio::write(AES_KEY_BASE + i * 4U, w);
-  }
-  for (uint32_t i = 0; i < 4U; i++) {
-    uint32_t w = 0;
-    std::memcpy(&w, in + i * 4U, 4U);
-    mmio::write(AES_TEXT_IN_BASE + i * 4U, w);
-  }
+  write_words(AES_KEY_BASE, key);
+  write_words(AES_TEXT_IN_BASE, in);
 
   mmio::write(AES_TRIGGER_REG, 1U);
   while (mmio::read(AES_STATE_REG) != AES_STATE_IDLE) {
   }
 
-  for (uint32_t i = 0; i < 4U; i++) {
-    const uint32_t w = mmio::read(AES_TEXT_OUT_BASE + i * 4U);
-    std::memcpy(out + i * 4U, &w, 4U);
-  }
+  uint32_t w[4];
+  for (uint32_t i = 0; i < 4U; i++)
+    w[i] = mmio::read(AES_TEXT_OUT_BASE + i * 4U);
+  std::memcpy(out, w, sizeof(w));
+}
+
+}  // namespace
+
+void encrypt_block_128(const uint8_t key[16], const uint8_t in[16],
+                       uint8_t out[16]) {
+  // One set of key and text registers serves every caller, so a block must not
+  // be interrupted by another.
+  irq::with_ceiling(irq::prio_device, [&]() { run_block(key, in, out); });
 }
 
 }  // namespace mucore::esp32c3::aes

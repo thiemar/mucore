@@ -18,11 +18,17 @@ set(_esp32c3_dir "${CMAKE_CURRENT_SOURCE_DIR}/../src/mucore/chip/esp32c3")
 mucore_add_esp32c3_driver_test(test_esp32c3_twai test_esp32c3_twai.cpp "${_esp32c3_dir}/twai.cpp")
 mucore_add_esp32c3_driver_test(test_esp32c3_usb_serial test_esp32c3_usb_serial.cpp
     "${_esp32c3_dir}/usb_serial_jtag.cpp")
+mucore_add_esp32c3_driver_test(test_esp32c3_wifi_mac test_esp32c3_wifi_mac.cpp
+    "${_esp32c3_dir}/wifi_mac.cpp")
+mucore_add_esp32c3_driver_test(test_esp32c3_aes test_esp32c3_aes.cpp "${_esp32c3_dir}/aes.cpp")
+target_link_libraries(test_esp32c3_aes PRIVATE mucore::wifi)
 
 mucore_add_host_test(test_wifi_crypto_and_frames test_wifi_crypto_and_frames.cpp)
 target_link_libraries(test_wifi_crypto_and_frames PRIVATE mucore::wifi)
 mucore_add_host_test(test_wifi_sta test_wifi_sta.cpp)
 target_link_libraries(test_wifi_sta PRIVATE mucore::wifi)
+mucore_add_host_test(test_wifi_sta_regressions test_wifi_sta_regressions.cpp)
+target_link_libraries(test_wifi_sta_regressions PRIVATE mucore::wifi)
 
 # SG2002 DDR park-block reader test (src/mucore/mubl/sg2002.hpp against
 # app/mubl_sg2002.h from third_party/mubl or MUCORE_MUBL_DIR). Omitted if

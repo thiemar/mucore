@@ -25,6 +25,21 @@ bool mac_equal(const uint8_t a[6], const uint8_t b[6]) {
 
 bool is_multicast_mac(const uint8_t a[6]) { return (a[0] & 0x01U) != 0U; }
 
+// Last packet number the AP had used with the GTK, from the Key RSC field: a
+// 48-bit little-endian PN in 8 bytes. Some APs fill the field in the wrong byte
+// order or leave junk in the spare bytes; as in wpa_supplicant, such values
+// (which would need more than 2^40 frames sent) count as 0, because taking them
+// at face value would reject every broadcast frame until the next GTK.
+uint64_t group_rsc_to_pn(const uint8_t key_rsc[8]) {
+  if (key_rsc[6] != 0U || key_rsc[7] != 0U ||
+      (key_rsc[5] != 0U && key_rsc[0] == 0U)) {
+    return 0ULL;
+  }
+  uint64_t pn = 0ULL;
+  for (size_t i = 6U; i-- > 0U;) pn = (pn << 8) | key_rsc[i];
+  return pn;
+}
+
 }  // namespace
 
 WifiSta::WifiSta(hal::WifiMac& mac, crypto::Aes128BlockFn aes_fn)
@@ -47,7 +62,7 @@ bool WifiSta::init(const uint8_t sta_mac[6]) {
 
 void WifiSta::shutdown() {
   if (!initialized_) return;
-  disconnect();
+  (void)disconnect();
   mac_.close();
   initialized_ = false;
 }
@@ -72,14 +87,19 @@ void WifiSta::reset_connection_state() {
   tx_pn_ = 1ULL;
   std::memset(rx_pn_ptk_, 0, sizeof(rx_pn_ptk_));
   std::memset(rx_pn_gtk_, 0, sizeof(rx_pn_gtk_));
+  for (uint16_t& seq_ctrl : last_seq_ctrl_) seq_ctrl = kNoSeqCtrl;
   last_eapol_replay_ = 0ULL;
   have_eapol_replay_ = false;
   aid_ = 0U;
   retry_count_ = 0U;
-  eth_rx_.clear();
+  restart_dwell_ = false;
+  eth_epoch_.store(
+      static_cast<uint16_t>(eth_epoch_.load(std::memory_order_relaxed) + 1U),
+      std::memory_order_release);
 }
 
-bool WifiSta::install_gtk_if_changed(const GtkInfo& gtk) {
+bool WifiSta::install_gtk_if_changed(const GtkInfo& gtk,
+                                     const uint8_t key_rsc[8]) {
   if (gtk.key_id >= 4U) return false;
   if (gtk_valid_[gtk.key_id] &&
       crypto::ct_equal(gtk_[gtk.key_id], gtk.key, 16U)) {
@@ -87,7 +107,9 @@ bool WifiSta::install_gtk_if_changed(const GtkInfo& gtk) {
   }
   std::memcpy(gtk_[gtk.key_id], gtk.key, 16U);
   gtk_valid_[gtk.key_id] = true;
-  std::memset(rx_pn_gtk_[gtk.key_id], 0, sizeof(rx_pn_gtk_[gtk.key_id]));
+  // Broadcasts sent under this GTK before we got it are replays to us.
+  const uint64_t pn = group_rsc_to_pn(key_rsc);
+  for (uint64_t& last_pn : rx_pn_gtk_[gtk.key_id]) last_pn = pn;
   return true;
 }
 
@@ -131,7 +153,8 @@ void WifiSta::send_probe_on_channel(uint8_t ch) {
 }
 
 bool WifiSta::start_scan(uint64_t now_us) {
-  if (!initialized_) return false;
+  const Guard guard(busy_);
+  if (!guard || !initialized_) return false;
   reset_connection_state();
   connect_requested_ = false;
   scan_count_ = 0U;
@@ -146,7 +169,8 @@ bool WifiSta::start_scan(uint64_t now_us) {
 }
 
 bool WifiSta::connect(const StaConfig& cfg, uint64_t now_us) {
-  if (!initialized_ || cfg.ssid == nullptr) return false;
+  const Guard guard(busy_);
+  if (!guard || !initialized_ || cfg.ssid == nullptr) return false;
   const size_t slen = std::strlen(cfg.ssid);
   if (slen == 0U || slen > 32U) return false;
 
@@ -176,6 +200,7 @@ bool WifiSta::connect(const StaConfig& cfg, uint64_t now_us) {
     crypto::derive_pmk(cfg.passphrase, plen,
                        reinterpret_cast<const uint8_t*>(target_ssid_),
                        target_ssid_len_, pmk_);
+    restart_dwell_ = true;  // that took long enough to make now_us stale
   } else {
     use_wpa2_ = false;
     std::memset(pmk_, 0, sizeof(pmk_));
@@ -192,7 +217,9 @@ bool WifiSta::connect(const StaConfig& cfg, uint64_t now_us) {
   return true;
 }
 
-void WifiSta::disconnect() {
+bool WifiSta::disconnect() {
+  const Guard guard(busy_);
+  if (!guard) return false;
   if (initialized_ &&
       (state_ == StaState::associating || state_ == StaState::handshake_4way ||
        state_ == StaState::connected)) {
@@ -209,6 +236,7 @@ void WifiSta::disconnect() {
     mac_.set_scan_filter(false, false);
   }
   state_ = StaState::idle;
+  return true;
 }
 
 void WifiSta::record_scan_result(const BeaconInfo& info) {
@@ -320,15 +348,26 @@ void WifiSta::handle_eapol(const uint8_t* eapol, size_t eapol_len,
   if (pairwise && ack && !mic && !install &&
       (state_ == StaState::handshake_4way ||
        (state_ == StaState::connected && use_wpa2_ && ptk_installed_))) {
-    std::memcpy(pending_anonce_, kf.key_nonce, 32U);
-    generate_snonce(now_us, pending_snonce_);
-    uint8_t ptk[48];
-    crypto::derive_ptk_384(pmk_, bssid_, sta_mac_, pending_anonce_,
-                           pending_snonce_, ptk);
-    std::memcpy(pending_kck_, ptk, 16U);
-    std::memcpy(pending_kek_, ptk + 16U, 16U);
-    std::memcpy(pending_tk_, ptk + 32U, 16U);
-    pending_ptk_valid_ = true;
+    // M1 has no MIC. The AP protects it like any other frame once a PTK is
+    // installed, so a cleartext M1 then is forged: answering it would replace
+    // the pending PTK and break a genuine rekey.
+    if (ptk_installed_ && !was_encrypted) return;
+
+    // A repeated M1 (our M2 was late or lost) must get the same SNonce again.
+    // The AP may already have derived the PTK from our earlier M2, and a new
+    // SNonce would make every M3 it sends fail the MIC check.
+    if (!pending_ptk_valid_ ||
+        std::memcmp(kf.key_nonce, pending_anonce_, 32U) != 0) {
+      std::memcpy(pending_anonce_, kf.key_nonce, 32U);
+      generate_snonce(now_us, pending_snonce_);
+      uint8_t ptk[48];
+      crypto::derive_ptk_384(pmk_, bssid_, sta_mac_, pending_anonce_,
+                             pending_snonce_, ptk);
+      std::memcpy(pending_kck_, ptk, 16U);
+      std::memcpy(pending_kek_, ptk + 16U, 16U);
+      std::memcpy(pending_tk_, ptk + 32U, 16U);
+      pending_ptk_valid_ = true;
+    }
 
     uint8_t rsn_ie[22];
     const size_t rsn_len =
@@ -365,7 +404,7 @@ void WifiSta::handle_eapol(const uint8_t* eapol, size_t eapol_len,
 
       GtkInfo gtk{};
       if (extract_gtk_kde(unwrapped, unwrapped_len, gtk)) {
-        (void)install_gtk_if_changed(gtk);
+        (void)install_gtk_if_changed(gtk, kf.key_rsc);
       }
 
       last_eapol_replay_ = kf.replay_counter;
@@ -425,7 +464,7 @@ void WifiSta::handle_eapol(const uint8_t* eapol, size_t eapol_len,
 
       GtkInfo gtk{};
       if (extract_gtk_kde(unwrapped, unwrapped_len, gtk)) {
-        (void)install_gtk_if_changed(gtk);
+        (void)install_gtk_if_changed(gtk, kf.key_rsc);
       }
 
       last_eapol_replay_ = kf.replay_counter;
@@ -461,7 +500,7 @@ void WifiSta::handle_eapol(const uint8_t* eapol, size_t eapol_len,
 
     // Preserve the GTK receive replay watermark when acknowledging a Group M1
     // retry carrying an already-installed GTK (KRACK-safe).
-    if (install_gtk_if_changed(gtk)) {
+    if (install_gtk_if_changed(gtk, kf.key_rsc)) {
       stats_.gtk_rotations++;
     }
     last_eapol_replay_ = kf.replay_counter;
@@ -477,6 +516,25 @@ void WifiSta::handle_eapol(const uint8_t* eapol, size_t eapol_len,
       (void)send_eapol_frame(gm2, gm2_len, true);
     }
   }
+}
+
+// Lost or gave up on the current BSS: forget its keys, then scan for the
+// network again or go idle.
+void WifiSta::drop_link(uint64_t now_us) {
+  stats_.disconnects++;
+  reset_connection_state();
+  const bool rescan = auto_reconnect_ && connect_requested_;
+  mac_.set_bssid_filter(nullptr, false);
+  mac_.set_scan_filter(rescan, false);
+  if (!rescan) {
+    state_ = StaState::idle;
+    return;
+  }
+  state_ = StaState::scanning;
+  state_enter_us_ = now_us;
+  last_tx_retry_us_ = now_us;
+  scan_channel_ = hint_channel_ != 0U ? hint_channel_ : 1U;
+  send_probe_on_channel(scan_channel_);
 }
 
 void WifiSta::handle_mgmt_frame(const MacHeader& hdr, const uint8_t* mpdu,
@@ -511,16 +569,24 @@ void WifiSta::handle_mgmt_frame(const MacHeader& hdr, const uint8_t* mpdu,
       const uint8_t* body = nullptr;
       size_t body_len = 0U;
       if (parse_vendor_action(mpdu, len, src, oui, body, body_len)) {
+        // Nothing is half-done here, so let the callback transmit a reply.
+        busy_.store(false, std::memory_order_release);
         vendor_cb_(src, oui, body, body_len, meta.rssi_dbm);
+        busy_.store(true, std::memory_order_release);
       }
     }
     return;
   }
 
   // Remaining management frames require an active BSS context and must come
-  // from our target BSSID and address us.
+  // from our target BSSID and address us. An AP that restarts or shuts down
+  // may send one broadcast deauth/disassoc for all of its stations.
   if (state_ == StaState::idle || state_ == StaState::scanning) return;
-  if (!mac_equal(hdr.addr3, bssid_) || !mac_equal(hdr.addr1, sta_mac_)) {
+  if (!mac_equal(hdr.addr3, bssid_)) return;
+  const bool is_teardown =
+      hdr.subtype == kMgmtDeauth || hdr.subtype == kMgmtDisassoc;
+  if (!mac_equal(hdr.addr1, sta_mac_) &&
+      !(is_teardown && is_multicast_mac(hdr.addr1))) {
     return;
   }
 
@@ -556,22 +622,8 @@ void WifiSta::handle_mgmt_frame(const MacHeader& hdr, const uint8_t* mpdu,
     return;
   }
 
-  if (hdr.subtype == kMgmtDeauth || hdr.subtype == kMgmtDisassoc) {
-    stats_.disconnects++;
-    reset_connection_state();
-    if (auto_reconnect_ && connect_requested_) {
-      state_ = StaState::scanning;
-      state_enter_us_ = now_us;
-      last_tx_retry_us_ = now_us;
-      scan_channel_ = hint_channel_ != 0U ? hint_channel_ : 1U;
-      mac_.set_bssid_filter(nullptr, false);
-      mac_.set_scan_filter(true, false);
-      send_probe_on_channel(scan_channel_);
-    } else {
-      mac_.set_bssid_filter(nullptr, false);
-      mac_.set_scan_filter(false, false);
-      state_ = StaState::idle;
-    }
+  if (is_teardown) {
+    drop_link(now_us);
   }
 }
 
@@ -587,6 +639,21 @@ void WifiSta::handle_data_frame(const MacHeader& hdr, const uint8_t* mpdu,
 
   const bool mcast = is_multicast_mac(hdr.addr1);
   if (!mcast && !mac_equal(hdr.addr1, sta_mac_)) return;
+  // The AP repeats our own broadcasts (SA = A3) to the whole BSS, us included.
+  if (mcast && mac_equal(hdr.addr3, sta_mac_)) return;
+
+  // TID 0..15 for QoS Data, 16 for non-QoS Data.
+  const size_t tid_slot =
+      hdr.is_qos ? static_cast<size_t>(hdr.qos_tid & 0x0FU) : 16U;
+
+  // The AP's MAC resends a frame, with Retry set, when our ACK was lost.
+  if (!mcast) {
+    if (hdr.retry && hdr.seq_ctrl == last_seq_ctrl_[tid_slot]) {
+      stats_.duplicate_drop++;
+      return;
+    }
+    last_seq_ctrl_[tid_slot] = hdr.seq_ctrl;
+  }
 
   const uint8_t* llc_body = nullptr;
   size_t llc_len = 0U;
@@ -600,22 +667,20 @@ void WifiSta::handle_data_frame(const MacHeader& hdr, const uint8_t* mpdu,
     }
     const uint8_t* key = nullptr;
     uint64_t* last_pn = nullptr;
-    const size_t replay_slot =
-        hdr.is_qos ? static_cast<size_t>(hdr.qos_tid & 0x0FU) : 16U;
     if (mcast) {
       if (key_id >= 4U || !gtk_valid_[key_id]) {
         stats_.decrypt_fail++;
         return;
       }
       key = gtk_[key_id];
-      last_pn = &rx_pn_gtk_[key_id][replay_slot];
+      last_pn = &rx_pn_gtk_[key_id][tid_slot];
     } else {
       if (!ptk_installed_ || key_id != 0U) {
         stats_.decrypt_fail++;
         return;
       }
       key = tk_;
-      last_pn = &rx_pn_ptk_[replay_slot];
+      last_pn = &rx_pn_ptk_[tid_slot];
     }
 
     if (pn <= *last_pn) {
@@ -634,8 +699,10 @@ void WifiSta::handle_data_frame(const MacHeader& hdr, const uint8_t* mpdu,
     llc_body = llc_scratch_;
     llc_len = pt_len;
   } else {
-    // Unencrypted data frames are only accepted for open networks or EAPOL
-    // handshake frames prior to PTK installation.
+    // Unencrypted data frames are only accepted for open networks or as EAPOL.
+    // EAPOL stays acceptable after PTK installation because an AP that never
+    // got our M4 retransmits M3 in the clear; handle_eapol() requires a valid
+    // MIC or encryption from then on.
     llc_body = mpdu + hdr.header_len;
     llc_len = len - hdr.header_len;
   }
@@ -661,6 +728,7 @@ void WifiSta::handle_data_frame(const MacHeader& hdr, const uint8_t* mpdu,
       llc_to_eth(hdr, llc_body, llc_len, slot.data, sizeof(slot.data));
   if (eth_len > 0U) {
     slot.len = static_cast<uint16_t>(eth_len);
+    slot.epoch = eth_epoch_.load(std::memory_order_relaxed);
     (void)eth_rx_.push(slot);
     stats_.data_rx++;
   }
@@ -670,6 +738,14 @@ void WifiSta::handle_rx_frame(const uint8_t* mpdu, size_t len,
                               const hal::WifiRxMeta& meta, uint64_t now_us) {
   MacHeader hdr{};
   if (!parse_mac_header(mpdu, len, hdr)) return;
+  // Fragments are not reassembled, and must not be taken for whole frames: the
+  // first would arrive truncated, and the body of a later one is sender-chosen
+  // bytes that could pass for an LLC/SNAP header (CVE-2020-26142).
+  if (hdr.type != kFrameTypeCtrl &&
+      (hdr.more_fragments || (hdr.seq_ctrl & 0x000FU) != 0U)) {
+    stats_.fragment_drop++;
+    return;
+  }
   if (hdr.type == kFrameTypeMgmt) {
     handle_mgmt_frame(hdr, mpdu, len, meta, now_us);
   } else if (hdr.type == kFrameTypeData) {
@@ -678,7 +754,9 @@ void WifiSta::handle_rx_frame(const uint8_t* mpdu, size_t len,
 }
 
 void WifiSta::poll(uint64_t now_us) {
-  if (!initialized_) return;
+  const Guard polling(polling_);
+  const Guard guard(busy_);
+  if (!polling || !guard || !initialized_) return;
   mac_.poll();
 
   // Drain all currently queued RX frames from the MAC.
@@ -695,6 +773,10 @@ void WifiSta::poll(uint64_t now_us) {
       break;
 
     case StaState::scanning:
+      if (restart_dwell_) {
+        restart_dwell_ = false;
+        last_tx_retry_us_ = now_us;
+      }
       if ((now_us - last_tx_retry_us_) >= kScanDwellUs) {
         last_tx_retry_us_ = now_us;
         if (connect_requested_ && hint_channel_ != 0U) {
@@ -719,16 +801,7 @@ void WifiSta::poll(uint64_t now_us) {
         if (++retry_count_ <= kMaxRetries) {
           send_auth();
         } else {
-          stats_.disconnects++;
-          reset_connection_state();
-          state_ = auto_reconnect_ && connect_requested_ ? StaState::scanning
-                                                         : StaState::idle;
-          if (state_ == StaState::scanning) {
-            scan_channel_ = hint_channel_ != 0U ? hint_channel_ : 1U;
-            mac_.set_bssid_filter(nullptr, false);
-            mac_.set_scan_filter(true, false);
-            send_probe_on_channel(scan_channel_);
-          }
+          drop_link(now_us);
         }
       }
       break;
@@ -739,58 +812,29 @@ void WifiSta::poll(uint64_t now_us) {
         if (++retry_count_ <= kMaxRetries) {
           send_assoc();
         } else {
-          stats_.disconnects++;
-          reset_connection_state();
-          state_ = auto_reconnect_ && connect_requested_ ? StaState::scanning
-                                                         : StaState::idle;
-          if (state_ == StaState::scanning) {
-            scan_channel_ = hint_channel_ != 0U ? hint_channel_ : 1U;
-            mac_.set_bssid_filter(nullptr, false);
-            mac_.set_scan_filter(true, false);
-            send_probe_on_channel(scan_channel_);
-          }
+          drop_link(now_us);
         }
       }
       break;
 
     case StaState::handshake_4way:
       if ((now_us - state_enter_us_) >= kHandshakeTimeoutUs) {
-        stats_.disconnects++;
-        reset_connection_state();
-        state_ = auto_reconnect_ && connect_requested_ ? StaState::scanning
-                                                       : StaState::idle;
-        if (state_ == StaState::scanning) {
-          scan_channel_ = hint_channel_ != 0U ? hint_channel_ : 1U;
-          mac_.set_bssid_filter(nullptr, false);
-          mac_.set_scan_filter(true, false);
-          send_probe_on_channel(scan_channel_);
-        }
+        drop_link(now_us);
       }
       break;
 
     case StaState::connected:
       if ((now_us - last_beacon_us_) >= kBeaconTimeoutUs) {
-        stats_.disconnects++;
-        reset_connection_state();
-        if (auto_reconnect_ && connect_requested_) {
-          state_ = StaState::scanning;
-          state_enter_us_ = now_us;
-          last_tx_retry_us_ = now_us;
-          scan_channel_ = hint_channel_ != 0U ? hint_channel_ : 1U;
-          mac_.set_bssid_filter(nullptr, false);
-          mac_.set_scan_filter(true, false);
-          send_probe_on_channel(scan_channel_);
-        } else {
-          state_ = StaState::idle;
-        }
+        drop_link(now_us);
       }
       break;
   }
 }
 
 bool WifiSta::send_eth(const uint8_t* eth_frame, size_t len) {
-  if (!initialized_ || state_ != StaState::connected || eth_frame == nullptr ||
-      len < 14U || len > kMaxEthFrameBytes) {
+  const Guard guard(busy_);
+  if (!guard || !initialized_ || state_ != StaState::connected ||
+      eth_frame == nullptr || len < 14U || len > kMaxEthFrameBytes) {
     return false;
   }
   uint8_t hdr[24];
@@ -825,7 +869,9 @@ bool WifiSta::send_eth(const uint8_t* eth_frame, size_t len) {
 size_t WifiSta::recv_eth(uint8_t* out, size_t max_len) {
   if (out == nullptr || max_len == 0U) return 0U;
   EthSlot slot{};
-  if (!eth_rx_.pop(slot)) return 0U;
+  do {
+    if (!eth_rx_.pop(slot)) return 0U;
+  } while (slot.epoch != eth_epoch_.load(std::memory_order_acquire));
   const size_t n = slot.len < max_len ? slot.len : max_len;
   std::memcpy(out, slot.data, n);
   return n;
@@ -834,7 +880,8 @@ size_t WifiSta::recv_eth(uint8_t* out, size_t max_len) {
 bool WifiSta::send_vendor_action(const uint8_t dst[6], const uint8_t oui[3],
                                  const uint8_t* body, size_t body_len,
                                  hal::WifiTxRate rate) {
-  if (!initialized_ || dst == nullptr || oui == nullptr) return false;
+  const Guard guard(busy_);
+  if (!guard || !initialized_ || dst == nullptr || oui == nullptr) return false;
   static constexpr uint8_t kBcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
   const uint8_t* bssid_use = (state_ == StaState::connected) ? bssid_ : kBcast;
   const size_t n =

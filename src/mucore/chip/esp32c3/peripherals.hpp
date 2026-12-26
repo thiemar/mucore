@@ -161,6 +161,8 @@ class SpiFlashStorage final : public hal::FlashStorage {
 };
 
 // Documented ESP32-C3 hardware AES-128 block accelerator (0x6003A000).
+// May be called from any rate group and from interrupt handlers at prio_device
+// or below: each block runs with those masked (about 200 instructions).
 namespace aes {
 void encrypt_block_128(const uint8_t key[16], const uint8_t in[16],
                        uint8_t out[16]);
