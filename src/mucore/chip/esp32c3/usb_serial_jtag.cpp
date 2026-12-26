@@ -38,28 +38,29 @@ void UsbSerialJtag::init() {
   initialized_ = true;
 }
 
+// Fill one full-speed USB IN packet of up to 64 bytes. The controller sends a
+// full packet by itself and a shorter one on WR_DONE. The host takes only a
+// short packet as the end of the data, so when a full packet empties the ring,
+// an empty one has to follow it.
 void UsbSerialJtag::pump_tx() {
-  // Fill up to one 64-byte full-speed USB IN packet whenever the TX FIFO has
-  // room, then assert WR_DONE to flush short packets to the host immediately.
-  if (tx_.empty()) {
-    mmio::clear_bits(USB_SERIAL_JTAG_INT_ENA_REG,
-                     USB_SERIAL_JTAG_SERIAL_IN_EMPTY_INT_ENA);
-    return;
-  }
-  bool wrote = false;
+  constexpr uint32_t packet_bytes = 64U;
+  const auto fifo_writable = [] {
+    return (mmio::read(USB_SERIAL_JTAG_EP1_CONF_REG) &
+            USB_SERIAL_JTAG_SERIAL_IN_EP_DATA_FREE) != 0U;
+  };
   uint32_t count = 0U;
-  while (count < 64U && (mmio::read(USB_SERIAL_JTAG_EP1_CONF_REG) &
-                         USB_SERIAL_JTAG_SERIAL_IN_EP_DATA_FREE) != 0U) {
-    uint8_t b = 0;
-    if (!tx_.pop(b)) break;
+  uint8_t b = 0;
+  while (count < packet_bytes && fifo_writable() && tx_.pop(b)) {
     mmio::write(USB_SERIAL_JTAG_EP1_REG, b);
-    wrote = true;
     count++;
   }
-  if (wrote && count < 64U) {
+  if (count == packet_bytes) {
+    full_packet_sent_ = true;
+  } else if (count > 0U || (full_packet_sent_ && fifo_writable())) {
     mmio::write(USB_SERIAL_JTAG_EP1_CONF_REG, USB_SERIAL_JTAG_WR_DONE);
+    full_packet_sent_ = false;
   }
-  if (!tx_.empty()) {
+  if (!tx_.empty() || full_packet_sent_) {
     mmio::set_bits(USB_SERIAL_JTAG_INT_ENA_REG,
                    USB_SERIAL_JTAG_SERIAL_IN_EMPTY_INT_ENA);
   } else {

@@ -5,6 +5,20 @@ mucore_add_host_test(test_can_timing_and_errors test_can_timing_and_errors.cpp)
 mucore_add_host_test(test_host_platform test_host_platform.cpp)
 mucore_add_host_test(test_stm32_common test_stm32_common.cpp)
 mucore_add_host_test(test_esp32c3_twai_codec test_esp32c3_twai_codec.cpp)
+
+# ESP32-C3 drivers compiled as they are, against a register model: the headers in esp32c3_model/
+# replace the MMIO and interrupt helpers.
+function(mucore_add_esp32c3_driver_test NAME)
+    mucore_add_host_test(${NAME} ${ARGN})
+    target_include_directories(${NAME} BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/esp32c3_model")
+    target_include_directories(${NAME} SYSTEM PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/esp32c3/include")
+endfunction()
+set(_esp32c3_dir "${CMAKE_CURRENT_SOURCE_DIR}/../src/mucore/chip/esp32c3")
+mucore_add_esp32c3_driver_test(test_esp32c3_twai test_esp32c3_twai.cpp "${_esp32c3_dir}/twai.cpp")
+mucore_add_esp32c3_driver_test(test_esp32c3_usb_serial test_esp32c3_usb_serial.cpp
+    "${_esp32c3_dir}/usb_serial_jtag.cpp")
+
 mucore_add_host_test(test_wifi_crypto_and_frames test_wifi_crypto_and_frames.cpp)
 target_link_libraries(test_wifi_crypto_and_frames PRIVATE mucore::wifi)
 mucore_add_host_test(test_wifi_sta test_wifi_sta.cpp)

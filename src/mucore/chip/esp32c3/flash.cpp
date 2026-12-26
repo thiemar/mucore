@@ -107,7 +107,8 @@ SpiFlashStorage::SpiFlashStorage(uint32_t base_offset, size_t sector_count)
 
 bool SpiFlashStorage::read(size_t page, size_t offset, uint8_t* out,
                            size_t n) const {
-  if (page >= sectors_ || out == nullptr || offset + n > kSectorBytes) {
+  if (page >= sectors_ || out == nullptr || offset > kSectorBytes ||
+      n > kSectorBytes - offset) {
     return false;
   }
   if (n == 0U) return true;
@@ -148,7 +149,8 @@ bool SpiFlashStorage::erase_page(size_t page) {
 bool SpiFlashStorage::program(size_t page, size_t offset, const uint8_t* data,
                               size_t n) {
   if (page >= sectors_ || data == nullptr || (offset & 3U) != 0U ||
-      offset + n > kSectorBytes || (base_offset_ & (kSectorBytes - 1U)) != 0U) {
+      offset > kSectorBytes || n > kSectorBytes - offset ||
+      (base_offset_ & (kSectorBytes - 1U)) != 0U) {
     return false;
   }
   if (n == 0U) return true;

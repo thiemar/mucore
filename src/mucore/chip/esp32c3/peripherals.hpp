@@ -9,6 +9,7 @@
 #include "mucore/arch/riscv32/irq.hpp"
 #include "mucore/chip/esp32c3/chip.hpp"
 #include "mucore/chip/esp32c3/twai_codec.hpp"
+#include "mucore/core/isr_mailbox.hpp"
 #include "mucore/core/spsc_ring.hpp"
 #include "mucore/hal/interfaces.hpp"
 
@@ -60,6 +61,7 @@ class UsbSerialJtag final : public hal::UartPort {
   ByteRing<512> rx_;
   ByteRing<512> tx_;
   bool initialized_ = false;
+  bool full_packet_sent_ = false;
 };
 
 // ESP32-C3 TWAI (SJA1000 PeliCAN classic CAN 2.0B) driver implementing CanBus.
@@ -79,11 +81,14 @@ class TwaiCan final : public hal::CanBus {
             hal::CanMode mode = hal::CanMode::normal) override;
   void close() override;
   bool is_open() const override { return open_; }
+  // The filter registers can only be written off the bus, so a frame that is
+  // being sent or received at that moment is lost. Queued frames are kept.
   bool set_filters(const hal::CanFilter* filters, size_t count) override;
   bool send(const hal::CanFrame& frame, bool track_ts = false) override;
   bool receive(hal::CanFrame& out) override;
   uint8_t status(bool clear) override;
   bool tx_idle() const override;
+  void abort_tx() override;
   bool take_tx_timestamp(uint64_t& ts_us) override;
   bool take_bus_error() override;
   uint32_t rx_dropped() const override {
@@ -103,6 +108,10 @@ class TwaiCan final : public hal::CanBus {
 
   bool load_tx_buffer(const TxItem& item);
   void kick_tx();
+  void forget_tx();
+  void on_rx();
+  void rearm_bus_error();
+  bool set_mode_and_wait(uint32_t mode);
   void apply_hw_filter();
   void recover_bus_off();
 
@@ -123,8 +132,7 @@ class TwaiCan final : public hal::CanBus {
 
   std::atomic<bool> tx_in_flight_{false};
   std::atomic<bool> tx_track_ts_{false};
-  std::atomic<bool> tx_ts_ready_{false};
-  uint64_t last_tx_ts_us_ = 0;
+  IsrMailbox<uint64_t> tx_ts_;
 
   std::atomic<uint8_t> sticky_status_{0};
   std::atomic<uint32_t> rx_dropped_{0};
