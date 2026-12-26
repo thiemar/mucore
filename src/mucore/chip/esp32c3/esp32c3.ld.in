@@ -6,8 +6,9 @@
  *
  * Physical 400 KiB SRAM layout:
  *   0x4037C000..0x4037FFFF  16 KiB ICache (hardware reserved)
- *   0x40380000..+IRAM_SIZE  IRAM (.iram.text: vectors, ISRs, atomics, flash driver)
- *   0x3FC80000+IRAM_SIZE..  DRAM (.data, .bss, stack; non-overlapping with IRAM)
+ *   0x40380000..            IRAM (.iram.text: vectors, ISRs, atomics, flash driver)
+ *   0x3FC80000 + IRAM..     DRAM (.data, .bss, stack), from the end of .iram.text or from
+ *                           the board's fixed IRAM size
  *   0x3FCDC000..0x3FCE0000  16 KiB reserved for mask ROM loader & PHY ROM statics
  *   0x50000000..0x50001FFF   8 KiB RTC FAST RAM (.rtc_noinit fault records)
  */
@@ -75,7 +76,10 @@ SECTIONS
     _data_flash_lma = ALIGN(LOADADDR(.iram.text) + SIZEOF(.iram.text), 4);
     _sidata_drom = ORIGIN(DROM) + (_data_flash_lma - ORIGIN(IROM));
 
-    .data : AT (_data_flash_lma)
+    /* The same memory as IRAM, seen from the data bus: go on where .iram.text ends. */
+    _dram_start = MAX(ORIGIN(DRAM), 0x3FC80000 + ALIGN(_eiram_text - 0x40380000, 16));
+
+    .data _dram_start : AT (_data_flash_lma)
     {
         . = ALIGN(4);
         _sdata = .;
@@ -105,6 +109,7 @@ SECTIONS
     } > DRAM
 
     ASSERT(_estack - _ebss >= _min_stack, "not enough DRAM left for the stack")
+    ASSERT(!DEFINED(__global_pointer$), "startup does not set gp, but the linker would relax addresses to it")
     ASSERT((_eiram_text - ORIGIN(IRAM)) <= LENGTH(IRAM), "IRAM overflow into DRAM")
 
     .rtc_noinit (NOLOAD) :

@@ -82,8 +82,8 @@ class MucoreCliTest(unittest.TestCase):
             self.assertTrue((proj / "build" / "demo001-r1-swd" / "demo_sensor.elf").exists())
 
     @staticmethod
-    def _symbols(elf: Path) -> dict[str, int]:
-        lines = subprocess.check_output(["arm-none-eabi-nm", str(elf)], text=True).splitlines()
+    def _symbols(elf: Path, nm: str = "arm-none-eabi-nm") -> dict[str, int]:
+        lines = subprocess.check_output([nm, str(elf)], text=True).splitlines()
         return {f[2]: int(f[0], 16) for f in (line.split() for line in lines) if len(f) == 3}
 
     def _build_stm32(self, tmp: Path, chip: str, layout: str) -> dict[str, tuple[int, int]]:
@@ -351,6 +351,17 @@ class MucoreCliTest(unittest.TestCase):
                 mem_ld_updated = (esp_build / "memory.ld").read_text(encoding="utf-8")
                 self.assertIn("0x3E0000", mem_ld_updated)
                 self.assertIn("(12 * 1024)", mem_ld_updated)
+                nm = str(Path(doc["riscv_toolchain_dir"]) / "riscv32-esp-elf-nm")
+                syms = self._symbols(esp_build / "xiao_node.elf", nm)
+                iram_end = syms["_eiram_text"] - 0x40380000
+                data = syms["_sdata"] - 0x3FC80000
+                self.assertTrue(iram_end <= data < iram_end + 16, f"{iram_end:#x} {data:#x}")
+
+                # A board can still give IRAM a fixed size.
+                with board_h.open("a", encoding="utf-8") as header:
+                    header.write("#define MUCORE_IRAM_SIZE_NO_WIFI (32 * 1024)\n")
+                subprocess.run(["cmake", "--build", "--preset", "xiao-c3"], cwd=str(proj), check=True)
+                self.assertEqual(self._symbols(esp_build / "xiao_node.elf", nm)["_sdata"], 0x3FC88000)
 
 
 if __name__ == "__main__":

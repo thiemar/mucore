@@ -1,18 +1,20 @@
 # ESP32-C3 (RISC-V RV32IMC, 160 MHz, 4 MiB flash, 400 KiB SRAM):
 # compiler flags, vendored Apache-2.0 SoC headers, optional libphy.a, drivers, linker script.
 set(MUCORE_ARCH "riscv32")
-set(MUCORE_CPU_FLAGS -march=rv32imc_zicsr_zifencei -mabi=ilp32 -mno-relax)
+# Linker relaxation is on: it shortens calls and address loads. The linker script defines no
+# __global_pointer$, so nothing is addressed relative to gp, which startup does not set.
+set(MUCORE_CPU_FLAGS -march=rv32imc_zicsr_zifencei -mabi=ilp32)
 
 if(NOT DEFINED MUCORE_FLASH_SIZE OR "${MUCORE_FLASH_SIZE}" STREQUAL "")
     # Reserve top 64 KiB of 4 MiB flash for persistent config / PHY calibration storage.
     set(MUCORE_FLASH_SIZE 3968K)
 endif()
+# IRAM and DRAM are one memory seen at two addresses. Without IRAM_SIZE, both regions cover all of
+# it, and the linker script starts DRAM where the code in IRAM ends.
+set(_esp_dram_offset "${MUCORE_IRAM_SIZE}")
 if(NOT DEFINED MUCORE_IRAM_SIZE OR "${MUCORE_IRAM_SIZE}" STREQUAL "")
-    if(MUCORE_HAS_WIFI)
-        set(MUCORE_IRAM_SIZE 64K)
-    else()
-        set(MUCORE_IRAM_SIZE 32K)
-    endif()
+    set(MUCORE_IRAM_SIZE 0x5C000)
+    set(_esp_dram_offset 0)
 endif()
 if(NOT DEFINED MUCORE_MIN_STACK OR "${MUCORE_MIN_STACK}" STREQUAL "")
     set(MUCORE_MIN_STACK 8K)
@@ -72,7 +74,7 @@ if(NOT MUCORE_MEMORY_INCLUDE)
         "    IROM     (rx)  : ORIGIN = 0x42000000, LENGTH = ${MUCORE_FLASH_SIZE}\n"
         "    DROM     (r)   : ORIGIN = 0x3C000000, LENGTH = ${MUCORE_FLASH_SIZE}\n"
         "    IRAM     (rwx) : ORIGIN = 0x40380000, LENGTH = ${MUCORE_IRAM_SIZE}\n"
-        "    DRAM     (rw)  : ORIGIN = 0x3FC80000 + ${MUCORE_IRAM_SIZE}, LENGTH = 0x5C000 - ${MUCORE_IRAM_SIZE}\n"
+        "    DRAM     (rw)  : ORIGIN = 0x3FC80000 + ${_esp_dram_offset}, LENGTH = 0x5C000 - ${_esp_dram_offset}\n"
         "    RTC_FAST (rw)  : ORIGIN = 0x50000000, LENGTH = 8K\n"
         "}\n"
         "_min_stack = ${MUCORE_MIN_STACK};\n")
