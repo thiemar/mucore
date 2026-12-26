@@ -102,8 +102,10 @@ void raise_irq(uint32_t cause) {
 
 // Receive one MPDU of `len` bytes, each `fill`. `chain` selects how the DMA
 // treats a frame larger than one buffer: spread over several descriptors with
-// EOF on the last, or cut off at the first with EOF there.
-bool rx_frame(size_t len, uint8_t fill, bool chain = true, bool irq = true) {
+// EOF on the last, or cut off at the first with EOF there. `rx_state` other
+// than 0 is a reception error.
+bool rx_frame(size_t len, uint8_t fill, bool chain = true, bool irq = true,
+              uint8_t rx_state = 0U) {
   const size_t padded = kRxHeaderBytes + ((len + 3U) & ~size_t{3});
   size_t left = padded;
   bool first = true;
@@ -118,7 +120,8 @@ bool rx_frame(size_t len, uint8_t fill, bool chain = true, bool irq = true) {
     const bool end = left == 0U || !chain;
     std::memset(buf, fill, n);
     if (first) {
-      const uint32_t sig_len = static_cast<uint32_t>(len + 4U);
+      const uint32_t sig_len = static_cast<uint32_t>(len + 4U) |
+                               (static_cast<uint32_t>(rx_state) << 24);
       std::memset(buf, 0, kRxHeaderBytes);
       std::memcpy(buf + 44U, &sig_len, sizeof(sig_len));
       first = false;
@@ -197,6 +200,66 @@ void test_rx_recycles_descriptors() {
     CHECK(rx_frame(70U, 0x22U));
     CHECK(receive(mac) == 70U);
   }
+
+  // Noise is neither delivered nor counted as a frame that was lost.
+  const uint32_t dropped = mac.rx_dropped();
+  for (unsigned i = 0; i < 20U; i++) {
+    CHECK(rx_frame(80U, 0x33U, true, true, 0x41U));
+  }
+  CHECK(receive(mac) == 0U);
+  CHECK(mac.rx_dropped() == dropped);
+  CHECK(rx_frame(90U, 0x44U));
+  CHECK(receive(mac) == 90U);
+  mac.close();
+}
+
+// Frames wait for receive() in the DMA buffers they arrived in. However far
+// receive() falls behind, those frames stay intact and in order, the hardware
+// keeps enough buffers to go on, and it is the newest frames that are lost.
+void test_rx_backlog() {
+  constexpr unsigned kBacklog = WifiMac::kRxDmaCount - WifiMac::kRxDmaReserve;
+  WifiMac& mac = fresh_mac();
+  uint32_t dropped = 0U;
+  uint8_t next = 0U;
+  for (unsigned round = 0U; round < 30U; round++) {
+    const uint8_t first = next;
+    const unsigned burst = 1U + round % 20U;
+    for (unsigned i = 0U; i < burst; i++) {
+      CHECK(rx_frame(200U + i, next));
+      next++;
+    }
+    const unsigned kept = burst < kBacklog ? burst : kBacklog;
+    dropped += burst - kept;
+    CHECK(mac.rx_dropped() == dropped);
+    if (round % 3U == 0U) {
+      // A quiet spell restarts the DMA, which must leave the backlog alone.
+      mucore::host::advance_us(2100000ULL);
+      mac.poll();
+      for (unsigned i = 0U; i < WifiMac::kRxDmaReserve; i++) {
+        CHECK(rx_frame(1500U, 0xEEU));
+        if (kept + i >= kBacklog) dropped++;
+      }
+    }
+    for (unsigned i = 0U; i < kept; i++) {
+      uint8_t tag = 0U;
+      CHECK(receive(mac, &tag) == 200U + i);
+      CHECK(tag == static_cast<uint8_t>(first + i));
+    }
+    while (receive(mac) == 1500U) {
+    }
+    CHECK(mac.rx_dropped() == dropped);
+  }
+
+  // Reopening takes back the buffers of frames that nobody collected.
+  for (unsigned i = 0U; i < kBacklog; i++) CHECK(rx_frame(80U, 0x33U));
+  mac.close();
+  CHECK(receive(mac) == 0U);
+  const uint8_t addr[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
+  CHECK(mac.open(addr));
+  CHECK(receive(mac) == 0U);
+  for (unsigned i = 0U; i < kBacklog; i++) CHECK(rx_frame(90U, 0x44U));
+  for (unsigned i = 0U; i < kBacklog; i++) CHECK(receive(mac) == 90U);
+  CHECK(mac.rx_dropped() == 0U);
   mac.close();
 }
 
@@ -284,8 +347,19 @@ void test_tx_stall_recovers() {
   mucore::host::advance_us(500000ULL);
   mac.poll();
   CHECK(mac.tx_fail_count() == 1U);
-  CHECK(send(mac, 0x55U));
-  CHECK(g_hw.tx_active && g_hw.tx_frame[39] == 0x55U);
+
+  // Nor does a report that comes with nothing in the slot upset the queue.
+  for (const bool acked : {false, true}) {
+    g_hw.tx_active = true;
+    tx_finish(acked);
+  }
+  CHECK(!g_hw.tx_active);
+  for (uint8_t tag = 0x50U; tag < 0x55U; tag++) CHECK(send(mac, tag));
+  for (uint8_t tag = 0x50U; tag < 0x55U; tag++) {
+    CHECK(g_hw.tx_active && g_hw.tx_frame[39] == tag);
+    tx_finish(true);
+  }
+  CHECK(!g_hw.tx_active);
   mac.close();
 }
 
@@ -461,6 +535,7 @@ void disable_low_rate() {}
 
 int main() {
   test_rx_recycles_descriptors();
+  test_rx_backlog();
   test_tx_in_order();
   test_tx_retries_until_acked();
   test_tx_stall_recovers();

@@ -74,7 +74,7 @@ class WifiSta {
                                   const uint8_t oui[3], const uint8_t* body,
                                   size_t len, int8_t rssi_dbm);
 
-  explicit WifiSta(hal::WifiMac& mac, crypto::Aes128BlockFn aes_fn = nullptr);
+  explicit WifiSta(hal::WifiMac& mac);
 
   // Open underlying MAC with `sta_mac` (6 bytes). Must be called before scan
   // or connect.
@@ -151,20 +151,25 @@ class WifiSta {
   void send_probe_on_channel(uint8_t ch);
   void send_auth();
   void send_assoc();
-  void handle_rx_frame(const uint8_t* mpdu, size_t len,
-                       const hal::WifiRxMeta& meta, uint64_t now_us);
+  void handle_rx_frame(uint8_t* mpdu, size_t len, const hal::WifiRxMeta& meta,
+                       uint64_t now_us);
   void handle_mgmt_frame(const MacHeader& hdr, const uint8_t* mpdu, size_t len,
                          const hal::WifiRxMeta& meta, uint64_t now_us);
-  void handle_data_frame(const MacHeader& hdr, const uint8_t* mpdu, size_t len,
+  void handle_data_frame(const MacHeader& hdr, uint8_t* mpdu, size_t len,
                          uint64_t now_us);
   void handle_eapol(const uint8_t* eapol, size_t eapol_len, bool was_encrypted,
                     uint64_t now_us);
   bool install_gtk_if_changed(const GtkInfo& gtk, const uint8_t key_rsc[8]);
   bool send_eapol_frame(const uint8_t* eapol, size_t eapol_len, bool encrypt);
+  bool send_data_mpdu(size_t llc_len, bool encrypt, hal::WifiTxRate rate);
+  // Where the payload of a data frame goes in tx_mpdu_buf_: behind the MAC
+  // header and, if it will be encrypted, the 8-byte CCMP header.
+  uint8_t* tx_llc(bool encrypt) {
+    return tx_mpdu_buf_ + kDataHdrBytes + (encrypt ? 8U : 0U);
+  }
   void generate_snonce(uint64_t now_us, uint8_t out[32]);
 
   hal::WifiMac& mac_;
-  crypto::Aes128BlockFn aes_fn_;
   std::atomic<bool> busy_{false};
   // Held by poll() throughout, also while the vendor action callback runs and
   // busy_ is free: the callback reads from rx_mpdu_buf_.
@@ -240,10 +245,14 @@ class WifiSta {
   StaStats stats_{};
   VendorActionCb vendor_cb_ = nullptr;
 
-  // Reusable scratch buffers (zero heap, no large stack frames).
-  uint8_t rx_mpdu_buf_[hal::WifiMac::max_mpdu_bytes]{};
-  uint8_t tx_mpdu_buf_[hal::WifiMac::max_mpdu_bytes]{};
-  uint8_t llc_scratch_[kMaxEthFrameBytes + 16U]{};
+  // One frame in each direction. Payloads are encrypted and decrypted in place,
+  // which is fastest if they are word-aligned: MAC header and CCMP header come
+  // to 32 bytes.
+  static constexpr size_t kDataHdrBytes = 24U;
+  static constexpr size_t kMaxTxLlcBytes =
+      hal::WifiMac::max_mpdu_bytes - kDataHdrBytes - 16U;
+  alignas(4) uint8_t rx_mpdu_buf_[hal::WifiMac::max_mpdu_bytes]{};
+  alignas(4) uint8_t tx_mpdu_buf_[hal::WifiMac::max_mpdu_bytes]{};
 };
 
 }  // namespace mucore::wifi

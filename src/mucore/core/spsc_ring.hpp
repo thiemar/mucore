@@ -36,6 +36,40 @@ class SpscRing {
     return true;
   }
 
+  // In-place alternatives to push() and pop() for items too big to copy.
+  //
+  // Producer: reserve() returns the slot that the next item goes into, or
+  // nullptr (counted as a drop) if the ring is full. The slot still holds an
+  // old item, so set every field, then commit() to queue it. Without a
+  // commit() nothing is queued, and the next reserve() returns the same slot.
+  T* reserve() {
+    const size_t h = head_.load(std::memory_order_relaxed);
+    if (((h + 1U) & mask) == tail_.load(std::memory_order_acquire)) {
+      dropped_.fetch_add(1U, std::memory_order_relaxed);
+      return nullptr;
+    }
+    return &buf_[h];
+  }
+
+  void commit() {
+    const size_t h = head_.load(std::memory_order_relaxed);
+    head_.store((h + 1U) & mask, std::memory_order_release);
+  }
+
+  // Consumer: peek() returns the oldest item, or nullptr if the ring is empty.
+  // The item is the consumer's to use and change until it calls consume(),
+  // which may only follow a peek() that returned an item.
+  T* peek() {
+    const size_t t = tail_.load(std::memory_order_relaxed);
+    if (t == head_.load(std::memory_order_acquire)) return nullptr;
+    return &buf_[t];
+  }
+
+  void consume() {
+    const size_t t = tail_.load(std::memory_order_relaxed);
+    tail_.store((t + 1U) & mask, std::memory_order_release);
+  }
+
   size_t size() const {
     return (head_.load(std::memory_order_acquire) -
             tail_.load(std::memory_order_acquire)) &

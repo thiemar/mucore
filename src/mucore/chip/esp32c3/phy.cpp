@@ -62,7 +62,7 @@ struct StoredCalRecord {
 static_assert(sizeof(StoredCalRecord) <= 4096U,
               "PHY calibration record must fit in one 4 KiB flash sector");
 
-// Static DRAM storage (zero heap).
+// Static DRAM storage (zero heap). libphy.a works directly on `data`.
 StoredCalRecord g_cal_record{};
 bool g_phy_initialized = false;
 uint8_t g_current_channel = 1U;
@@ -72,9 +72,10 @@ uint64_t g_last_track_us = 0ULL;
 uint32_t g_i2c_crit_depth = 0U;
 uint32_t g_i2c_saved_mstatus = 0U;
 
+// Read the stored record into g_cal_record. If this returns false, the contents
+// of g_cal_record are not to be used.
 bool load_cal_from_flash(mucore::hal::FlashStorage* flash,
-                         const uint8_t sta_mac[6], uint32_t want_version,
-                         esp_phy_calibration_data_t& out) {
+                         const uint8_t sta_mac[6], uint32_t want_version) {
   if (flash == nullptr || flash->page_size() < sizeof(StoredCalRecord)) {
     return false;
   }
@@ -92,16 +93,11 @@ bool load_cal_from_flash(mucore::hal::FlashStorage* flash,
   const uint32_t calc =
       mucore::crc32(reinterpret_cast<const uint8_t*>(&g_cal_record),
                     offsetof(StoredCalRecord, crc32));
-  if (calc != g_cal_record.crc32) {
-    return false;
-  }
-  out = g_cal_record.data;
-  return true;
+  return calc == g_cal_record.crc32;
 }
 
 void store_cal_to_flash(mucore::hal::FlashStorage* flash,
-                        const uint8_t sta_mac[6], uint32_t version,
-                        const esp_phy_calibration_data_t& data) {
+                        const uint8_t sta_mac[6], uint32_t version) {
   if (flash == nullptr || flash->page_size() < sizeof(StoredCalRecord)) {
     return;
   }
@@ -110,7 +106,6 @@ void store_cal_to_flash(mucore::hal::FlashStorage* flash,
   std::memcpy(g_cal_record.mac, sta_mac, 6U);
   g_cal_record.pad[0] = 0U;
   g_cal_record.pad[1] = 0U;
-  g_cal_record.data = data;
   g_cal_record.crc32 =
       mucore::crc32(reinterpret_cast<const uint8_t*>(&g_cal_record),
                     offsetof(StoredCalRecord, crc32));
@@ -222,17 +217,16 @@ bool init(hal::FlashStorage* cal_flash, int8_t max_tx_power_qdbm) {
   (void)platform::unique_id(sta_mac, sizeof(sta_mac));
   const uint32_t cal_ver = phy_get_rf_cal_version() & ~(1U << 16);
 
-  static esp_phy_calibration_data_t cal_data{};
-  std::memset(&cal_data, 0, sizeof(cal_data));
-  esp_phy_calibration_mode_t mode = PHY_RF_CAL_FULL;
-  if (load_cal_from_flash(cal_flash, sta_mac, cal_ver, cal_data)) {
-    mode = PHY_RF_CAL_PARTIAL;
+  esp_phy_calibration_mode_t mode = PHY_RF_CAL_PARTIAL;
+  if (!load_cal_from_flash(cal_flash, sta_mac, cal_ver)) {
+    mode = PHY_RF_CAL_FULL;
+    std::memset(&g_cal_record, 0, sizeof(g_cal_record));
   }
-  std::memcpy(cal_data.mac, sta_mac, sizeof(sta_mac));
+  std::memcpy(g_cal_record.data.mac, sta_mac, sizeof(sta_mac));
 
-  const int cal_ret = register_chipv7_phy(&init_data, &cal_data, mode);
+  const int cal_ret = register_chipv7_phy(&init_data, &g_cal_record.data, mode);
   if (cal_flash != nullptr && (mode == PHY_RF_CAL_FULL || cal_ret == 1)) {
-    store_cal_to_flash(cal_flash, sta_mac, cal_ver, cal_data);
+    store_cal_to_flash(cal_flash, sta_mac, cal_ver);
   }
 
   phy_param_track_tot(true, false);
