@@ -1,6 +1,10 @@
 // Time base and platform services for STM32H7. TIM5 runs freely at 1 MHz (32
 // bits), so time_us() keeps counting while the core is stalled. TIM7's 1 kHz
 // update interrupt is the scheduler tick.
+//
+// With US_CLOCK_16BIT (mucore_add_firmware) TIM13 counts the microseconds and
+// TIM12 its wraps, which together are the same 32-bit counter, and TIM2 and
+// TIM5, the only 32-bit timers of an STM32H74x, are left to the application.
 #include "mucore/hal/platform.hpp"
 
 #include "mucore/arch/cortex_m/fault.hpp"
@@ -18,9 +22,26 @@ namespace {
 
 stm32_common::WideClock us_clock;
 
+#if MUCORE_US_CLOCK_16BIT
+// The carry reaches TIM12 a few timer clocks after TIM13 wraps, so a TIM13 that
+// reads 0 (for 1 us in 65 ms) may still have the old TIM12 beside it: read both
+// again until it has moved on.
+__attribute__((always_inline)) inline uint32_t us_count() {
+  uint32_t high = TIM12->CNT;
+  for (;;) {
+    const uint32_t low = TIM13->CNT;
+    const uint32_t again = TIM12->CNT;
+    if (low != 0U && again == high) return (high << 16) | low;
+    high = again;
+  }
+}
+#else
+__attribute__((always_inline)) inline uint32_t us_count() { return TIM5->CNT; }
+#endif
+
 __attribute__((section(".itcm_text"))) void tim7_isr() {
   TIM7->SR = ~TIM_SR_UIF;
-  us_clock.track(TIM5->CNT);
+  us_clock.track(us_count());
   sched::scheduler().on_tick();
 }
 
@@ -28,6 +49,33 @@ __attribute__((section(".itcm_text"))) void tim7_isr() {
 
 // The kernel clock of every APB1 timer: twice the APB clock (APB prescaler 2,
 // TIMPRE 0), which is the AHB clock.
+#if MUCORE_US_CLOCK_16BIT
+void start_us_clock() {
+  RCC->APB1LENR |= RCC_APB1LENR_TIM12EN | RCC_APB1LENR_TIM13EN;
+  (void)RCC->APB1LENR;
+  TIM12->CR1 = 0;
+  TIM13->CR1 = 0;
+  // OC1 of TIM13 (PWM mode 1) is high for the first half of its period, so it
+  // rises when the counter wraps. No pin is set to carry it.
+  TIM13->PSC = clock::hclk_hz() / 1000000U - 1U;
+  TIM13->ARR = 0xFFFFU;
+  TIM13->CCR1 = 0x8000U;
+  TIM13->CCMR1 = TIM_CCMR1_OC1M_2 | TIM_CCMR1_OC1M_1;
+  TIM13->CCER = TIM_CCER_CC1E;
+  TIM13->EGR = TIM_EGR_UG;  // load PSC and restart from zero
+  // TIM12 counts the rising edges of ITR2, which is TIM13's OC1 (external clock
+  // mode 1).
+  TIM12->SMCR = 0;
+  TIM12->PSC = 0;
+  TIM12->ARR = 0xFFFFU;
+  TIM12->EGR = TIM_EGR_UG;
+  TIM12->SMCR = TIM_SMCR_TS_1;
+  TIM12->SMCR =
+      TIM_SMCR_TS_1 | TIM_SMCR_SMS_2 | TIM_SMCR_SMS_1 | TIM_SMCR_SMS_0;
+  TIM12->CR1 = TIM_CR1_CEN;
+  TIM13->CR1 = TIM_CR1_CEN;
+}
+#else
 void start_us_clock() {
   RCC->APB1LENR |= RCC_APB1LENR_TIM5EN;
   (void)RCC->APB1LENR;
@@ -37,6 +85,7 @@ void start_us_clock() {
   TIM5->EGR = TIM_EGR_UG;  // load PSC and restart from zero
   TIM5->CR1 = TIM_CR1_CEN;
 }
+#endif
 
 void start(uint8_t irq_priority) {
   RCC->APB1LENR |= RCC_APB1LENR_TIM7EN;
@@ -70,7 +119,8 @@ uint32_t read_rsr_once() {
 }  // namespace
 
 uint64_t time_us() {
-  return mucore::stm32h7::tick::us_clock.now([] { return TIM5->CNT; });
+  return mucore::stm32h7::tick::us_clock.now(
+      [] { return mucore::stm32h7::tick::us_count(); });
 }
 
 void delay_us(uint32_t us) {

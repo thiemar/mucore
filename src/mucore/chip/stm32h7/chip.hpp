@@ -85,7 +85,8 @@ uint8_t init(uint8_t otg, Pin dm, Pin dp,
 
 namespace tick {
 // Start the free-running 1 MHz counter behind platform::time_us(). Called by
-// clock::init(), so TIM5 is not available to the application.
+// clock::init(), so TIM5 is not available to the application, or, with
+// US_CLOCK_16BIT of mucore_add_firmware, TIM12 and TIM13 are not.
 void start_us_clock();
 // Start the 1 kHz scheduler tick (TIM7).
 void start(uint8_t irq_priority = irq::prio_tick);
