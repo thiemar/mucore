@@ -48,10 +48,8 @@ void start_tick() { tick::start(); }
 
 const Description& describe() { return board_desc; }
 
-// The FDCAN driver is polled from the CAN rate group.
-void set_can_rx_wakeup(void (*fn)()) { (void)fn; }
+void set_can_rx_wakeup(void (*fn)()) { can_bus.set_wakeup(fn); }
 
-// clock::init() returns only once the PLL runs from HSE.
-bool hse_active() { return true; }
+bool hse_active() { return !clock::hse_fallback(); }
 
 }  // namespace {{PROJECT_IDENT}}::board

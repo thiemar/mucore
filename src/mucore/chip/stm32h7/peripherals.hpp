@@ -1,10 +1,14 @@
 // STM32H7 peripheral drivers implementing mucore/hal/interfaces.hpp.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
+#include "mucore/arch/cortex_m/irq.hpp"
 #include "mucore/chip/stm32h7/chip.hpp"
+#include "mucore/chip/stm32h7/fdcan_codec.hpp"
+#include "mucore/core/isr_mailbox.hpp"
 #include "mucore/hal/interfaces.hpp"
 
 namespace mucore::stm32h7 {
@@ -66,6 +70,8 @@ class I2cBus {
   I2C_TypeDef* regs() const;
   bool wait_flag(uint32_t flag);
   void recover();
+  void finish_nack();
+  void clear_bus();
 
   uint8_t instance_;
   Pin scl_, sda_;
@@ -132,37 +138,64 @@ class Sdmmc final : public hal::BlockDevice {
   uint32_t errors_ = 0;
 };
 
-// ---- FDCAN (classic CAN, polled FIFOs) -------------------------------------
+// ---- FDCAN (classic CAN) ---------------------------------------------------
 
+// open() accepts every frame, standard ones and remote requests included.
+// set_filters() then narrows that to the listed extended IDs, with no standard
+// frames, without leaving the bus.
 class Fdcan final : public hal::CanBus {
  public:
-  Fdcan(uint8_t instance, Pin rx, Pin tx)
-      : instance_(instance), rx_(rx), tx_(tx) {}
+  static constexpr uint32_t rx_fifo_depth = 64;
+  static constexpr uint32_t max_filters = 32;
+
+  Fdcan(uint8_t instance, Pin rx, Pin tx,
+        uint8_t irq_priority = irq::prio_device)
+      : instance_(instance), rx_(rx), tx_(tx), irq_priority_(irq_priority) {}
   bool open(uint32_t bitrate,
             hal::CanMode mode = hal::CanMode::normal) override;
   void close() override;
   bool is_open() const override { return open_; }
+  bool set_filters(const hal::CanFilter* filters, size_t count) override;
   bool send(const hal::CanFrame& frame, bool track_ts = false) override;
   bool receive(hal::CanFrame& frame) override;
   uint8_t status(bool clear) override;
   bool tx_idle() const override;
   void abort_tx() override;
-  uint32_t rx_dropped() const override { return rx_dropped_; }
+  bool take_tx_timestamp(uint64_t& ts_us) override;
+  bool take_bus_error() override;
+  uint32_t rx_dropped() const override {
+    return rx_dropped_.load(std::memory_order_relaxed);
+  }
   bool error_warning() const override;
   uint32_t bitrate() const override { return bitrate_; }
+  void set_wakeup(void (*fn)()) override { wakeup_ = fn; }
+  void on_irq();
 
  private:
   FDCAN_GlobalTypeDef* regs() const;
-  uint32_t* ram() const;
+  volatile uint32_t* ram() const;
+  int irqn() const;
+  uint32_t read_psr() const;
+  bool read_fifo(hal::CanFrame& frame);
+  void write_filters(const hal::CanFilter* filters, size_t count,
+                     bool standard);
   void recover_bus_off(FDCAN_GlobalTypeDef* c);
 
   uint8_t instance_;
   Pin rx_, tx_;
+  uint8_t irq_priority_;
   bool open_ = false;
   bool clocked_ = false;
+  bool listen_only_ = false;
+  bool data_only_ = false;
   uint32_t bitrate_ = 0;
-  uint32_t rx_dropped_ = 0;
-  uint8_t sticky_ = 0;
+  std::atomic<uint32_t> rx_dropped_{0};
+  // Reading PSR clears its error code, so const queries have to latch it.
+  mutable std::atomic<uint8_t> sticky_{0};
+  mutable std::atomic<bool> bus_error_{false};
+  fdcan::FifoStamps<rx_fifo_depth> stamps_;
+  IsrMailbox<uint64_t> tx_ts_;
+  void (*wakeup_)() = nullptr;
 };
 
 // ---- USART, transmit only (bring-up debug console) -------------------------

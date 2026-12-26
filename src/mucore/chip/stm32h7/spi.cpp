@@ -81,9 +81,17 @@ bool SpiBus::transfer(uint8_t mode, uint32_t max_hz, const uint8_t* tx,
   size_t got = 0;
   uint32_t limit = static_cast<uint32_t>(n) * 20000U;
   bool ok = true;
+  // TX and RX FIFOs are the same size. Bytes on their way count against the RX
+  // FIFO from the moment they are queued, so that an interrupt in this loop
+  // cannot make it overflow.
+  const size_t fifo_bytes = instance_ <= 3 ? 16U : 8U;
   while (got < n) {
     const uint32_t sr = s->SR;
-    if (sent < n && (sr & SPI_SR_TXP) != 0) {
+    if ((sr & (SPI_SR_OVR | SPI_SR_MODF)) != 0) {
+      ok = false;
+      break;
+    }
+    if (sent < n && sent - got < fifo_bytes && (sr & SPI_SR_TXP) != 0) {
       *reinterpret_cast<volatile uint8_t*>(&s->TXDR) = tx ? tx[sent] : 0;
       sent++;
     }

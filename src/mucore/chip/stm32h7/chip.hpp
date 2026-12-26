@@ -65,7 +65,10 @@ uint32_t cpu_hz();
 uint32_t hclk_hz();
 uint32_t pclk_hz();  // every APB (APB1-4 run at the same rate)
 uint32_t pll1_q_hz();
-uint32_t hse_hz();
+uint32_t hse_hz();  // 0 when the PLL runs from HSI
+uint32_t fdcan_hz();
+// True when the external oscillator did not start and the PLL runs from HSI.
+bool hse_fallback();
 // Start HSI48 and the CRS (synchronised to the OTG core's SOF): false if
 // VDD33USB is absent.
 bool usb_clock();
@@ -80,6 +83,10 @@ uint8_t init(uint8_t otg, Pin dm, Pin dp,
 }  // namespace usb
 
 namespace tick {
+// Start the free-running 1 MHz counter behind platform::time_us(). Called by
+// clock::init(), so TIM5 is not available to the application.
+void start_us_clock();
+// Start the 1 kHz scheduler tick (TIM7).
 void start(uint8_t irq_priority = irq::prio_tick);
 }  // namespace tick
 
