@@ -59,7 +59,9 @@ target_link_libraries(test_wifi_sta_regressions PRIVATE mucore::wifi)
 # SG2002 DDR park-block reader test (src/mucore/mubl/sg2002.hpp against
 # app/mubl_sg2002.h from third_party/mubl or MUCORE_MUBL_DIR). Omitted if
 # neither checkout includes the DDR record.
-set(_mubl_app_dir "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/mubl/app")
+# An absolute path without "tests/..", which the HeaderFilterRegex of .clang-tidy
+# would take for a header of tests/.
+get_filename_component(_mubl_app_dir "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/mubl/app" ABSOLUTE)
 if(MUCORE_MUBL_DIR)
     set(_mubl_app_dir "${MUCORE_MUBL_DIR}/app")
 endif()
