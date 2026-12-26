@@ -236,8 +236,10 @@ def check_elf_boundaries(nm: str, elf: str, flash_origin: int, flash_end: int,
             f"sbss=0x{s['_sbss']:08x} ebss=0x{s['_ebss']:08x} estack=0x{s['_estack']:08x} "
             f"(expected RAM [0x{ram_origin:08x}, 0x{ram_end:08x}])"
         )
-    if s["_estack"] - s["_ebss"] < min_stack:
-        errs.append(f"free stack {s['_estack'] - s['_ebss']} B < min_stack {min_stack} B")
+    # Retained data (.noinit) sits between .bss and the stack on chips without a region for it.
+    ram_used_end = s.get("_end_ram", s.get("_stack_limit", s["_ebss"]))
+    if s["_estack"] - ram_used_end < min_stack:
+        errs.append(f"free stack {s['_estack'] - ram_used_end} B < min_stack {min_stack} B")
     return errs
 
 

@@ -391,7 +391,11 @@ void run_boot_2() {
 
 }  // namespace
 
-extern "C" void mucore_on_fault() { g_fault_hook_ran = kFaultHookMagic; }
+// A hook that itself faults must not lose the record or stop the reset.
+extern "C" void mucore_on_fault() {
+  g_fault_hook_ran = kFaultHookMagic;
+  trigger_div_by_zero_fault();
+}
 
 extern "C" void SysTick_Handler() { mucore::sched::scheduler().on_tick(); }
 

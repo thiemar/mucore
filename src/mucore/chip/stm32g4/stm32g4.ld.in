@@ -74,6 +74,8 @@ SECTIONS {
         . = ALIGN(4);
     } > RAM
 
+    _end_ram = .;
+
     ._stack_reserve (NOLOAD) : {
         . = ALIGN(8);
         . = . + _Min_Stack_Size;

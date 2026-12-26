@@ -40,11 +40,6 @@ void pend(unsigned g) {
   NVIC_SetPendingIRQ(static_cast<IRQn_Type>(chip::sched_irqs[g - 1U]));
 }
 
-bool busy(unsigned g) {
-  const auto n = static_cast<IRQn_Type>(chip::sched_irqs[g - 1U]);
-  return NVIC_GetPendingIRQ(n) != 0 || NVIC_GetActive(n) != 0;
-}
-
 #if (__CORTEX_M == 23)
 // The M23 has no DWT cycle counter. Scheduler intervals use microseconds.
 uint32_t cycles() { return static_cast<uint32_t>(platform::time_us()); }

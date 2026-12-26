@@ -13,6 +13,7 @@ constexpr uint32_t kMagicValue = 0xFA017EC0U;
 __attribute__((section(".rtc_noinit"))) Record retained;
 Record previous;
 bool have_previous = false;
+volatile uint32_t g_recorded = 0U;  // kMagicValue once `retained` is valid
 
 [[noreturn]] __attribute__((section(".iram.text"))) void system_reset() {
   mmio::set_bits(RTC_CNTL_OPTIONS0_REG, RTC_CNTL_SW_SYS_RST);
@@ -27,7 +28,8 @@ extern "C" __attribute__((weak)) void mucore_on_fault() {}
 
 extern "C" [[noreturn]] __attribute__((section(".iram.text"), used)) void
 mucore_riscv_fault_record(uint32_t fault_sp, uint32_t fault_ra) {
-  mucore_on_fault();
+  // A second fault, from the hook below: keep the first record.
+  if (g_recorded == kMagicValue) system_reset();
   uint32_t mepc = 0;
   uint32_t mcause = 0;
   uint32_t mtval = 0;
@@ -46,7 +48,9 @@ mucore_riscv_fault_record(uint32_t fault_sp, uint32_t fault_ra) {
       mcause,      mtval,
       count,
   };
+  g_recorded = kMagicValue;
   __asm volatile("fence rw, rw" ::: "memory");
+  mucore_on_fault();
   system_reset();
 }
 

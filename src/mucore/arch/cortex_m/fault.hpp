@@ -33,10 +33,13 @@ const Record* last();
 bool guarded_read_u32(const volatile uint32_t* addr, uint32_t& out);
 
 extern "C" {
-// Optional application hook invoked at the start of every Cortex-M fault or
-// unhandled core exception (interrupts masked, valid stack guaranteed) before
-// recording the fault and resetting. Override in safety-critical firmware (e.g.
-// motor controllers) to immediately place power outputs in a safe state.
+// Optional application hook invoked on every Cortex-M fault or unhandled core
+// exception (interrupts masked, valid stack guaranteed), then the MCU resets.
+// The fault is already recorded, which takes well under a microsecond, so a
+// hook that faults loses nothing: MemManage, BusFault and UsageFault contexts
+// reset at once, while a second fault inside a HardFault locks the core up and
+// needs a running watchdog. Override in safety-critical firmware (e.g. motor
+// controllers) to immediately place power outputs in a safe state.
 void mucore_on_fault();
 
 void hard_fault_entry();

@@ -1,4 +1,5 @@
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 
 #include "check.hpp"
@@ -121,6 +122,86 @@ void test_ping_pong_and_fault_injection() {
   CHECK(!flash_store::load(flash, loaded));
 }
 
+// Fails every erase after the first `budget`, as a power loss would, and every
+// read of page `unreadable`.
+class FlakyFlash : public mucore::host::MemoryFlash {
+ public:
+  using MemoryFlash::MemoryFlash;
+  bool read(size_t page, size_t offset, uint8_t* out, size_t n) const override {
+    return page != unreadable && MemoryFlash::read(page, offset, out, n);
+  }
+  bool erase_page(size_t page) override {
+    if (budget == 0) return false;
+    budget--;
+    return MemoryFlash::erase_page(page);
+  }
+  unsigned budget = 1000;
+  size_t unreadable = SIZE_MAX;
+};
+
+void test_interrupted_erase_keeps_current_settings() {
+  using namespace mucore;
+
+  for (size_t pages = 2; pages <= 4; pages++) {
+    // Leave the newest record on each page in turn.
+    for (int saves = static_cast<int>(pages);
+         saves < 2 * static_cast<int>(pages); saves++) {
+      for (unsigned budget = 0; budget < pages; budget++) {
+        FlakyFlash flash(2048, pages);
+        TestRecord rec = TestRecord::defaults();
+        for (int i = 0; i < saves; i++) {
+          rec.value = 20 + i;
+          CHECK(flash_store::save(flash, rec));
+        }
+        const int current = rec.value;
+
+        flash.budget = budget;
+        CHECK(!flash_store::erase(flash, rec));
+        CHECK(rec.value == current);
+        TestRecord loaded{};
+        CHECK(flash_store::load(flash, loaded));
+        CHECK(loaded.value == current);
+
+        flash.budget = 1000;
+        CHECK(flash_store::erase(flash, rec));
+        CHECK(rec.value == TestRecord::defaults().value);
+        CHECK(!flash_store::load(flash, loaded));
+      }
+    }
+  }
+}
+
+// A page that cannot be read may hold the current settings. Neither save() nor
+// erase() may guess which page to erase then.
+void test_failed_read_erases_nothing() {
+  using namespace mucore;
+
+  for (size_t page = 0; page < 2; page++) {
+    FlakyFlash flash(2048, 2);
+    TestRecord rec = TestRecord::defaults();
+    for (int value : {21, 22}) {
+      rec.value = value;
+      CHECK(flash_store::save(flash, rec));
+    }
+    const unsigned erases = flash.erase_count;
+
+    flash.unreadable = page;
+    rec.value = 23;
+    CHECK(!flash_store::save(flash, rec));
+    CHECK(!flash_store::erase(flash, rec));
+    CHECK(rec.value == 23);
+    CHECK(flash.erase_count == erases);
+
+    flash.unreadable = SIZE_MAX;
+    TestRecord loaded{};
+    CHECK(flash_store::load(flash, loaded));
+    CHECK(loaded.value == 22);
+    CHECK(flash_store::save(flash, rec));
+    CHECK(flash_store::load(flash, loaded));
+    CHECK(loaded.value == 23);
+  }
+}
+
 void test_seq_wraparound_and_multi_page() {
   using namespace mucore;
 
@@ -170,6 +251,8 @@ void test_seq_wraparound_and_multi_page() {
 int main() {
   test_crc32_vectors();
   test_ping_pong_and_fault_injection();
+  test_interrupted_erase_keeps_current_settings();
+  test_failed_read_erases_nothing();
   test_seq_wraparound_and_multi_page();
   return test::result();
 }

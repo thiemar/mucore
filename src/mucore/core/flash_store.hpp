@@ -60,9 +60,10 @@ bool save(hal::FlashStorage& flash, T& record) {
   bool found = false;
   for (size_t p = 0; p < pages; p++) {
     T candidate{};
+    // This could be the newest record, which must not be erased first.
     if (!flash.read(p, 0, reinterpret_cast<uint8_t*>(&candidate),
                     sizeof(candidate)))
-      continue;
+      return false;
     if (!candidate.valid()) continue;
     if (!found || static_cast<int32_t>(candidate.seq - best_seq) > 0) {
       best_seq = candidate.seq;
@@ -88,18 +89,37 @@ bool save(hal::FlashStorage& flash, T& record) {
   return std::memcmp(&verify, &record, sizeof(record)) == 0;
 }
 
+// Erase every page and reset `record` to its defaults. Pages go oldest first
+// and the newest record last, so that a power loss or an erase failure part way
+// through leaves the current settings in force instead of bringing back older
+// ones. On failure `record` is unchanged, matching the flash.
 template <typename T>
 bool erase(hal::FlashStorage& flash, T& record) {
   static_assert(std::is_trivially_copyable_v<T>,
                 "flash_store record must be trivially copyable");
 
   const size_t pages = flash.page_count();
-  bool ok = true;
+  size_t newest = 0;
+  uint32_t best_seq = 0;
+  bool found = false;
   for (size_t p = 0; p < pages; p++) {
-    if (!flash.erase_page(p)) ok = false;
+    T candidate{};
+    // As in save().
+    if (!flash.read(p, 0, reinterpret_cast<uint8_t*>(&candidate),
+                    sizeof(candidate)))
+      return false;
+    if (!candidate.valid()) continue;
+    if (!found || static_cast<int32_t>(candidate.seq - best_seq) > 0) {
+      best_seq = candidate.seq;
+      newest = p;
+      found = true;
+    }
+  }
+  for (size_t i = 1; i <= pages; i++) {
+    if (!flash.erase_page((newest + i) % pages)) return false;
   }
   record = T::defaults();
-  return ok;
+  return true;
 }
 
 }  // namespace mucore::flash_store
