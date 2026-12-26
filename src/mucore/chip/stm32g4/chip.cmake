@@ -23,11 +23,14 @@ set(MUCORE_CHIP_SOURCES
     "${MUCORE_ROOT}/src/mucore/arch/cortex_m/sched_backend.cpp"
     "${MUCORE_ROOT}/src/mucore/arch/cortex_m/startup.cpp"
     "${MUCORE_ROOT}/src/mucore/chip/stm32g4/clock.cpp"
+    "${MUCORE_ROOT}/src/mucore/chip/stm32g4/dma.cpp"
     "${MUCORE_ROOT}/src/mucore/chip/stm32g4/flash.cpp"
     "${MUCORE_ROOT}/src/mucore/chip/stm32g4/gpio.cpp"
     "${MUCORE_ROOT}/src/mucore/chip/stm32g4/platform.cpp"
     "${MUCORE_ROOT}/src/mucore/chip/stm32g4/spi.cpp"
+    "${MUCORE_ROOT}/src/mucore/chip/stm32g4/spi_dma.cpp"
     "${MUCORE_ROOT}/src/mucore/chip/stm32g4/uart.cpp"
+    "${MUCORE_ROOT}/src/mucore/chip/stm32g4/uart_dma.cpp"
 )
 if(MUCORE_HAS_USB)
     list(APPEND MUCORE_CHIP_SOURCES "${MUCORE_ROOT}/src/mucore/chip/stm32g4/usb.cpp")

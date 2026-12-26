@@ -16,8 +16,25 @@ namespace mucore::hal {
 class SpiDevice {
  public:
   // Perform a full-duplex transfer of n bytes with CS asserted around the
-  // frame. Either tx or rx may be nullptr (sends 0x00 if tx == nullptr).
+  // frame. Either tx or rx may be nullptr (sends 0x00 if tx == nullptr), and
+  // they may be the same buffer.
   virtual bool transfer(const uint8_t* tx, uint8_t* rx, size_t n) = 0;
+  // Called once when a transfer begun with start() has ended and CS is
+  // deasserted: from an interrupt, or from within start() or wait().
+  using Done = void (*)(void* context, bool ok);
+  // Begin the same transfer and return while it runs, so that work of lower
+  // priority gets the CPU meanwhile. The buffers must stay as they are until
+  // `done` is called. Returns false, and never calls `done`, if the transfer
+  // could not begin. A driver without DMA does not override this and has
+  // finished by the time it returns.
+  virtual bool start(const uint8_t* tx, uint8_t* rx, size_t n, Done done,
+                     void* context) {
+    done(context, transfer(tx, rx, n));
+    return true;
+  }
+  // Return once a transfer begun with start() has ended. One that has stopped
+  // moving is given up, and its `done` told so.
+  virtual void wait() {}
   // Place SPI bus pins into a safe low-power / non-back-powering state when the
   // slave is off, or re-enable them once the slave is powered.
   virtual void set_bus_powered(bool powered) { (void)powered; }

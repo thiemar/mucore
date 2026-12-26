@@ -121,9 +121,12 @@ void attach_exti(Pin p, Edge edge, void (*callback)(), uint8_t nvic_priority) {
   EXTI->PR1 = bit;
   EXTI->IMR1 |= bit;
 
-  int irqn = EXTI0_IRQn;
-  irq::Handler isr = exti0_isr;
-  if (p.num == 1) {
+  int irqn = EXTI15_10_IRQn;
+  irq::Handler isr = exti15_10_isr;
+  if (p.num == 0) {
+    irqn = EXTI0_IRQn;
+    isr = exti0_isr;
+  } else if (p.num == 1) {
     irqn = EXTI1_IRQn;
     isr = exti1_isr;
   } else if (p.num == 2) {
@@ -138,9 +141,6 @@ void attach_exti(Pin p, Edge edge, void (*callback)(), uint8_t nvic_priority) {
   } else if (p.num <= 9) {
     irqn = EXTI9_5_IRQn;
     isr = exti9_5_isr;
-  } else {
-    irqn = EXTI15_10_IRQn;
-    isr = exti15_10_isr;
   }
 
   irq::attach(irqn, isr, nvic_priority);

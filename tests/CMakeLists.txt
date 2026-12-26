@@ -6,6 +6,29 @@ mucore_add_host_test(test_host_platform test_host_platform.cpp)
 mucore_add_host_test(test_stm32_common test_stm32_common.cpp)
 mucore_add_host_test(test_esp32c3_twai_codec test_esp32c3_twai_codec.cpp)
 
+# STM32G4 DMA drivers compiled as they are, against a register model. ST's own device header gives
+# it the register layout, with each 32-bit register turned into a ModelReg and constants of 32 bits,
+# which is what `UL` means on the target. The registers and buffers must have 32-bit addresses, so
+# this maps memory at the peripherals' own and is linked low.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(_g4_dir "${CMAKE_CURRENT_SOURCE_DIR}/../src/mucore/chip/stm32g4")
+    set(_g4_cmsis "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/cmsis-device-g4/Include")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_g4_cmsis}/stm32g431xx.h")
+    file(READ "${_g4_cmsis}/stm32g431xx.h" _g4_header)
+    string(REGEX REPLACE "__IO +uint32_t" "ModelReg" _g4_header "${_g4_header}")
+    string(REGEX REPLACE "([0-9A-Fa-f])UL" "\\1U" _g4_header "${_g4_header}")
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/stm32g4_model/stm32g431xx_model.h" "${_g4_header}")
+    mucore_add_host_test(test_stm32g4_dma test_stm32g4_dma.cpp stm32g4_model/model.cpp
+        "${_g4_dir}/dma.cpp" "${_g4_dir}/gpio.cpp" "${_g4_dir}/spi.cpp" "${_g4_dir}/spi_dma.cpp"
+        "${_g4_dir}/uart.cpp" "${_g4_dir}/uart_dma.cpp")
+    target_include_directories(test_stm32g4_dma PRIVATE stm32g4_model "${_g4_dir}")
+    target_include_directories(test_stm32g4_dma SYSTEM PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}/stm32g4_model" "${_g4_cmsis}")
+    target_compile_definitions(test_stm32g4_dma PRIVATE STM32G431xx __ARM_ARCH=7)
+    target_compile_options(test_stm32g4_dma PRIVATE -fno-pie)
+    target_link_options(test_stm32g4_dma PRIVATE -no-pie)
+endif()
+
 # ESP32-C3 drivers compiled as they are, against a register model: the headers in esp32c3_model/
 # replace the MMIO and interrupt helpers.
 function(mucore_add_esp32c3_driver_test NAME)
