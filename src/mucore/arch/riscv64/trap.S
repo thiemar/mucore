@@ -48,13 +48,18 @@ _vector_table:
     .option pop
 
     /* Synchronous exceptions (mtvec index 0, interrupts masked): record fault and
-     * reset. Always switch sp to _estack so fault recording has a clean stack. */
+     * reset. Always switch sp to _estack so fault recording has a clean stack.
+     * mucore_riscv64_fault_record(sp, ra, mepc, mcause, mtval, mstatus). */
     .balign 4
     .global exception_entry
     .type exception_entry, @function
 exception_entry:
     mv a0, sp
     mv a1, ra
+    csrr a2, mepc
+    csrr a3, mcause
+    csrr a4, mtval
+    csrr a5, mstatus
     la sp, _estack
     andi sp, sp, -16
     tail mucore_riscv64_fault_record

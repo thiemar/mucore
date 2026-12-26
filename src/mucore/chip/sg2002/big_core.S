@@ -38,7 +38,7 @@
 #define MHCR_DCACHE_ON 0x7f
 #define MHINT_DCACHE_ON 0x610c
 
-/* Return value indicating clean rejoin to µBL's loop: "RJOIN" (kRejoined in sram.cpp). */
+/* Result left in µBL's park block by a clean return to its loop: "RJOIN". For debugging only. */
 #define REJOINED 0x4E494F4A52
 
     .section .text.mucore_sg2002_big, "ax"

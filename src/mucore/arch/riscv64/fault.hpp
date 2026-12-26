@@ -22,7 +22,8 @@ const Record* last();
 
 extern "C" {
 // Optional application hook invoked on synchronous faults (interrupts masked,
-// valid stack) before recording CSRs and resetting.
+// valid stack) once the fault record is complete, before the reset. A fault in
+// the hook resets at once and leaves the record as it is.
 void mucore_on_fault();
 
 void exception_entry();

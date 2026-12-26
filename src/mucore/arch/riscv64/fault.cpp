@@ -12,24 +12,21 @@ constexpr uint32_t kMagicValue = 0xFA017EC0U;
 __attribute__((section(".noinit"))) Record retained;
 Record previous;
 bool have_previous = false;
+// Set by the first fault since startup.
+volatile bool recording = false;
 
 }  // namespace
 
 extern "C" __attribute__((weak)) void mucore_on_fault() {}
 
 // Called from trap.S exception_entry with interrupts masked and a valid stack.
+// A second fault, in the hook or on the way to the reset, only resets: the
+// record of the first one stands.
 extern "C" [[noreturn]] __attribute__((used)) void mucore_riscv64_fault_record(
-    uint64_t fault_sp, uint64_t fault_ra) {
-  mucore_on_fault();
-  uint64_t mepc = 0;
-  uint64_t mcause = 0;
-  uint64_t mtval = 0;
-  uint64_t mstatus = 0;
-  __asm volatile("csrr %0, mepc" : "=r"(mepc));
-  __asm volatile("csrr %0, mcause" : "=r"(mcause));
-  __asm volatile("csrr %0, mtval" : "=r"(mtval));
-  __asm volatile("csrr %0, mstatus" : "=r"(mstatus));
-
+    uint64_t fault_sp, uint64_t fault_ra, uint64_t mepc, uint64_t mcause,
+    uint64_t mtval, uint64_t mstatus) {
+  if (recording) platform::reset();
+  recording = true;
   const uint32_t count =
       retained.magic == kMagicValue ? retained.count + 1U : 1U;
   retained = Record{
@@ -40,6 +37,7 @@ extern "C" [[noreturn]] __attribute__((used)) void mucore_riscv64_fault_record(
       count,
   };
   cache::dcache_clean(&retained, sizeof(retained));
+  mucore_on_fault();
   platform::reset();
 }
 

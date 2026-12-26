@@ -58,6 +58,33 @@ foreach(_part batch transfer compute runtime)
     target_include_directories(test_sg2002_tpu_${_part} PRIVATE "${_sg2002_tpu_dir}")
 endforeach()
 
+# SRAM handover and big-core jobs (src/mucore/chip/sg2002/sram.cpp, with the big
+# core as a second thread) and the TPU port. They need the same µBL header as
+# test_sg2002_park, and memory mapped at the SRAM's and the registers' own
+# addresses, below 4 GiB, which macOS does not allow.
+if(_sg2002_ddr_record AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(Threads REQUIRED)
+    mucore_add_host_test(test_sg2002_sram test_sg2002_sram.cpp
+        "${_sg2002_tpu_dir}/../sram.cpp")
+    target_link_libraries(test_sg2002_sram PRIVATE Threads::Threads)
+    mucore_add_host_test(test_sg2002_tpu_port test_sg2002_tpu_port.cpp
+        "${_sg2002_tpu_dir}/../tpu_port.cpp" "${_sg2002_tpu_dir}/runtime.c"
+        "${_sg2002_tpu_dir}/batch.c" "${_sg2002_tpu_dir}/transfer.c")
+    foreach(_test test_sg2002_sram test_sg2002_tpu_port)
+        target_include_directories(${_test} PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/licheervnano" "${_mubl_app_dir}"
+            "${_mubl_app_dir}/../src")
+    endforeach()
+else()
+    message(STATUS "test_sg2002_sram and test_sg2002_tpu_port left out: no µBL with the SG2002 DDR record (MUCORE_MUBL_DIR), or not Linux")
+endif()
+
+# RV64 fault record and hook. fault.cpp names an ELF section.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    mucore_add_host_test(test_riscv64_fault test_riscv64_fault.cpp
+        "${CMAKE_CURRENT_SOURCE_DIR}/../src/mucore/arch/riscv64/fault.cpp")
+endif()
+
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 get_filename_component(_cmake_bin_dir "${CMAKE_COMMAND}" DIRECTORY)
 

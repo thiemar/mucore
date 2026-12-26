@@ -8,6 +8,7 @@
 #include "mucore/arch/riscv64/cache.hpp"
 #include "mucore/arch/riscv64/irq.hpp"
 #include "mucore/arch/riscv64/mmio.hpp"
+#include "mucore/arch/riscv64/time.hpp"
 #include "mucore/chip/sg2002/sram.hpp"
 
 namespace mucore::sg2002::tpu {
@@ -54,11 +55,7 @@ std::atomic<bool> g_armed{false};
 std::atomic<uint32_t> g_interrupts{0};
 std::atomic<uint32_t> g_stale{0};
 
-uint64_t now() {
-  uint64_t t = 0;
-  __asm volatile("rdtime %0" : "=r"(t));
-  return t;
-}
+uint64_t now() { return riscv64::time(); }
 
 void wait_us(uint32_t us) {
   const uint64_t until = now() + uint64_t{us} * ticks_per_us;
@@ -166,9 +163,7 @@ void write32(void* /*user*/, uintptr_t physical, uint32_t value) {
   mmio::write(physical, value);
 }
 
-void barrier(void* /*user*/) {
-  __asm volatile("fence iorw, iorw" ::: "memory");
-}
+void barrier(void* /*user*/) { mmio::fence(); }
 
 void cache(void* /*user*/, tpu_cache_op op, const tpu_buffer* range) {
   if (range == nullptr || range->bytes == 0U) {
@@ -197,14 +192,11 @@ void idle(void* /*user*/) {
     // in before wfi, which still wakes on the TDMA completion, on the 1 kHz
     // scheduler tick or, with the tick off, on a one-shot compare a tick
     // ahead, so tpu_wait() keeps checking its deadline if TDMA never finishes.
-    uint64_t mstatus = 0;
-    __asm volatile("csrrci %0, mstatus, 8" : "=r"(mstatus)::"memory");
-    if (g_armed.load(std::memory_order_relaxed)) {
-      irq::wait_masked(kIdleWakeTicks);
-    }
-    if ((mstatus & 8U) != 0U) {
-      __asm volatile("csrsi mstatus, 8" ::: "memory");
-    }
+    irq::with_ceiling(0U, []() {
+      if (g_armed.load(std::memory_order_relaxed)) {
+        irq::wait_masked(kIdleWakeTicks);
+      }
+    });
     return;
   }
   wait_us(1U);
@@ -302,7 +294,7 @@ Status open(const Options& options) {
   if (g.open) return Status::already_open;
   if (options.drain_us < TPU_DRAIN_READS) return Status::invalid_options;
   if (!sram::ddr()) return Status::no_ddr;
-  if (!sram::vacated() && sram::vacate(options.vacate_us) != sram::Status::ok) {
+  if (sram::vacate(options.vacate_us) != sram::Status::ok) {
     return Status::sram_busy;
   }
   g.options = options;
@@ -322,7 +314,8 @@ Status open(const Options& options) {
 bool is_open() { return g.open; }
 
 bool close() {
-  if (!g.open) return true;
+  // An earlier close() may have released the TPU but not finished the restore.
+  if (!g.open) return !sram::restore_unfinished() || sram::restore();
   if (g.in_flight) return false;
   disarm();
   irq::disable(kTdmaIrq);

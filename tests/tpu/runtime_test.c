@@ -1,6 +1,6 @@
 /* Host register-model tests for TPU job sequencing, cache maintenance,
  * interrupts, faults, draining, and inline copies. Does not emulate DMA
- * payloads or arithmetic. */
+ * payloads or arithmetic, except for where strided writes land in DDR. */
 #include "fixture.h"
 
 enum { DMA = 0x0c100000, TIU = 0x0c101000 };
@@ -80,6 +80,8 @@ typedef struct {
   uint32_t status_script[8];
   unsigned status_n, status_at, status_reads;
   bool never_drains;
+  /* DDR behind the data buffer, which is then the CPU's cached view of it. */
+  unsigned char *dram;
 } model;
 
 static bool status_drained(const model *m) {
@@ -178,7 +180,17 @@ static void cache(void *user, tpu_cache_op op, const tpu_buffer *range) {
     if (op == TPU_CLEAN && i > 0) m->cleaned |= i;
   }
   CHECK(inside);
-  if (m->nops < sizeof(m->ops) / sizeof(m->ops[0]))
+  if (m->dram) {
+    const tpu_buffer *data = &m->buffers[0];
+    if (inside && range->bus >= data->bus &&
+        range->bus < data->bus + data->bytes) {
+      unsigned char *ddr = m->dram + (size_t)(range->bus - data->bus);
+      if (op == TPU_INVALIDATE)
+        copy_bytes(range->cpu, ddr, range->bytes);
+      else
+        copy_bytes(ddr, range->cpu, range->bytes);
+    }
+  } else if (m->nops < sizeof(m->ops) / sizeof(m->ops[0]))
     m->ops[m->nops++] = (cache_record){op, range->bus, range->bytes};
   else
     FAIL("too many cache operations");
@@ -785,6 +797,137 @@ static void check_inline(void) {
   CHECK(tpu_pio_copy(&ctx, 0x1000, 0, 64, 20) == TPU_ESTATE);
 }
 
+/* Where a write lands: n x c x h runs of w bytes from `at`. */
+typedef struct {
+  size_t at;
+  uint32_t n, c, h, w, ns, cs, hs;
+} write_rows;
+
+enum { OUT = 0x1000, OUT_END = 0x4000 };
+
+/* A job whose data buffer is the CPU's cached view of separate DDR: only cache
+ * maintenance moves bytes between the two. */
+static void setup_rows(tpu_context *ctx, model *m, bool begin) {
+  static unsigned char dram[OUT_END];
+  *m = fresh_model();
+  m->dram = dram;
+  m->fast = true;
+  setup(ctx, m, fixture(), begin);
+  fill_bytes(ctx->config.data.cpu, 0x11, OUT_END);
+}
+
+/* Finish a running job that writes `rows`. Meanwhile the CPU writes every line
+ * of the output area that no row touches. Neither side's data may be lost, nor
+ * what the CPU had written beside the rows before the job. */
+static void finish_rows(tpu_context *ctx, model *m, const write_rows *rows,
+                        unsigned count) {
+  enum { ROW = 1, LINE = 2 };
+  static unsigned char touched[OUT_END];
+  unsigned char *cpu = ctx->config.data.cpu;
+  fill_bytes(touched, 0, sizeof(touched));
+  for (unsigned i = 0; i < count; ++i) {
+    const write_rows *r = &rows[i];
+    for (uint32_t k = 0; k < r->n * r->c * r->h; ++k) {
+      const size_t from = r->at + (size_t)(k / r->h / r->c) * r->ns +
+                          (size_t)(k / r->h % r->c) * r->cs +
+                          (size_t)(k % r->h) * r->hs;
+      CHECK(from >= OUT && from + r->w <= OUT_END);
+      if (from < OUT || from + r->w > OUT_END) return;
+      for (size_t b = from; b < from + r->w; ++b) touched[b] |= ROW;
+      for (size_t b = from & ~(size_t)63; b < from + r->w || (b & 63u); ++b)
+        touched[b] |= LINE;
+    }
+  }
+  CHECK(ctx->state == TPU_RUNNING);
+  m->completed_id = ctx->groups[0].nd; /* as in any later group; 0 inline */
+  for (size_t b = OUT; b < OUT_END; ++b) {
+    if (touched[b] & ROW) m->dram[b] = 0xdd;
+    if (!touched[b]) cpu[b] = 0xcc;
+  }
+  CHECK(tpu_wait(ctx) == TPU_OK);
+  unsigned device = 0, beside = 0, gaps = 0;
+  for (size_t b = OUT; b < OUT_END; ++b) {
+    if (touched[b] & ROW)
+      device += cpu[b] != 0xdd;
+    else if (touched[b])
+      beside += cpu[b] != 0x11;
+    else
+      gaps += cpu[b] != 0xcc;
+  }
+  CHECK(!device);
+  CHECK(!beside);
+  CHECK(!gaps);
+}
+
+/* Reclaim leaves alone the cache lines between the rows of a strided write. */
+static void check_gaps(void) {
+  static tpu_context ctx;
+  model m;
+  static const uint32_t pitches[] = {16, 48, 79, 80, 100, 128, 144, 192, 250};
+  static const size_t starts[] = {OUT, OUT + 1, OUT + 50};
+  for (unsigned i = 0; i < 27; ++i) {
+    const uint32_t pitch = pitches[i % 9];
+    const size_t at = starts[i / 9];
+    const write_rows rows = {at, 1, 1, 9, 16, 1, 1, pitch};
+    setup_rows(&ctx, &m, true);
+    CHECK(tpu_memcpy_2d(&ctx, at, pitch, 0, 16, 16, 9) == TPU_OK);
+    CHECK(tpu_submit(&ctx, 200) == TPU_OK);
+    finish_rows(&ctx, &m, &rows, 1);
+
+    setup_rows(&ctx, &m, false);
+    CHECK(tpu_pio_copy_2d(&ctx, at, pitch, 0, 16, 16, 9, 200) == TPU_OK);
+    finish_rows(&ctx, &m, &rows, 1);
+  }
+
+  /* Gaps at each level of a tensor: rows, channels, batches, all, none. */
+  static const tpu_strides strides[] = {{1536, 512, 128}, {1024, 256, 16},
+                                        {512, 64, 16},    {2048, 640, 160},
+                                        {192, 64, 16},    {1100, 300, 74}};
+  const tpu_shape shape = {2, 3, 4, 8};
+  for (unsigned i = 0; i < sizeof(strides) / sizeof(strides[0]); ++i) {
+    for (unsigned bf16 = 0; bf16 < 2; ++bf16) {
+      const tpu_strides *s = &strides[i];
+      const write_rows rows = {OUT + 32,        2,    3,    4,
+                               bf16 ? 16u : 8u, s->n, s->c, s->h};
+      tpu_tensor t;
+      setup_rows(&ctx, &m, true);
+      CHECK(tpu_alloc(&ctx, bf16 ? TPU_BF16 : TPU_U8, shape, &t) == TPU_OK);
+      CHECK(tpu_fill(&ctx, t, 0) == TPU_OK);
+      CHECK(tpu_store_strided(&ctx, OUT + 32, s, t) == TPU_OK);
+      CHECK(tpu_submit(&ctx, 200) == TPU_OK);
+      finish_rows(&ctx, &m, &rows, 1);
+    }
+  }
+
+  /* A 6 x 20 BF16 matrix. */
+  for (uint32_t pitch = 40; pitch <= 240; pitch += 50) {
+    const write_rows rows = {OUT + 2, 1, 6, 1, 40, 1, pitch, 40};
+    tpu_tensor t;
+    setup_rows(&ctx, &m, true);
+    CHECK(tpu_alloc_matrix(&ctx, TPU_BF16, 6, 20, 0, &t) == TPU_OK);
+    CHECK(tpu_load_matrix(&ctx, t, 0, 40) == TPU_OK);
+    CHECK(tpu_store_matrix(&ctx, OUT + 2, pitch, t) == TPU_OK);
+    CHECK(tpu_submit(&ctx, 200) == TPU_OK);
+    finish_rows(&ctx, &m, &rows, 1);
+  }
+
+  /* Interleaved columns, whose tracked spans merge, and a write in a gap. */
+  const write_rows mixed_rows[] = {{OUT, 1, 1, 8, 32, 1, 1, 512},
+                                   {OUT + 128, 1, 1, 8, 70, 1, 1, 512},
+                                   {OUT + 320, 1, 1, 1, 64, 1, 1, 1}};
+  for (unsigned limit = 0; limit < 2; ++limit) { /* one group, then three */
+    setup_rows(&ctx, &m, false);
+    ctx.config.group_limit = limit;
+    CHECK(tpu_begin(&ctx) == TPU_OK);
+    CHECK(tpu_memcpy_2d(&ctx, OUT, 512, 0, 32, 32, 8) == TPU_OK);
+    CHECK(tpu_memcpy_2d(&ctx, OUT + 128, 512, 0, 70, 70, 8) == TPU_OK);
+    CHECK(tpu_memcpy(&ctx, OUT + 320, 0, 64) == TPU_OK);
+    CHECK(ctx.nwrites == 1 && ctx.ngroups == (limit ? 3u : 1u));
+    CHECK(tpu_submit(&ctx, 200) == TPU_OK);
+    finish_rows(&ctx, &m, mixed_rows, 3);
+  }
+}
+
 /* An arming read with only the ignored shape bit set is logged and re-read;
  * any effective pending cause fails launch. */
 static void check_arming(void) {
@@ -813,5 +956,6 @@ int main(void) {
   check_inline();
   check_without_arm();
   check_arming();
+  check_gaps();
   return check_result("tpu runtime");
 }

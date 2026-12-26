@@ -30,16 +30,21 @@ enum class Status : uint8_t {
   no_ddr,       // µBL reported no usable DDR
   big_busy,     // big core did not become idle before timeout
   big_fault,    // migration job trapped on the big core
-  big_timeout,  // big core did not enter the DDR loop before timeout
+  big_timeout,  // big core did not enter the DDR loop before timeout; it will
+                // return to µBL's loop, and vacate() may be tried again
   copy_error,   // SRAM backup readback verification failed
+  restoring,    // a failed restore() must be finished first
 };
 
 const char* status_name(Status s);
 
 // Migrate the big core to DDR and back up µBL's SRAM regions. Once this
 // returns Status::ok, SRAM is available to a single user (TPU) until restore().
+// timeout_us covers the wait for the big core's current job. Moving the big
+// core, which takes microseconds, has at least 1 ms of its own, and up to 1 ms
+// more to be called off if it fails.
 Status vacate(uint32_t timeout_us);
-bool vacated();
+bool vacated();  // true while SRAM is available to its user
 
 // Registered SRAM user quiesce hook. quiesce(ctx, wait) stops SRAM accesses
 // immediately or (when wait is true) waits for in-flight work up to its
@@ -53,7 +58,13 @@ void set_user(Quiesce quiesce, void* ctx);
 // small core may reset into µBL, or false if restore failed or the user could
 // not stop (requiring a full-chip reset). Re-entrant calls (e.g., on fault
 // during restore) return false.
+//
+// If the user could not stop, nothing has changed and it keeps the SRAM. After
+// any other failure SRAM belongs to nobody: vacated() is false and vacate()
+// returns Status::restoring until a further restore() succeeds, as it does once
+// a big-core job that outlasted the 100 ms wait has ended.
 bool restore();
+bool restore_unfinished();
 
 // Trained DDR descriptor cached from µBL's park block prior to vacate().
 mubl::Sg2002Ddr ddr();
@@ -77,7 +88,8 @@ ParkCounts park_counts();
 // A trap in µcore's DDR loop itself, outside any job, is recorded for
 // last_trap() and the loop restarts; a job posted but not yet started by then
 // is reported as Poll::fault. A running job delays restore() by up to 100 ms
-// before escalating to a chip reset.
+// before escalating to a chip reset. A job that restore() overtakes before it
+// has started is not run and is reported as Poll::fault, with no new trap.
 namespace big {
 
 enum class Poll : uint8_t { running, done, fault };
@@ -92,6 +104,8 @@ using Job = uint64_t (*)(uint64_t);
 
 bool ready();  // true if the big core can accept a job
 bool run(Job job, uint64_t arg);
+// The outcome of the last job and the last trap. Both stay available across
+// vacate() and restore() until the next job is posted.
 Poll poll(uint64_t* result);
 Trap last_trap();
 uint32_t jobs();  // jobs completed on the active queue
