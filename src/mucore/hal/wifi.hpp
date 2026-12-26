@@ -50,8 +50,6 @@ class WifiMac {
  public:
   static constexpr size_t max_mpdu_bytes = 1560;
 
-  virtual ~WifiMac() = default;
-
   virtual bool open(const uint8_t mac_addr[6]) = 0;
   virtual void close() = 0;
   virtual bool is_open() const = 0;
@@ -85,6 +83,9 @@ class WifiMac {
 
   // Optional ISR wakeup hook (e.g. scheduler().pend(group)).
   virtual void set_wakeup(void (*fn)()) { (void)fn; }
+
+ protected:
+  ~WifiMac() = default;
 };
 
 }  // namespace mucore::hal

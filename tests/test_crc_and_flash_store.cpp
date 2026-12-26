@@ -67,6 +67,60 @@ void test_crc32_vectors() {
   CHECK(crc32(ff4, sizeof(ff4)) == 0xFFFFFFFFU);
 }
 
+void test_crc32_matches_bitwise_definition() {
+  uint8_t data[300];
+  uint32_t random = 7;
+  for (uint8_t& b : data) {
+    random = random * 1664525U + 1013904223U;
+    b = static_cast<uint8_t>(random >> 24);
+  }
+  bool match = true;
+  uint32_t crc = 0xFFFFFFFFU;
+  for (size_t n = 0; n <= sizeof(data); n++) {
+    match = match && mucore::crc32(data, n) == ~crc;
+    if (n == sizeof(data)) break;
+    crc ^= data[n];
+    for (int b = 0; b < 8; b++) {
+      crc = (crc >> 1) ^ ((crc & 1U) != 0U ? 0xEDB88320U : 0U);
+    }
+  }
+  CHECK(match);
+}
+
+void test_unchanged_save_does_not_erase() {
+  using namespace mucore;
+
+  host::MemoryFlash flash(2048, 2);
+  TestRecord rec = TestRecord::defaults();
+  CHECK(flash_store::save(flash, rec));  // the first save always writes
+  rec.value = 20;
+  CHECK(flash_store::save(flash, rec));
+  CHECK(rec.seq == 2);
+  CHECK(flash.erase_count == 2);
+
+  CHECK(flash_store::save(flash, rec));
+  rec.seq = 1234;  // seq says nothing about the settings
+  CHECK(flash_store::save(flash, rec));
+  CHECK(rec.seq == 2);
+  CHECK(rec.valid());
+  CHECK(flash.erase_count == 2);
+  CHECK(flash.program_count == 2);
+
+  // Settings that only an older page holds are written again.
+  rec.value = 10;
+  CHECK(flash_store::save(flash, rec));
+  CHECK(rec.seq == 3);
+  CHECK(flash.erase_count == 3);
+
+  // So are the current ones if their page has gone bad.
+  flash.raw_page(0)[13] ^= 1U;
+  CHECK(flash_store::save(flash, rec));
+  CHECK(flash.erase_count == 4);
+  TestRecord loaded{};
+  CHECK(flash_store::load(flash, loaded));
+  CHECK(loaded.value == 10);
+}
+
 void test_ping_pong_and_fault_injection() {
   using namespace mucore;
 
@@ -250,6 +304,8 @@ void test_seq_wraparound_and_multi_page() {
 
 int main() {
   test_crc32_vectors();
+  test_crc32_matches_bitwise_definition();
+  test_unchanged_save_does_not_erase();
   test_ping_pong_and_fault_injection();
   test_interrupted_erase_keeps_current_settings();
   test_failed_read_erases_nothing();

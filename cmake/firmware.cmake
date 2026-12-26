@@ -11,7 +11,7 @@
 
 function(mucore_add_firmware)
     cmake_parse_arguments(FW
-        "COMBINED_IMAGE;DRONECAN_IMAGE;HAS_USB;HAS_WIFI;NO_MUBL_BUILD"
+        "COMBINED_IMAGE;DRONECAN_IMAGE;HAS_USB;HAS_WIFI;NO_MUBL_BUILD;NO_ITCM_SCHED"
         "TARGET;OUTPUT_NAME;BOARD;BOARD_DIR;BOOTLOADER;CHIP;DEVICE;VERSION_MAJOR;VERSION_MINOR;GIT_SHORT;USB_PRODUCT;BOOTLOADER_NAME;BOOTLOADER_MAX_SIZE;COMBINED_APP_OFFSET;BOARD_ID;BOARD_NAME;HW_VERSION_MAJOR;HW_VERSION_MINOR;MUBL_HANDOFF_ADDR;FLASH_ORIGIN;FLASH_SIZE;FLASH_ORIGIN_NO_BL;FLASH_SIZE_NO_BL;FLASH_VECTORS_ORIGIN_NO_BL;FLASH_VECTORS_SIZE_NO_BL;CONFIG_ORIGIN;CONFIG_SIZE;RAM_SIZE;RAM_RESERVED;IRAM_SIZE;AXI_SIZE;DMA_SIZE;MIN_STACK;TINYUSB_DIR;TINYUSB_CONFIG_DIR"
         "SOURCES;LIBRARIES;INCLUDE_DIRS;DEFINES;EXTRA_FLOAT_CHECK_OBJECTS;EXTRA_DEPENDENCIES;REQUIRE_SYMBOL_REGIONS;AXI_BSS_FILES;ITCM_TEXT"
         ${ARGN}
@@ -122,6 +122,7 @@ function(mucore_add_firmware)
     set(MUCORE_DMA_SIZE "${FW_DMA_SIZE}")
     set(MUCORE_AXI_BSS_FILES "${FW_AXI_BSS_FILES}")
     set(MUCORE_ITCM_TEXT "${FW_ITCM_TEXT}")
+    set(MUCORE_NO_ITCM_SCHED "${FW_NO_ITCM_SCHED}")
     if(FW_TINYUSB_DIR)
         set(FW_HAS_USB TRUE)
     endif()
@@ -151,6 +152,7 @@ function(mucore_add_firmware)
             set(_split_no_bl TRUE)
         endif()
         set(MUCORE_RAM_RESERVED 0)
+        set(MUCORE_NOINIT_OFFSET 0)
     else()
         set(MUCORE_FLASH_ORIGIN "${FW_FLASH_ORIGIN}")
         set(MUCORE_FLASH_SIZE "${FW_FLASH_SIZE}")
@@ -159,6 +161,9 @@ function(mucore_add_firmware)
         else()
             set(MUCORE_RAM_RESERVED 256)
         endif()
+        # A reset runs µBL first. Its data takes up to 2.7 KB from the start of RAM, its stack up
+        # to 1 KB from the end. Fault records must lie between them to survive.
+        set(MUCORE_NOINIT_OFFSET 3K)
     endif()
 
     # Generate memory.ld for chips whose linker script includes it.
@@ -283,8 +288,8 @@ function(mucore_add_firmware)
         set(MUCORE_MEMORY_INCLUDE "INCLUDE \"${_memory_ld}\"")
     endif()
 
-    if(FW_ITCM_TEXT AND NOT FW_CHIP STREQUAL "stm32h7")
-        message(FATAL_ERROR "mucore_add_firmware: ITCM_TEXT needs an STM32H7, the only chip here with ITCM")
+    if((FW_ITCM_TEXT OR FW_NO_ITCM_SCHED) AND NOT FW_CHIP STREQUAL "stm32h7")
+        message(FATAL_ERROR "mucore_add_firmware: ITCM_TEXT and NO_ITCM_SCHED need an STM32H7, the only chip here with ITCM")
     endif()
 
     include("${MUCORE_ROOT}/src/mucore/chip/${FW_CHIP}/chip.cmake")

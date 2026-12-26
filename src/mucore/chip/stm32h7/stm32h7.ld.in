@@ -5,7 +5,8 @@
  *           hold µBL's handoff block and stay untouched
  *   AXI     DMA buffers (first @MUCORE_DMA_SIZE@ bytes, non-cacheable via MPU) and
  *           large buffers (.axi_bss), plus .noinit fault records
- *   ITCM    code copied at startup (.itcm_text): the tick path
+ *   ITCM    code copied at startup (.itcm_text): the tick interrupt and, unless NO_ITCM_SCHED
+ *           is given, the scheduler, so that a cache miss does not delay them
  */
 ENTRY(Reset_Handler)
 
@@ -30,10 +31,10 @@ SECTIONS
         . = ALIGN(4);
     } > FLASH
 
-    /* Placed ahead of .text so optional patterns in ITCM_TEXT claim their code
-     * into ITCM before .text catches the rest. Each input section starts on 8
-     * bytes, the width of a fetch, so that the order of the link cannot move a
-     * short loop from two fetches to three. */
+    /* Placed ahead of .text, which would take the scheduler's functions and the
+     * code named by ITCM_TEXT otherwise. Each input section starts on 8 bytes,
+     * the width of a fetch, so that the order of the link cannot move a short
+     * loop from two fetches to three. */
     .itcm_text : ALIGN(8) SUBALIGN(8)
     {
         _stext_itcm = .;
@@ -97,6 +98,10 @@ SECTIONS
 @MUCORE_AXI_BSS_EXTRA@        . = ALIGN(4);
         _ebss_axi = .;
     } > AXI
+
+    /* The RAM vector table is aligned to 1 KB. Here, .data takes up some of the gap after µBL's
+     * handoff block, and .bss follows without another. */
+    .ram_vectors (NOLOAD) : { *(.bss.ram_vectors) } > DTCM
 
     .bss (NOLOAD) : ALIGN(4)
     {

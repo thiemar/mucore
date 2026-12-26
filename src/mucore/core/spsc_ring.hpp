@@ -92,13 +92,18 @@ class ByteRing {
     return true;
   }
 
-  // Write as many bytes as fit; returns the number of bytes written.
+  // Write as many bytes as fit; returns the number of bytes written. A short
+  // write counts as one dropped byte, since the caller knows the rest.
   size_t write(const uint8_t* data, size_t n) {
-    size_t written = 0;
-    for (; written < n; written++) {
-      if (!push(data[written])) break;
+    const size_t h = head_.load(std::memory_order_relaxed);
+    const size_t t = tail_.load(std::memory_order_acquire);
+    const size_t room = capacity() - ((h - t) & mask);
+    if (n > room) {
+      dropped_bytes_.fetch_add(1U, std::memory_order_relaxed);
+      n = room;
     }
-    return written;
+    put(h, data, n);
+    return n;
   }
 
   // Atomic all-or-nothing block write (for framed logs); drops and counts all n
@@ -113,21 +118,20 @@ class ByteRing {
                                std::memory_order_relaxed);
       return false;
     }
-    const size_t first = (Capacity - h < n) ? (Capacity - h) : n;
-    std::memcpy(&buf_[h], data, first);
-    if (first < n) {
-      std::memcpy(&buf_[0], data + first, n - first);
-    }
-    head_.store((h + n) & mask, std::memory_order_release);
+    put(h, data, n);
     return true;
   }
 
   size_t read(uint8_t* out, size_t max) {
-    size_t got = 0;
-    for (; got < max; got++) {
-      if (!pop(out[got])) break;
-    }
-    return got;
+    const size_t t = tail_.load(std::memory_order_relaxed);
+    const size_t h = head_.load(std::memory_order_acquire);
+    const size_t used_bytes = (h - t) & mask;
+    const size_t n = max < used_bytes ? max : used_bytes;
+    const size_t first = (Capacity - t < n) ? (Capacity - t) : n;
+    if (first != 0U) std::memcpy(out, &buf_[t], first);
+    if (first < n) std::memcpy(out + first, &buf_[0], n - first);
+    tail_.store((t + n) & mask, std::memory_order_release);
+    return n;
   }
 
   // Zero-copy contiguous slice view at the consumer tail; pair with consume().
@@ -171,6 +175,15 @@ class ByteRing {
 
  private:
   static constexpr size_t mask = Capacity - 1U;
+
+  // Copy n bytes, which must fit, to the head at h and publish them.
+  void put(size_t h, const uint8_t* data, size_t n) {
+    const size_t first = (Capacity - h < n) ? (Capacity - h) : n;
+    if (first != 0U) std::memcpy(&buf_[h], data, first);
+    if (first < n) std::memcpy(&buf_[0], data + first, n - first);
+    head_.store((h + n) & mask, std::memory_order_release);
+  }
+
   uint8_t buf_[Capacity]{};
   std::atomic<size_t> head_{0};
   std::atomic<size_t> tail_{0};

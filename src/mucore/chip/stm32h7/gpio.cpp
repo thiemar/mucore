@@ -33,6 +33,7 @@ void set_mode(Pin p, uint32_t mode, Pull pull, Speed speed, bool open_drain) {
 
 void output(Pin p, bool level, Speed speed) {
   if (!p.valid()) return;
+  enable_clock(p);
   write(p, level);
   set_mode(p, 1U, Pull::none, speed, false);
 }
@@ -50,9 +51,7 @@ void analog(Pin p) {
 }
 
 void write(Pin p, bool level) {
-  if (!p.valid()) return;
-  enable_clock(p);
-  port(p)->BSRR = level ? (1U << p.num) : (1U << (p.num + 16U));
+  if (p.valid()) port(p)->BSRR = level ? (1U << p.num) : (1U << (p.num + 16U));
 }
 
 bool read(Pin p) { return p.valid() && (port(p)->IDR & (1U << p.num)) != 0; }

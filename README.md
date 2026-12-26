@@ -16,7 +16,7 @@ Shared Cortex-M (STM32 and GD32) and RISC-V (ESP32-C3, Sophgo SG2002) embedded f
 - **Cortex-M & RISC-V architecture runtime (`mucore::arch`)**:
   - Architecture facade (`mucore/arch/{cpu,irq,fault}.hpp`) dispatching cleanly between Cortex-M23/M4F/M7 (`mucore/arch/cortex_m/*`), ESP32-C3 RISC-V RV32IMC (`mucore/arch/riscv32/*`), and SG2002 T-Head C906 RV64 (`mucore/arch/riscv64/*`)
   - Cortex-M4F and Cortex-M7 startup (incl. M7 MPU non-cacheable DMA region, ITCM/AXI init, I/D-Cache enable), RAM vector table (`mucore::irq`, `with_ceiling`), `.noinit` fault capture (`mucore::fault`), `_sbrk` heap guard
-  - Code in ITCM on the STM32H7: `.itcm_text` as a section attribute, or `ITCM_TEXT` of `mucore_add_firmware` for library code and for inline functions under LTO, which drops the attribute
+  - Code in ITCM on the STM32H7: `.itcm_text` as a section attribute, or `ITCM_TEXT` of `mucore_add_firmware` for library code and for inline functions under LTO, which drops the attribute. The scheduler runs from there too and takes about 1 KB; `NO_ITCM_SCHED` leaves it in flash
   - ESP32-C3 RV32IMC startup (Direct Boot `0xaedb041d` × 2 header, boot WDT disarm, `.iram.text`/`.data`/`.bss` init, `__getreent()` static reent, `_sbrk` heap guard), vectored `mtvec` preemptive nested IRQ trampoline + priority-ceiling `with_ceiling()` via `CPU_INT_THRESH`, `.rtc_noinit` fault capture + reset, IRAM `__atomic_*` builtins, and 5-group `FROM_CPU_INTR0..3` + `SYSTIMER_TARGET2` scheduler backend
   - T-Head C906 RV64 runtime (`-march=rv64imfc_zicsr_zifencei -mabi=lp64f`, single-precision FPU, no `A` extension): µBL two-word image header (initial SP, entry, descriptor at offset 8), vectored `mtvec` trampoline saving caller-saved integer and FP registers, PLIC priority mapping and `with_ceiling()` via PLIC threshold (3-bit hardware priorities mapped to levels 7..1 with devices at level 7), CLINT timer tick (rate group 0) with rate groups 1..5 dispatched via CLINT software interrupt (avoiding software writes to PLIC pending registers, which replace the full word and can drop hardware requests), `.noinit` fault capture + reset, interrupt-masking `__atomic_*` builtins, and a minimal freestanding C library subset (`mem*`, `str*`, integer `snprintf`) for toolchains without RV64 target libraries
 - **STM32 chip drivers (`mucore::stm32f3`, `mucore::stm32f4`, `mucore::stm32g4`, `mucore::stm32h7`)**:
@@ -89,9 +89,11 @@ cmake --build build/sns001-r1
 | `stm32f3` | STM32F302x8 | 72 MHz, bxCAN, parameters in the top two flash pages |
 | `stm32f4` | STM32F446xx | 168 MHz, bxCAN, parameters in sectors 1 and 2 with the application from sector 3 |
 | `stm32g4` | STM32G431xx | 170 MHz, parameters in the top two flash pages; µcore has no FDCAN driver for this family, so the application starts without a CAN bus |
-| `stm32h7` | STM32H743xx | 480 MHz, polled FDCAN1; µcore has no internal flash driver for this family, so parameters keep their defaults |
+| `stm32h7` | STM32H743xx | 480 MHz, FDCAN1; µcore has no internal flash driver for this family, so parameters keep their defaults |
 
 `python3 tests/run_chip_drivers.py` compiles each family's drivers for every supported device.
+
+**Smaller images.** The generated presets build with `-Os`. `cmake -B` without a build type, as above, uses `-O2` and debug information; add `-DCMAKE_BUILD_TYPE=MinSizeRel` for the smaller code. On STM32, `-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON` turns on link-time optimisation and saves another 1.2 to 2.2 KB in the scaffold application. It passes the QEMU runtime tests but has not been tried on a board. It does not build for the GD32E230.
 
 ### 3. Build a GD32E230 application
 

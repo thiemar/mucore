@@ -57,6 +57,10 @@ SECTIONS
     /* The end of the image µBL measures and checks. */
     _image_end = LOADADDR(.data) + SIZEOF(.data);
 
+    /* The RAM vector table is aligned to 512 bytes. Here, .data takes up some of the gap after
+     * µBL's handoff block, and .bss follows without another. */
+    .ram_vectors (NOLOAD) : { *(.bss.ram_vectors) } > RAM
+
     .bss (NOLOAD) : ALIGN(4)
     {
         _sbss = .;

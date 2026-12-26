@@ -53,6 +53,7 @@ void alternate(Pin p, Pull pull = Pull::none, Speed speed = Speed::very_high,
                bool open_drain = false);
 void input(Pin p, Pull pull = Pull::none);
 void analog(Pin p);
+// Set up the pin first: until then its port has no clock and ignores writes.
 void write(Pin p, bool level);
 bool read(Pin p);
 }  // namespace gpio
