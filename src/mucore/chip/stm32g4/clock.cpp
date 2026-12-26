@@ -1,5 +1,6 @@
 // STM32G4 clock tree: VOS1 Boost + HSE PLL up to 170 MHz, HSI48 + CRS for USB
 // FS.
+#include "mucore/chip/stm32_common/pll.hpp"
 #include "mucore/chip/stm32g4/chip.hpp"
 
 extern uint32_t SystemCoreClock;
@@ -12,6 +13,8 @@ uint32_t g_sysclk = 16000000;
 uint32_t g_hclk = 16000000;
 uint32_t g_pclk1 = 16000000;
 uint32_t g_pclk2 = 16000000;
+bool g_hse_fallback = false;
+constexpr uint32_t hsi_hz = 16000000U;
 
 bool wait(volatile uint32_t& reg, uint32_t mask, uint32_t value,
           uint32_t limit = 10000000U) {
@@ -21,6 +24,9 @@ bool wait(volatile uint32_t& reg, uint32_t mask, uint32_t value,
   return true;
 }
 
+// Reached only when an on-chip block (regulator, PLL, flash interface) does not
+// respond. Without a debugger, bkpt escalates to a HardFault: it is recorded
+// and the MCU resets.
 [[noreturn]] void fail() {
   for (;;) __asm volatile("bkpt #0");
 }
@@ -46,21 +52,35 @@ void init(const ClockConfig& c) {
   }
   if (!wait(PWR->SR2, PWR_SR2_VOSF, 0)) fail();
 
-  // External crystal / oscillator.
-  if (c.hse_bypass) RCC->CR |= RCC_CR_HSEBYP;
-  RCC->CR |= RCC_CR_HSEON;
-  if (!wait(RCC->CR, RCC_CR_HSERDY, RCC_CR_HSERDY)) fail();
+  // External crystal / oscillator, or HSI16 if it does not start.
+  bool hse_ok = false;
+  if (c.hse_hz != 0U) {
+    if (c.hse_bypass) RCC->CR |= RCC_CR_HSEBYP;
+    RCC->CR |= RCC_CR_HSEON;
+    hse_ok = wait(RCC->CR, RCC_CR_HSERDY, RCC_CR_HSERDY, 200000U);
+    if (!hse_ok) RCC->CR &= ~(RCC_CR_HSEON | RCC_CR_HSEBYP);
+  }
+  g_hse_fallback = c.hse_hz != 0U && !hse_ok;
+  if (!hse_ok) {
+    RCC->CR |= RCC_CR_HSION;
+    if (!wait(RCC->CR, RCC_CR_HSIRDY, RCC_CR_HSIRDY)) fail();
+  }
 
-  // Main PLL from HSE.
-  const uint32_t pllm = static_cast<uint32_t>(c.pll_m - 1U)
-                        << RCC_PLLCFGR_PLLM_Pos;
+  // Main PLL. PLLM is scaled for HSI so that every clock stays the same, or
+  // lower where the ratio is not exact.
+  const uint32_t src_hz = hse_ok ? c.hse_hz : hsi_hz;
+  const uint32_t m =
+      hse_ok ? c.pll_m
+             : stm32_common::fallback_pll_m(hsi_hz, c.hse_hz, c.pll_m);
+  const uint32_t pllm = (m - 1U) << RCC_PLLCFGR_PLLM_Pos;
   const uint32_t plln = static_cast<uint32_t>(c.pll_n) << RCC_PLLCFGR_PLLN_Pos;
   const uint32_t pllr = static_cast<uint32_t>((c.pll_r / 2U) - 1U)
                         << RCC_PLLCFGR_PLLR_Pos;
   const uint32_t pllq = static_cast<uint32_t>((c.pll_q / 2U) - 1U)
                         << RCC_PLLCFGR_PLLQ_Pos;
-  RCC->PLLCFGR = RCC_PLLCFGR_PLLSRC_HSE | pllm | plln | pllr |
-                 RCC_PLLCFGR_PLLREN | pllq | RCC_PLLCFGR_PLLQEN;
+  RCC->PLLCFGR = (hse_ok ? RCC_PLLCFGR_PLLSRC_HSE : RCC_PLLCFGR_PLLSRC_HSI) |
+                 pllm | plln | pllr | RCC_PLLCFGR_PLLREN | pllq |
+                 RCC_PLLCFGR_PLLQEN;
   RCC->CR |= RCC_CR_PLLON;
   if (!wait(RCC->CR, RCC_CR_PLLRDY, RCC_CR_PLLRDY)) fail();
 
@@ -82,12 +102,13 @@ void init(const ClockConfig& c) {
     RCC->CFGR = (RCC->CFGR & ~RCC_CFGR_HPRE) | RCC_CFGR_HPRE_DIV1;
   }
 
-  const uint32_t vco = (c.hse_hz / c.pll_m) * c.pll_n;
+  const uint32_t vco = (src_hz / m) * c.pll_n;
   g_sysclk = vco / c.pll_r;
   g_hclk = g_sysclk;
   g_pclk1 = g_hclk;
   g_pclk2 = g_hclk;
   SystemCoreClock = g_sysclk;
+  tick::start_us_clock();
 }
 
 bool usb_clock() {
@@ -107,5 +128,6 @@ uint32_t sysclk_hz() { return g_sysclk; }
 uint32_t hclk_hz() { return g_hclk; }
 uint32_t pclk1_hz() { return g_pclk1; }
 uint32_t pclk2_hz() { return g_pclk2; }
+bool hse_fallback() { return g_hse_fallback; }
 
 }  // namespace mucore::stm32g4::clock

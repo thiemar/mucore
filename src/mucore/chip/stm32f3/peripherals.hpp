@@ -47,7 +47,9 @@ class Uart : public hal::UartPort {
   size_t read(uint8_t* data, size_t max) override;
   size_t available() const override { return rx_.size(); }
   size_t write_space() const override { return tx_.free(); }
+  // Waits for queued TX bytes to leave: up to a second at 1200 baud.
   bool set_baud(uint32_t baud) override;
+  bool tx_idle() const override;
   uint32_t rx_overruns() const override {
     return overruns_.load(std::memory_order_relaxed);
   }
@@ -56,6 +58,7 @@ class Uart : public hal::UartPort {
 
  private:
   void apply_baud(uint32_t baud);
+  bool drain_tx() const;
 
   USART_TypeDef* reg_;
   Pin tx_pin_;
@@ -78,6 +81,8 @@ class SpiMaster : public hal::SpiDevice {
   void init();
   bool transfer(const uint8_t* tx, uint8_t* rx, size_t n) override;
   void set_bus_powered(bool powered) override;
+  void set_max_hz(uint32_t hz) override;
+  void set_min_gap_us(uint32_t us) override { min_gap_us_ = us; }
 
  private:
   void configure_peripheral();

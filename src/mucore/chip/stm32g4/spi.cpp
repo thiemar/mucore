@@ -33,6 +33,17 @@ uint32_t compute_br(uint32_t pclk, uint32_t max_hz) {
   return 7;
 }
 
+// Longer than any byte takes: 8 bits at PCLK/256 is 2048 core clocks.
+constexpr uint32_t flag_guard = 1000000U;
+
+bool wait_flag(const SPI_TypeDef* reg, uint32_t mask, uint32_t expect) {
+  uint32_t guard = flag_guard;
+  while ((reg->SR & mask) != expect) {
+    if (--guard == 0U) return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 SpiBus::SpiBus(SPI_TypeDef* reg, Pin sck, Pin miso, Pin mosi,
@@ -56,8 +67,7 @@ void SpiBus::init() {
 void SpiBus::set_clock_hz(uint32_t hz) {
   if (hz == hz_ || hz == 0) return;
   hz_ = hz;
-  while (reg_->SR & SPI_SR_BSY) {
-  }
+  (void)wait_flag(reg_, SPI_SR_BSY, 0U);
   reg_->CR1 &= ~SPI_CR1_SPE;
   const uint32_t br = compute_br(spi_clock_hz(reg_), hz_);
   reg_->CR1 = (reg_->CR1 & ~SPI_CR1_BR) | (br << SPI_CR1_BR_Pos);
@@ -78,30 +88,20 @@ bool SpiBus::transfer(Pin cs, const uint8_t* tx, uint8_t* rx, size_t n,
   }
 
   gpio::write(cs, false);
+  bool ok = true;
   for (size_t i = 0; i < n; i++) {
-    uint32_t guard = 1000000U;
-    while ((reg_->SR & SPI_SR_TXE) == 0) {
-      if (--guard == 0) {
-        gpio::write(cs, true);
-        return false;
-      }
-    }
+    ok = wait_flag(reg_, SPI_SR_TXE, SPI_SR_TXE);
+    if (!ok) break;
     *dr8 = tx ? tx[i] : 0x00U;
-    guard = 1000000U;
-    while ((reg_->SR & SPI_SR_RXNE) == 0) {
-      if (--guard == 0) {
-        gpio::write(cs, true);
-        return false;
-      }
-    }
+    ok = wait_flag(reg_, SPI_SR_RXNE, SPI_SR_RXNE);
+    if (!ok) break;
     const uint8_t b = *dr8;
     if (rx) rx[i] = b;
   }
-  while (reg_->SR & SPI_SR_BSY) {
-  }
+  ok = ok && wait_flag(reg_, SPI_SR_BSY, 0U);
   gpio::write(cs, true);
   last_done_cycles_ = DWT->CYCCNT;
-  return true;
+  return ok;
 }
 
 SpiDevice::SpiDevice(SpiBus& bus, Pin cs, uint32_t hz)

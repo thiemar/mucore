@@ -18,7 +18,8 @@ class SpiDevice {
   // Place SPI bus pins into a safe low-power / non-back-powering state when the
   // slave is off, or re-enable them once the slave is powered.
   virtual void set_bus_powered(bool powered) { (void)powered; }
-  // Change the maximum SCK clock rate for subsequent transfers.
+  // Change the maximum SCK clock rate for subsequent transfers. A driver that
+  // does not override this keeps the rate it was built with.
   virtual void set_max_hz(uint32_t hz) { (void)hz; }
   // Enforce a minimum quiet interval after CS deassertion before the next
   // transfer (e.g. sensor inter-transfer recovery time).
@@ -55,9 +56,11 @@ class UartPort {
   virtual size_t read(uint8_t* data, size_t max) = 0;
   virtual size_t available() const = 0;
   virtual size_t write_space() const = 0;
+  // Change the bit rate once queued TX bytes have left. Returns false, with the
+  // rate unchanged, when the port cannot do that.
   virtual bool set_baud(uint32_t baud) {
     (void)baud;
-    return true;
+    return false;
   }
   // True once all previously queued TX bytes have physically left the port
   // (software TX ring empty and UART shift-register transmission complete).
@@ -134,16 +137,17 @@ class CanBus {
   }
 
   // Install hardware acceptance filters. Passing count == 0 accepts all 29-bit
-  // extended data frames.
+  // extended data frames. Returns false when they are not in force, so that the
+  // caller knows it still receives (and must discard) everything on the bus.
   virtual bool set_filters(const CanFilter* filters, size_t count) {
     (void)filters;
-    (void)count;
-    return true;
+    return count == 0U;
   }
 
   // Queue a frame for transmission. When track_ts is true, hardware TX
   // completion records a monotonic timestamp retrievable via
-  // take_tx_timestamp().
+  // take_tx_timestamp(). Not reentrant: call send() from one priority level
+  // only, or mask the higher one around it.
   virtual bool send(const CanFrame& frame, bool track_ts = false) = 0;
 
   // Convenience helper for 29-bit extended DroneCAN data frames.

@@ -1,6 +1,7 @@
 // STM32G4 internal flash storage (2 KiB pages, 64-bit double-word programming).
 #include <cstring>
 
+#include "mucore/chip/stm32g4/flash_page.hpp"
 #include "mucore/chip/stm32g4/peripherals.hpp"
 
 namespace mucore::stm32g4 {
@@ -47,7 +48,8 @@ InternalFlash::InternalFlash(uint32_t base_addr, size_t first_page,
 
 bool InternalFlash::read(size_t page, size_t offset, uint8_t* out,
                          size_t n) const {
-  if (page >= pages_ || offset + n > page_size()) return false;
+  if (page >= pages_ || offset > page_size() || n > page_size() - offset)
+    return false;
   const auto* src = reinterpret_cast<const uint8_t*>(
       base_addr_ + page * page_size() + offset);
   std::memcpy(out, src, n);
@@ -56,12 +58,25 @@ bool InternalFlash::read(size_t page, size_t offset, uint8_t* out,
 
 bool InternalFlash::erase_page(size_t page) {
   if (page >= pages_) return false;
+#if defined(FLASH_OPTR_DBANK)
+  // With DBANK cleared these parts erase 4 KiB at a time, so a 2 KiB page
+  // cannot be erased without its neighbour. The factory setting is dual bank.
+  if ((FLASH->OPTR & FLASH_OPTR_DBANK) == 0U) return false;
+  constexpr bool dual_bank = true;
+#else
+  constexpr bool dual_bank = false;
+#endif
   if (!wait_ready() || !unlock()) return false;
   FLASH->SR = flash_all_errors;
 
-  const uint32_t pnb = static_cast<uint32_t>(first_page_ + page);
+  const FlashPage target =
+      flash_page(static_cast<uint32_t>(first_page_ + page), dual_bank);
   uint32_t cr = FLASH->CR & ~(FLASH_CR_PNB | FLASH_CR_PG | FLASH_CR_MER1);
-  cr |= FLASH_CR_PER | (pnb << FLASH_CR_PNB_Pos);
+#if defined(FLASH_CR_BKER)
+  cr &= ~(FLASH_CR_MER2 | FLASH_CR_BKER);
+  if (target.bank2) cr |= FLASH_CR_BKER;
+#endif
+  cr |= FLASH_CR_PER | (target.number << FLASH_CR_PNB_Pos);
   FLASH->CR = cr;
   FLASH->CR |= FLASH_CR_STRT;
 
@@ -74,7 +89,8 @@ bool InternalFlash::erase_page(size_t page) {
 
 bool InternalFlash::program(size_t page, size_t offset, const uint8_t* data,
                             size_t n) {
-  if (page >= pages_ || (offset & 7U) != 0 || offset + n > page_size())
+  if (page >= pages_ || (offset & 7U) != 0 || offset > page_size() ||
+      n > page_size() - offset)
     return false;
   if (!wait_ready() || !unlock()) return false;
   FLASH->SR = flash_all_errors;

@@ -108,6 +108,12 @@ void SpiMaster::set_bus_powered(bool powered) {
   powered_ = true;
 }
 
+void SpiMaster::set_max_hz(uint32_t hz) {
+  if (hz == 0U || hz == max_hz_) return;
+  max_hz_ = hz;
+  if (powered_) configure_peripheral();
+}
+
 bool SpiMaster::transfer(const uint8_t* tx, uint8_t* rx, size_t n) {
   if (!powered_ || n == 0U) return false;
 
@@ -153,12 +159,14 @@ bool SpiMaster::transfer(const uint8_t* tx, uint8_t* rx, size_t n) {
   }
 
   uint32_t bsy_guard = 200000U;
-  while ((reg_->SR & SPI_SR_BSY) != 0U && bsy_guard-- > 0U) {
+  while (ok && (reg_->SR & SPI_SR_BSY) != 0U) {
+    if (--bsy_guard == 0U) ok = false;
   }
-  if (bsy_guard == 0U) ok = false;
 
   gpio::write(cs_, true);
   last_done_cycles_ = DWT->CYCCNT;
+  // Discard a partial frame so that it cannot leak into the next transfer.
+  if (!ok) configure_peripheral();
   return ok;
 }
 

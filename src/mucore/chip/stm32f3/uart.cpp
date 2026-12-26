@@ -74,11 +74,25 @@ void Uart::apply_baud(uint32_t baud) {
   reg_->BRR = (pclk + baud / 2U) / baud;
 }
 
-bool Uart::set_baud(uint32_t baud) {
-  if (baud < 1200U || baud > 2000000U) return false;
-  uint32_t limit = 400000U;
-  while ((!tx_.empty() || (reg_->ISR & USART_ISR_TC) == 0U) && limit-- > 0U) {
+bool Uart::tx_idle() const {
+  return tx_.empty() && (reg_->ISR & USART_ISR_TC) != 0U;
+}
+
+// Wait for the ring and the shift register to empty, for at most the time that
+// the queued bytes need at the present rate plus two characters.
+bool Uart::drain_tx() const {
+  if (baud_ == 0U) return true;  // the port never ran
+  const uint32_t bits = (static_cast<uint32_t>(tx_.size()) + 3U) * 10U;
+  const uint32_t budget = bits * (SystemCoreClock / baud_ + 1U);
+  const uint32_t start = DWT->CYCCNT;
+  while (!tx_idle()) {
+    if (DWT->CYCCNT - start > budget) return false;
   }
+  return true;
+}
+
+bool Uart::set_baud(uint32_t baud) {
+  if (baud < 1200U || baud > 2000000U || !drain_tx()) return false;
   baud_ = baud;
   reg_->CR1 &= ~USART_CR1_UE;
   apply_baud(baud);

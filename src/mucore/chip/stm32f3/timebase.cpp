@@ -9,6 +9,7 @@
 #include "mucore/arch/cortex_m/fault.hpp"
 #include "mucore/arch/cortex_m/irq.hpp"
 #include "mucore/chip/stm32f3/peripherals.hpp"
+#include "mucore/core/isr_mailbox.hpp"
 #include "mucore/core/scheduler.hpp"
 #include "mucore/hal/platform.hpp"
 
@@ -19,9 +20,8 @@ namespace mucore::stm32f3::timebase {
 namespace {
 
 std::atomic<uint32_t> tim2_hi{0};
-std::atomic<bool> pps_ready{false};
+IsrMailbox<uint64_t> pps_ts_us;
 std::atomic<uint32_t> pps_count{0};
-uint64_t pps_ts_us = 0;
 uint32_t cached_csr = 0;
 bool csr_captured = false;
 
@@ -47,9 +47,8 @@ void tim2_isr() {
     if ((sr & TIM_SR_UIF) != 0U && ccr >= 0x80000000U) {
       hi -= 1U;
     }
-    pps_ts_us = (static_cast<uint64_t>(hi) << 32) | ccr;
+    pps_ts_us.post((static_cast<uint64_t>(hi) << 32) | ccr);
     pps_count.fetch_add(1, std::memory_order_relaxed);
-    pps_ready.store(true, std::memory_order_release);
   }
 }
 
@@ -120,10 +119,7 @@ void start_tick(uint8_t irq_priority) {
 namespace mucore::stm32f3 {
 
 bool PpsTimerCapture::take_pulse(uint64_t& ts_us) {
-  if (!timebase::pps_ready.load(std::memory_order_acquire)) return false;
-  ts_us = timebase::pps_ts_us;
-  timebase::pps_ready.store(false, std::memory_order_release);
-  return true;
+  return timebase::pps_ts_us.take(ts_us);
 }
 
 uint32_t PpsTimerCapture::pulse_count() const {
