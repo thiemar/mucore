@@ -181,6 +181,29 @@ class MucoreCliTest(unittest.TestCase):
             self.assertEqual([name for name, in_itcm in scheduler().items() if in_itcm],
                              ["_ZN6mucore5sched9Scheduler7on_tickEv"])
 
+    def test_stm32h7_us_clock_can_leave_tim5_free(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mucore-clock-") as tmp:
+            self._build_stm32(Path(tmp), "stm32h7", "swd")
+            proj = Path(tmp) / "stm32h7-swd"
+            image = proj / "build" / "node-r1-swd" / "node.bin"
+            tim5, tim12, tim13 = (struct.pack("<I", base) for base in (0x40000C00, 0x40001800, 0x40001C00))
+            before = image.read_bytes()
+            self.assertIn(tim5, before)
+            self.assertNotIn(tim13, before)
+
+            project = proj / "CMakeLists.txt"
+            text = project.read_text(encoding="utf-8")
+            self.assertEqual(text.count('BOOTLOADER_NAME "mubl"'), 1)
+            project.write_text(text.replace('BOOTLOADER_NAME "mubl"',
+                                            'BOOTLOADER_NAME "mubl"\n        US_CLOCK_16BIT'), encoding="utf-8")
+            out = subprocess.run(["cmake", "--build", "--preset", "node-r1-swd"], cwd=proj,
+                                 capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, msg=out.stdout + out.stderr)
+            after = image.read_bytes()
+            self.assertNotIn(tim5, after)
+            self.assertIn(tim12, after)
+            self.assertIn(tim13, after)
+
     def test_combined_image_follows_board_header(self) -> None:
         # board.h alone says where the application starts. Move it from sector 3 to sector 4.
         with tempfile.TemporaryDirectory(prefix="mucore-moved-app-") as tmp:
